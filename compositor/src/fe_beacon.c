@@ -36,7 +36,7 @@ extern int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t 
 #ifdef PS5WL_PS5
 
 /* One sysctl as a number (4 or 8 bytes), -1 when the console lacks it. Lock-free counters: this cannot wait on a page. */
-static int64_t fe_sysctl_number(const char *name) {
+static int64_t fe_sysctl_read(const char *name) {
 	uint64_t value = 0;
 	size_t length = sizeof(value);
 	if (sysctlbyname(name, &value, &length, NULL, 0) != 0)
@@ -46,14 +46,69 @@ static int64_t fe_sysctl_number(const char *name) {
 	return length == sizeof(uint64_t) ? (int64_t)value : -1;
 }
 
+/* The kernel keeps the page counters per VM container, `vm.stats.vm0.*` ... `vm.stats.vm10.*` (kernel_1060 0x4c4670); the stock `vm.stats.vm.*` names are not there. */
+#define FE_VM_CONTAINERS 11
+static int64_t fe_vm_read(int container, const char *field) {
+	char name[64];
+	snprintf(name, sizeof(name), "vm.stats.vm%d.%s", container, field);
+	return fe_sysctl_read(name);
+}
+
+/* The containers this console has, found once (beacon thread only). */
+static unsigned fe_vm_containers(void) {
+	static unsigned present;
+	static int looked;
+	if (!looked) {
+		looked = 1;
+		for (int i = 0; i < FE_VM_CONTAINERS; ++i)
+			if (fe_vm_read(i, "v_page_count") >= 0)
+				present |= 1u << i;
+	}
+	return present;
+}
+
+/* One sysctl; `vm.stats.vm.<field>` is that field summed over the containers. */
+static int64_t fe_sysctl_number(const char *name) {
+	static const char prefix[] = "vm.stats.vm.";
+	if (strncmp(name, prefix, sizeof(prefix) - 1) != 0)
+		return fe_sysctl_read(name);
+	const unsigned present = fe_vm_containers();
+	int64_t sum = -1;
+	for (int i = 0; i < FE_VM_CONTAINERS; ++i) {
+		if (!(present >> i & 1u))
+			continue;
+		const int64_t value = fe_vm_read(i, name + sizeof(prefix) - 1);
+		if (value >= 0)
+			sum = (sum < 0 ? 0 : sum) + value;
+	}
+	return sum;
+}
+
+/* "0:pages/free,3:pages/free": each container's share of the sums on the beacon-vm line. */
+static void fe_vm_by_container(char *out, size_t capacity) {
+	const unsigned present = fe_vm_containers();
+	size_t used = 0;
+	out[0] = '\0';
+	for (int i = 0; i < FE_VM_CONTAINERS && used < capacity; ++i) {
+		if (!(present >> i & 1u))
+			continue;
+		const int n = snprintf(out + used, capacity - used, "%s%d:%" PRId64 "/%" PRId64, used ? "," : "", i, fe_vm_read(i, "v_page_count"), fe_vm_read(i, "v_free_count"));
+		if (n < 0)
+			return;
+		used += (size_t)n;
+	}
+}
+
 /* Where the console's physical pages are, every second: the host ran out of free pages (every host thread asleep in `vmwait`, 100 % of the sampled block
  * workers, in the freeze of 2026-12-18) with the compositor's RSS at 3-12 GB and the guest holding its own 4.9 GB wired, and nothing in the log said who
  * had the pages or how far the pagedaemon got.  Pages here are the console's (16 KiB each).  Runs on the watchdog thread, which must never wait: kernel
  * counters only, no allocator call (the allocator totals are in host-memory's malloc_stats_fast line; rss_kb above is the 1 Hz heap proxy). */
 static void fe_emit_vm_line(uint64_t seq) {
+	char by_vm[FE_VM_CONTAINERS * 24];
+	fe_vm_by_container(by_vm, sizeof(by_vm));
 	ps5log("fe: beacon-vm seq=%" PRIu64 " pages=%" PRId64 " free=%" PRId64 " wire=%" PRId64 " act=%" PRId64
 		" inact=%" PRId64 " cache=%" PRId64 " fmin=%" PRId64 " fres=%" PRId64 " ftgt=%" PRId64 " pdwake=%" PRId64 " pdpages=%" PRId64
-		" bufspace=%" PRId64 " dirtybufs=%" PRId64 " physmem=%" PRId64,
+		" bufspace=%" PRId64 " dirtybufs=%" PRId64 " physmem=%" PRId64 " by_vm=%s",
 		seq,
 		fe_sysctl_number("vm.stats.vm.v_page_count"), fe_sysctl_number("vm.stats.vm.v_free_count"),
 		fe_sysctl_number("vm.stats.vm.v_wire_count"), fe_sysctl_number("vm.stats.vm.v_active_count"),
@@ -61,7 +116,7 @@ static void fe_emit_vm_line(uint64_t seq) {
 		fe_sysctl_number("vm.stats.vm.v_free_min"), fe_sysctl_number("vm.stats.vm.v_free_reserved"),
 		fe_sysctl_number("vm.stats.vm.v_free_target"), fe_sysctl_number("vm.stats.vm.v_pdwakeups"),
 		fe_sysctl_number("vm.stats.vm.v_pdpages"), fe_sysctl_number("vfs.bufspace"), fe_sysctl_number("vfs.numdirtybuffers"),
-		fe_sysctl_number("hw.physmem"));
+		fe_sysctl_number("hw.physmem"), by_vm);
 }
 
 /* A per-process sysctl of the kernel's appmgr node (kern.app.<name>.<pid>): the number for this process, -1 when the console lacks it. */

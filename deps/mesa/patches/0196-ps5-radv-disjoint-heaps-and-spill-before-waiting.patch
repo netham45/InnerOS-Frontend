@@ -1,0 +1,193 @@
+ps5/radv: disjoint heaps, no minimum balloon promise, flexible spill before a balloon wait, wait bounded to 10 s
+
+The device-local and GTT-like heaps reported the same pool and balloon bytes twice.
+The budget promised at least 1 GiB from a guest that could give nothing.
+A buffer waited up to 35 s for the balloon while flexible memory was free.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -37,13 +37,18 @@
+       return (struct radv_ps5_heap_bytes){.local = total ? total : page};
+    if (total < 2 * page)
+       return (struct radv_ps5_heap_bytes){page, page};
+-   /* Keep the configured local target when possible. Both heaps draw from the
+-    * same direct pool: GTT advertises all of it (a fixed GTT share starved games
+-    * with large upload heaps), and radv_ps5_heap_budgets bounds the two together
+-    * by the live headroom. */
++   /* The two heaps are disjoint shares of the direct pool: a title adds their sizes and budgets up, and a byte reported in both was promised
++    * twice.  Keep the configured local target when possible; GTT gets the rest, at least a quarter (upload heaps). */
+    const uint64_t local_target = (configured - configured / 3) & ~(page - 1);
+-   const uint64_t local = radv_ps5_heap_min(local_target, total - page);
+-   return (struct radv_ps5_heap_bytes){local, total};
++   const uint64_t local = radv_ps5_heap_min(local_target, (total - total / 4) & ~(page - 1));
++   return (struct radv_ps5_heap_bytes){local, total - local};
++}
++
++/* The GTT-like heap's share of what the balloon can serve (the rest is device-local's). */
++static inline uint64_t
++radv_ps5_balloon_gtt_share(uint64_t bytes)
++{
++   return (bytes / 3) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
+ /* The guest's balloon as system RAM (amdgpu's GTT).  The most it can lend is the core's cap while the GPU is starved, half of the guest's RAM (core/dev/dev_balloon.c
+@@ -74,13 +79,14 @@
+ }
+ 
+ /* Add the balloon's capacity to the heaps the title sizes its pools from.  The console has one memory: a buffer the device-local heap cannot place goes to guest RAM through the balloon
+- * (radv_ps5_memory_alloc_bo falls back whatever the domain), so DEVICE_LOCAL is the pool plus what the balloon can serve, exactly as an APU's unified heap, and so is the GTT-like heap. */
++ * (radv_ps5_memory_alloc_bo falls back whatever the domain), so DEVICE_LOCAL is its share of the pool plus most of what the balloon can serve, and the GTT-like heap has the rest of
++ * both: each byte is in one heap. */
+ static inline struct radv_ps5_heap_bytes
+ radv_ps5_heap_sizes_balloon_capped(struct radv_ps5_heap_bytes size, uint64_t capacity, uint64_t local_cap)
+ {
+-   size.local += capacity;
+-   if (size.gtt)
+-      size.gtt += capacity;
++   const uint64_t gtt_share = size.gtt ? radv_ps5_balloon_gtt_share(capacity) : 0;
++   size.local += capacity - gtt_share;
++   size.gtt += gtt_share;
+    if (local_cap && size.local > local_cap)
+       size.local = (local_cap & ~(RADV_PS5_PAGE_BYTES - 1)) ? (local_cap & ~(RADV_PS5_PAGE_BYTES - 1)) : RADV_PS5_PAGE_BYTES;
+    return size;
+@@ -92,20 +98,15 @@
+    return radv_ps5_heap_sizes_balloon_capped(size, capacity, radv_ps5_local_cap_bytes(getenv("PS5WL_RADV_LOCAL_CAP_MIB")));
+ }
+ 
+-/* The least the budget promises from the balloon while there is capacity left, however busy the guest is at this moment: a title that asks its budget while it
+- * starts must not be told there is nothing (at a small VRAM setting the direct pool alone is under a GiB and games refused to load). */
+-#define RADV_PS5_BALLOON_MIN_PROMISE (UINT64_C(1) << 30)
+-
+ /* What the balloon can be asked for beyond the groups already on loan: the capacity left, but no more than the guest can back as it is now (`lendable`: the
+  * unlent pages the balloon holds plus what the guest can still give; UINT64_MAX unknown).  The heap SIZE stays the capacity; a budget that promised all of it
+  * to a game while the guest had 360 MiB to give made the game grow into swap.  A lent group is in the device's usage already (it is a buffer) and is out of
+- * this number: counted once, as usage, never again as headroom. */
++ * this number: counted once, as usage, never again as headroom.  A guest with nothing to give is promised nothing: there is no floor to the promise. */
+ static inline uint64_t
+ radv_ps5_balloon_headroom_of(uint64_t capacity, uint64_t lent_bytes, uint64_t lendable)
+ {
+    const uint64_t left = capacity > lent_bytes ? capacity - lent_bytes : 0;
+-   const uint64_t promise = lendable > RADV_PS5_BALLOON_MIN_PROMISE ? lendable : RADV_PS5_BALLOON_MIN_PROMISE;
+-   return radv_ps5_heap_min(left, promise) & ~(RADV_PS5_PAGE_BYTES - 1);
++   return radv_ps5_heap_min(left, lendable) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
+ static inline uint64_t
+@@ -128,10 +129,12 @@
+    uint64_t new_gtt = radv_ps5_heap_min((headroom / 3) & ~(RADV_PS5_PAGE_BYTES - 1), size.gtt - used_gtt);
+    const uint64_t new_local = radv_ps5_heap_min(headroom - new_gtt, size.local - used_local);
+    new_gtt = radv_ps5_heap_min(headroom - new_local, size.gtt - used_gtt);
+-   /* The balloon's lendable memory is extra to the pool's: every heap the title looks at (device-local, and the GTT-like one when there is one) can place a buffer in it, within that heap's size. */
+-   uint64_t extra_local = radv_ps5_heap_min(balloon_headroom, size.local - used_local - new_local), extra_gtt = 0;
++   /* The balloon's lendable memory is extra to the pool's, split between the heaps as their sizes are: it is promised once. */
++   const uint64_t balloon_local = balloon_headroom - (size.gtt ? radv_ps5_balloon_gtt_share(balloon_headroom) : 0);
++   const uint64_t extra_local = radv_ps5_heap_min(balloon_local, size.local - used_local - new_local);
++   uint64_t extra_gtt = 0;
+    if (size.gtt)
+-      extra_gtt = radv_ps5_heap_min(balloon_headroom, size.gtt - used_gtt - new_gtt);
++      extra_gtt = radv_ps5_heap_min(balloon_headroom - extra_local, size.gtt - used_gtt - new_gtt);
+    const uint64_t local = used_local + new_local + extra_local, gtt = used_gtt + new_gtt + extra_gtt;
+    /* The extension requires a nonzero budget for active heaps. */
+    return (struct radv_ps5_heap_bytes){local ? local : 1, gtt ? gtt : !!size.gtt};
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_placement.h b/src/amd/vulkan/winsys/ps5/radv_ps5_placement.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_placement.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_placement.h
+@@ -4,8 +4,9 @@
+  * Pure functions of their inputs (no console call, no Mesa include) so deps/mesa/tests/radv-balloon-place.c runs the real order and the real wait against a
+  * model of the pool, the guest, the core's balloon and gpud's policy.
+  *
+- * Order (radv_ps5_memory_alloc_bo): the direct pool; then, for a buffer the GPU reaches page by page, scattered direct pieces; then the guest's balloon (a chain of
+- * 16 KiB lent groups, or ONE run for a buffer the renderer may export); then the flexible spill (VRAM -> GTT, amdgpu's overflow).  The balloon is a standing reserve
++ * Order (radv_ps5_memory_alloc_bo): the direct pool; then, for a buffer the GPU reaches page by page, scattered direct pieces; then what the guest's balloon holds
++ * ready (a chain of 16 KiB lent groups, or ONE run for a buffer the renderer may export); then the flexible spill (VRAM -> GTT, amdgpu's overflow); and only then
++ * a wait for the balloon: no buffer waits on the guest while flexible memory could take it.  The balloon is a standing reserve
+  * that gpud's policy keeps inflated (ps5_balloon_policy.h); an allocation used to take what was ready at that moment and nothing else, and the buffer that found the
+  * reserve empty (the guest had held nothing for minutes: a pool that ran dry with a thrashing guest, BL4's first frame) died with the game.  It now waits for the
+  * balloon, bounded: the demand is recorded the moment the reserve is short (the policy raises the target on its next tick, 250 ms), and the allocation keeps asking
+@@ -25,7 +26,7 @@
+ struct radv_ps5_fallback_ops {
+    void *ctx;
+    bool (*scatter)(void *ctx);
+-   bool (*balloon)(void *ctx);
++   bool (*balloon)(void *ctx, bool wait);   /* wait false: only what is ready now, recording no demand */
+    bool (*spill)(void *ctx);
+ };
+ 
+@@ -34,9 +35,11 @@
+ {
+    if (try_scatter && ops->scatter(ops->ctx))
+       return RADV_PS5_PLACED_SCATTER;
+-   if (try_balloon && ops->balloon(ops->ctx))
++   if (try_balloon && ops->balloon(ops->ctx, false))
+       return RADV_PS5_PLACED_BALLOON;
+-   return ops->spill(ops->ctx) ? RADV_PS5_PLACED_SPILL : RADV_PS5_PLACED_NONE;
++   if (ops->spill(ops->ctx))
++      return RADV_PS5_PLACED_SPILL;
++   return try_balloon && ops->balloon(ops->ctx, true) ? RADV_PS5_PLACED_BALLOON : RADV_PS5_PLACED_NONE;
+ }
+ 
+ /* ---- the flexible spill ---- */
+@@ -55,11 +58,11 @@
+ 
+ /* ---- the wait ---- */
+ 
+-/* A buffer waits for as long as the guest keeps inflating (a guest that swaps to make room delivers 18 MiB/s and more: 1 GiB takes a minute), and gives up when
+- * it stops.  The maximum is a backstop; PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait). */
+-#define RADV_PS5_BALLOON_WAIT_MAX_MS 120000u
++/* A buffer waits while the guest keeps inflating, gives up when it stops, and never waits longer than the maximum: an allocation that fails lets the title drop a
++ * quality level, one that waits half a minute is a frozen game.  PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait). */
++#define RADV_PS5_BALLOON_WAIT_MAX_MS 10000u
+ #define RADV_PS5_BALLOON_WAIT_ASK_MS 600u    /* the policy's tick is 250 ms: until the core has had a tick or two to answer, a short reserve is not a refusal */
+-#define RADV_PS5_BALLOON_WAIT_STALL_MS 20000u /* the guest held no more than before for this long: it is not inflating.  A guest that swaps to inflate moves in bursts: one reclaim call blocked 7.9 s behind swap writeback in the VM test */
++#define RADV_PS5_BALLOON_WAIT_STALL_MS 4000u /* the guest held no more than before for this long: it is not inflating */
+ #define RADV_PS5_BALLOON_WAIT_POLL_US 10000u
+ 
+ enum radv_ps5_balloon_wait_verdict { RADV_PS5_BALLOON_WAIT_GO = 0, RADV_PS5_BALLOON_WAIT_SLEEP, RADV_PS5_BALLOON_WAIT_GIVE_UP };
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -864,12 +864,15 @@
+       fprintf(stderr, "radv/ps5: balloon served after waiting %" PRIu64 " ms\n", waited_ms);
+ }
+ 
++static void radv_ps5_wait_no_demand(UNUSED void *ctx, UNUSED uint64_t bytes) {}
++static void radv_ps5_wait_no_note(UNUSED void *ctx, UNUSED bool gave_up, UNUSED uint64_t waited_ms, UNUSED uint64_t have, UNUSED uint64_t target, UNUSED uint64_t lent) {}
++
+ /* A buffer the direct pool could not place.  The guest's virtio-balloon holds a standing reserve of inflated 16 KiB groups (gpud's balloon policy keeps it
+  * filled); each GET lends one, and the buffer maps them back to back at one address range: the device-memory region, or the 32-bit window's arena for a
+  * window32 buffer (a descriptor pool).  When no complete group is ready the allocation waits for the guest while the guest keeps inflating (below), and what it
+  * needs is recorded (ps5wl_radv_balloon_waiting_bytes) so the policy asks for that much; when the guest stops it falls through to the flexible spill. */
+ static bool
+-radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, bool window32, bool run, struct radv_ps5_memory *out)
++radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, bool window32, bool run, bool wait, struct radv_ps5_memory *out)
+ {
+    /* BO size is only 16 KiB aligned; reserve/map every complete lent group,
+     * including the final group containing a short BO suffix. */
+@@ -889,7 +892,12 @@
+       .query = radv_ps5_wait_query, .runs = radv_ps5_wait_runs, .lent = radv_ps5_wait_lent, .now_ms = radv_ps5_wait_now_ms,
+       .sleep_us = radv_ps5_wait_sleep_us, .demand = radv_ps5_wait_demand, .settle = radv_ps5_wait_settle, .note = radv_ps5_wait_note,
+       .lock = radv_ps5_wait_lock, .unlock = radv_ps5_wait_unlock, .pause = radv_ps5_wait_pause, .resume = radv_ps5_wait_resume};
+-   if (!radv_ps5_balloon_wait_claim(&wait_ops, mapped_bytes, run, radv_ps5_balloon_wait_ms()))
++   /* Without the wait: what is ready now, no demand and no line (the flexible spill is tried next, and the waiting pass records the demand). */
++   static const struct radv_ps5_balloon_wait_ops ready_ops = {
++      .query = radv_ps5_wait_query, .runs = radv_ps5_wait_runs, .lent = radv_ps5_wait_lent, .now_ms = radv_ps5_wait_now_ms,
++      .sleep_us = radv_ps5_wait_sleep_us, .demand = radv_ps5_wait_no_demand, .settle = radv_ps5_wait_no_demand, .note = radv_ps5_wait_no_note,
++      .lock = radv_ps5_wait_lock, .unlock = radv_ps5_wait_unlock};
++   if (!radv_ps5_balloon_wait_claim(wait ? &wait_ops : &ready_ops, mapped_bytes, run, wait ? radv_ps5_balloon_wait_ms() : 0))
+       return false;
+    uint32_t granule, granules;
+    uint64_t base;
+@@ -1713,10 +1721,10 @@
+ }
+ 
+ static bool
+-radv_ps5_fallback_balloon(void *ctx)
++radv_ps5_fallback_balloon(void *ctx, bool wait)
+ {
+    struct radv_ps5_fallback_context *c = ctx;
+-   return radv_ps5_balloon_alloc(c->bytes, c->alignment, c->window32, c->balloon == RADV_PS5_BALLOON_RUN, c->out);
++   return radv_ps5_balloon_alloc(c->bytes, c->alignment, c->window32, c->balloon == RADV_PS5_BALLOON_RUN, wait, c->out);
+ }
+ 
+ static bool

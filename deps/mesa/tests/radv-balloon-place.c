@@ -165,14 +165,19 @@ static bool cb_scatter(void *c)
    return a->scatter_ok;
 }
 
-static bool cb_balloon(void *c)
+static void wq_no_demand(void *c, uint64_t bytes) { (void)c; (void)bytes; }
+static void wq_no_note(void *c, bool gave_up, uint64_t waited, uint64_t have, uint64_t target, uint64_t lent) { (void)c; (void)gave_up; (void)waited; (void)have; (void)target; (void)lent; }
+
+/* radv_ps5_balloon_alloc: `wait` false takes only what is ready and records nothing. */
+static bool cb_balloon(void *c, bool wait)
 {
    struct alloc_ctx *a = c;
    struct world *w = a->w;
    const struct radv_ps5_balloon_wait_ops ops = {.ctx = a, .query = wq_query, .runs = wq_runs, .lent = wq_lent, .now_ms = wq_now, .sleep_us = wq_sleep,
-                                                 .demand = wq_demand, .settle = wq_settle, .note = wq_note, .lock = wq_lock, .unlock = wq_unlock};
+                                                 .demand = wait ? wq_demand : wq_no_demand, .settle = wait ? wq_settle : wq_no_demand,
+                                                 .note = wait ? wq_note : wq_no_note, .lock = wq_lock, .unlock = wq_unlock};
    w->balloon_calls++;
-   if (!radv_ps5_balloon_wait_claim(&ops, a->bytes, a->run, a->max_ms))
+   if (!radv_ps5_balloon_wait_claim(&ops, a->bytes, a->run, wait ? a->max_ms : 0))
       return false;
    /* the take: GET one group per 16 KiB (or one run) from what the guest holds and has not lent */
    uint64_t ready = w->actual_bytes > w->lent_bytes ? w->actual_bytes - w->lent_bytes : 0, stretch = ready;
@@ -219,26 +224,28 @@ static struct outcome alloc_dry(struct world *w, uint64_t bytes, bool scatter_ok
 #define GUEST_RAM (4928 * MIB)   /* the guest of the 14:53 run: guest_ram_limit 5167382528 */
 
 /* ---- 1. the order ---- */
-static bool g_scatter, g_balloon, g_spill;
-static unsigned g_calls[3];
+static bool g_scatter, g_ready, g_later, g_spill;
+static unsigned g_calls[4];
 static bool o_scatter(void *c) { (void)c; g_calls[0]++; return g_scatter; }
-static bool o_balloon(void *c) { (void)c; g_calls[1]++; return g_balloon; }
+static bool o_balloon(void *c, bool wait) { (void)c; g_calls[wait ? 3 : 1]++; return wait ? g_later : g_ready; }
 static bool o_spill(void *c) { (void)c; g_calls[2]++; return g_spill; }
 
 static void test_order(void)
 {
    const struct radv_ps5_fallback_ops ops = {.scatter = o_scatter, .balloon = o_balloon, .spill = o_spill};
-   for (unsigned m = 0; m < 8; m++) {
-      g_scatter = m & 1; g_balloon = m & 2; g_spill = m & 4;
+   for (unsigned m = 0; m < 16; m++) {
+      g_scatter = m & 1; g_ready = m & 2; g_spill = m & 4; g_later = m & 8;
       for (unsigned t = 0; t < 4; t++) {
          const bool try_scatter = t & 1, try_balloon = t & 2;
          memset(g_calls, 0, sizeof(g_calls));
          const enum radv_ps5_placed p = radv_ps5_place_fallbacks(&ops, try_scatter, try_balloon);
          if (try_scatter && g_scatter) { assert(p == RADV_PS5_PLACED_SCATTER && g_calls[1] == 0 && g_calls[2] == 0); continue; }
          assert(g_calls[0] == (try_scatter ? 1u : 0u));
-         if (try_balloon && g_balloon) { assert(p == RADV_PS5_PLACED_BALLOON && g_calls[2] == 0); continue; }
+         if (try_balloon && g_ready) { assert(p == RADV_PS5_PLACED_BALLOON && g_calls[2] == 0 && g_calls[3] == 0); continue; }
          assert(g_calls[1] == (try_balloon ? 1u : 0u) && g_calls[2] == 1);
-         assert(p == (g_spill ? RADV_PS5_PLACED_SPILL : RADV_PS5_PLACED_NONE));
+         if (g_spill) { assert(p == RADV_PS5_PLACED_SPILL && g_calls[3] == 0); continue; }   /* flexible memory is never waited past */
+         assert(g_calls[3] == (try_balloon ? 1u : 0u));
+         assert(p == (try_balloon && g_later ? RADV_PS5_PLACED_BALLOON : RADV_PS5_PLACED_NONE));
       }
    }
 }
@@ -255,9 +262,13 @@ static void test_standing_reserve(void)
       assert(o.placed == RADV_PS5_PLACED_BALLOON && o.waited_ms == 0 && w.demands == 0 && w.spill_calls == 0 && w.scatter_calls == 1);
    }
    assert(w.lent_bytes == 64 * MIB);
-   /* the second finds the reserve short: it records the demand, the policy raises the target by what it needs, the guest inflates, and it is served */
+   /* the second finds the reserve short: flexible memory takes it at once, nothing waits */
+   const struct outcome s = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
+   assert(s.placed == RADV_PS5_PLACED_SPILL && s.waited_ms == 0 && w.demands == 0);
+   /* with flexible memory gone too it records the demand, the policy raises the target by what it needs, the guest inflates, and it is served */
+   w.flex_avail = 0;
    const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
-   assert(o.placed == RADV_PS5_PLACED_BALLOON && w.demands == 1 && w.spill_calls == 0);
+   assert(o.placed == RADV_PS5_PLACED_BALLOON && w.demands == 1);
    assert(o.waited_ms > 0 && o.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS);
    printf("reserve: 1 x 64 MiB served at once from the 64 MiB reserve; the 2nd waited %llu ms (inflation 100 MiB/s)\n", (unsigned long long)o.waited_ms);
 }
@@ -267,8 +278,9 @@ static void test_cold_start(void)
 {
    struct world w;
    world_init(&w, GUEST_RAM, 2048 * MIB, 100);
+   w.flex_avail = 0;
    const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
-   assert(o.placed == RADV_PS5_PLACED_BALLOON && w.spill_calls == 0);
+   assert(o.placed == RADV_PS5_PLACED_BALLOON);
    assert(o.waited_ms >= 250 && o.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS);   /* the policy's first tick, then the inflation */
    printf("cold start: 64 MiB served from the balloon after %llu ms\n", (unsigned long long)o.waited_ms);
 }
@@ -281,14 +293,13 @@ static void test_pressure(void)
    w.pressure = true;
    advance(&w, 3000);
    assert(w.actual_bytes == 0 && w.target_bytes == 0);               /* the 7834 s line: target 0 -> 278528 pages (kept 0) actual=0 */
+   /* the flexible spill takes it without a wait: 325 MiB of flexible memory, a 256 MiB floor, 128 MiB live at most */
    const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
-   assert(w.gave_up && w.demands == 1);
-   assert(o.waited_ms >= RADV_PS5_BALLOON_WAIT_ASK_MS && o.waited_ms < RADV_PS5_BALLOON_WAIT_ASK_MS + 50);   /* not 3 s of a thrashing guest's time */
-   /* the flexible spill now takes it (the cap was 16 MiB): 325 MiB of flexible memory, a 256 MiB floor, 128 MiB live at most */
-   assert(o.placed == RADV_PS5_PLACED_SPILL && w.spill_live == BL4_BYTES);
+   assert(o.placed == RADV_PS5_PLACED_SPILL && w.spill_live == BL4_BYTES && o.waited_ms == 0 && w.demands == 0);
    const struct outcome o2 = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
-   assert(o2.placed == RADV_PS5_PLACED_NONE);                        /* 261 MiB of flexible memory left: under the 256 MiB floor + 64 MiB; a second 64 MiB buffer still fails */
-   printf("pressure: gave up the balloon after %llu ms, first 64 MiB spilled, second refused\n", (unsigned long long)o.waited_ms);
+   assert(o2.placed == RADV_PS5_PLACED_NONE && w.gave_up && w.demands == 1);   /* 261 MiB of flexible memory left: under the floor + 64 MiB */
+   assert(o2.waited_ms >= RADV_PS5_BALLOON_WAIT_ASK_MS && o2.waited_ms < RADV_PS5_BALLOON_WAIT_ASK_MS + 50);   /* not 3 s of a thrashing guest's time */
+   printf("pressure: first 64 MiB spilled at once, second refused after %llu ms\n", (unsigned long long)o2.waited_ms);
    assert(!radv_ps5_spill_fits(BL4_BYTES, 325 * MIB - 64 * MIB));
    assert(radv_ps5_spill_fits(BL4_BYTES, 325 * MIB));
    assert(!radv_ps5_spill_fits(BL4_BYTES + 1, 4096 * MIB));
@@ -298,24 +309,28 @@ static void test_pressure(void)
 static void test_slow_and_stalled(void)
 {
    struct world w;
-   world_init(&w, GUEST_RAM, 2048 * MIB, 5);   /* 5 MiB/s (a swapping guest): 64 MiB takes 13 s, and a buffer that waits for it lives */
+   world_init(&w, GUEST_RAM, 2048 * MIB, 10);  /* 10 MiB/s (a slow guest): 64 MiB takes 6 s, and a buffer that waits for it lives */
+   w.flex_avail = 0;
    const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
-   assert(o.placed == RADV_PS5_PLACED_BALLOON && o.waited_ms > 12000);
-   /* 1 MiB/s for 256 MiB would be over four minutes: the backstop */
+   assert(o.placed == RADV_PS5_PLACED_BALLOON && o.waited_ms > 5000);
+   /* 1 MiB/s for 256 MiB would be over four minutes: the maximum */
    struct world v;
    world_init(&v, GUEST_RAM, 2048 * MIB, 1);
+   v.flex_avail = 0;
    const struct outcome m = alloc_dry(&v, 4 * BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
    assert(v.gave_up && m.waited_ms >= RADV_PS5_BALLOON_WAIT_MAX_MS - 10 && m.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS + 30 && v.waiting_bytes == 0);
    /* the guest can give only 20 MiB: the target stays asked, the driver stops at the floor, and the wait ends when nothing has moved for the stall bound */
    struct world s;
    world_init(&s, GUEST_RAM, 20 * MIB, 100);
+   s.flex_avail = 0;
    const struct outcome q = alloc_dry(&s, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
    assert(s.gave_up && q.waited_ms >= RADV_PS5_BALLOON_WAIT_STALL_MS && q.waited_ms < RADV_PS5_BALLOON_WAIT_STALL_MS + 1000);
-   assert(q.placed == RADV_PS5_PLACED_SPILL && s.waiting_bytes == 0);
+   assert(q.placed == RADV_PS5_PLACED_NONE && s.waiting_bytes == 0);
    /* the guest stops inflating (swap full): no progress for the stall bound */
    struct world t;
    world_init(&t, GUEST_RAM, 2048 * MIB, 100);
    advance(&t, 5000);
+   t.flex_avail = 0;
    for (int i = 0; i < 4; i++) assert(alloc_dry(&t, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS).placed == RADV_PS5_PLACED_BALLOON);
    t.inflate_bytes_per_ms = 0;
    const struct outcome r = alloc_dry(&t, 2 * BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
@@ -350,6 +365,7 @@ static void test_runs(void)
    assert(o.waited_ms == 0 && w.demands == 0 && o.placed != RADV_PS5_PLACED_BALLOON);
    w.core_has_runs = true;
    w.run_stretch_cap = 4 * MIB;   /* a long-running guest with no 2 MiB blocks free: no stretch of 64 MiB */
+   w.flex_avail = 0;
    w.peak_target_bytes = 0;
    o = alloc_dry(&w, BL4_BYTES, false, true, RADV_PS5_BALLOON_WAIT_MAX_MS);
    assert(w.gave_up && o.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS + 30);   /* waits for a stretch that does not come, bounded */
@@ -373,11 +389,13 @@ static void test_property(void)
       const uint64_t rate = 20 + rnd() % 400;                      /* MiB/s */
       world_init(&w, guest, reclaimable, rate);
       w.pressure = rnd() % 5 == 0;
+      if (rnd() % 2) w.flex_avail = 0;
       advance(&w, rnd() % 12000);                                   /* anywhere from the first tick to a long session */
       uint64_t want = 64 * MIB * (1 + rnd() % 3);
       const struct outcome o = alloc_dry(&w, want, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
       assert(o.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS + 30);      /* always bounded */
       if (o.placed == RADV_PS5_PLACED_BALLOON) { served++; continue; }
+      if (o.placed == RADV_PS5_PLACED_SPILL) { assert(o.waited_ms == 0); continue; }
       if (w.pressure) { refused_with_pressure++; assert(w.gave_up || w.balloon_calls == 0); continue; }
       /* no pressure and not served: the guest could not give it up (reclaimable or the cap), or inflation was too slow for the bound */
       const uint64_t can_give = w.actual_bytes + w.reclaimable_bytes > w.cap_bytes ? w.cap_bytes : w.actual_bytes + w.reclaimable_bytes;
