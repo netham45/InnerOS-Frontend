@@ -1,0 +1,60 @@
+vrend: a slow gl-job says where its time went.
+
+A cached shader binary load took 10 s on the console and the record could not tell a file page-in from the driver waiting for memory. The "gl-jobs slow" line now carries the
+thread's CPU time, major faults and voluntary switches over the job.
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -58,6 +58,7 @@
+ #include <fcntl.h>
+ #include <sys/time.h>
+ #endif
++#include <sys/resource.h>
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+ #include "pipe/p_shader_tokens.h"
+@@ -1863,6 +1864,18 @@
+              (unsigned long long)s.programs_hook, (unsigned long long)s.programs_draw, (unsigned long long)s.programs_hook_used);
+ }
+ 
++/* What this thread used so far: a job that took long ran (cpu), paged in (major faults) or slept in the driver or kernel (voluntary switches).  -1: not available. */
++struct vrend_thread_use { long long cpu_us, majflt, sleeps; };
++static struct vrend_thread_use vrend_thread_use_now(void)
++{
++#ifdef RUSAGE_THREAD
++   struct rusage r;
++   if (getrusage(RUSAGE_THREAD, &r) == 0)
++      return (struct vrend_thread_use){ (r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000ll + r.ru_utime.tv_usec + r.ru_stime.tv_usec, r.ru_majflt, r.ru_nvcsw };
++#endif
++   return (struct vrend_thread_use){ -1, -1, -1 };
++}
++
+ /* Runs a job (its dependencies first) and publishes the result.  `have_gl` is false on a worker that could not make its context current: nothing can run there. */
+ static void vrend_async_execute(struct vrend_gl_job *job, bool have_gl)
+ {
+@@ -1875,6 +1888,7 @@
+       pthread_mutex_unlock(&vrend_async_lock);
+    }
+ 
++   const struct vrend_thread_use before = vrend_thread_use_now();
+    if (have_gl) {
+       vrend_async_run(job);
+    } else {
+@@ -1883,6 +1897,8 @@
+          strarray_free(&job->strings, true);
+    }
+ 
++   const struct vrend_thread_use after = vrend_thread_use_now();
++
+    for (unsigned i = 0; i < job->ndeps; i++)
+       vrend_gl_job_unref(job->deps[i]);
+    job->ndeps = 0;
+@@ -1925,7 +1941,8 @@
+    pthread_mutex_unlock(&vrend_async_lock);
+ 
+    if (say_slow)
+-      VREND_SAY("gl-jobs slow %s id=%u ms=%llu ok=%d binary_hit=%d", vrend_gl_job_names[kind], id, (unsigned long long)(ns / 1000000u), ok, binary_hit);
++      VREND_SAY("gl-jobs slow %s id=%u ms=%llu cpu_ms=%lld majflt=%lld sleeps=%lld ok=%d binary_hit=%d", vrend_gl_job_names[kind], id, (unsigned long long)(ns / 1000000u),
++                before.cpu_us < 0 ? -1 : (after.cpu_us - before.cpu_us) / 1000, after.majflt - before.majflt, after.sleeps - before.sleeps, ok, binary_hit);
+    if (say_totals)
+       vrend_async_log_totals();
+ 
