@@ -639,7 +639,16 @@ int main(void) {
 	run_script();
 	assert(published[1] && privileged_reads > 100 && !privileged);
 	assert(guest_event(PS5WL_PAD_GAMEPAD_2, 1, 0x130, 1));
+	/* The port opens (the core's class change and the permit): the plain path takes over again. */
 	ds4_refused = false;
+	reset_script();
+	for (unsigned i = 0; i < 600; i++) *add_step() = attached;
+	run_script();
+	privileged_reads = 0;
+	reset_script();
+	for (unsigned i = 0; i < 100; i++) *add_step() = attached;
+	run_script();
+	assert(published[1] && privileged_reads == 0);
 	attaches[1] = 2; detaches[1] = 1;
 	lights[2] = 2; vibration_modes[2] = 2;
 

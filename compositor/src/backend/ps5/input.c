@@ -421,6 +421,14 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
   { 0, 64, 255, 255 }, { 255, 0, 0, 255 }, { 0, 255, 32, 255 }, { 255, 0, 160, 255 },
  };
  if (p->fd >= 0) {
+  /* The plain path as soon as it works: the core's class change and the permit can enable the port after the privileged look. */
+  if (p->privileged && ++p->probe_polls % 512 == 0) {
+   struct ps5_pad_data plain = {0};
+   if (!scePadReadState(p->fd, &plain) && plain.connected) {
+    p->privileged = false;
+    ps5log("pad player=%u user=%#x reports without privilege now", slot + 1, p->user);
+   }
+  }
   if (p->privileged) (void)scePadSetProcessPrivilege(1);
   int rc = scePadReadState(p->fd, &out->state);
   if (p->privileged && (rc || !out->state.connected)) {
