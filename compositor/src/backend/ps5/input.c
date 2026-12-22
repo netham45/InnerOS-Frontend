@@ -59,6 +59,7 @@ struct sdk_pad {
  const char *name;
  unsigned idle_polls;             /* polls without a connected pad */
  int idle_device;                 /* the device id last logged while not connected */
+ int idle_rc;                     /* and what asking for it returned */
  struct ps5_pad_vibration vibration;
 };
 struct pad_feedback {
@@ -104,6 +105,7 @@ struct ps5_input {
  struct wlr_keyboard keyboard, pad_keyboard;
  struct wlr_pointer mouse, pad_pointer;
  int keyboard_fd, mouse_fd, user;
+ int listed_users[PS5WL_PAD_COUNT];  /* the login list as last logged (reader-owned) */
  struct sdk_pad sdk_pad[PS5WL_PAD_COUNT];
  uint32_t own_app_id;
  bool foreground;       /* the loop's view */
@@ -369,9 +371,13 @@ static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned
  * guest: say so once per device, looking about every 4 s. */
 static void report_unconnected_pad(struct sdk_pad *p, unsigned slot) {
  int device = -1;
- if (p->idle_polls++ % 1024 || scePadGetDeviceId(p->fd, &device) || device == -1 || device == p->idle_device) return;
+ if (p->idle_polls++ % 1024) return;
+ const int rc = scePadGetDeviceId(p->fd, &device);
+ if (device == p->idle_device && rc == p->idle_rc && p->idle_polls != 1) return;
  p->idle_device = device;
- (void)identify_pad(p, slot, 0);
+ p->idle_rc = rc;
+ ps5log("pad not connected player=%u user=%#x id_rc=%#x device=%#x", slot + 1, p->user, rc, device);
+ if (!rc && device != -1) (void)identify_pad(p, slot, 0);
 }
 
 static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
@@ -619,6 +625,10 @@ static void sample_devices(struct ps5_input *in, struct raw_sample *snap) {
  if (snap->foreground && poll % 125 == 0) {
   int users[PS5WL_PAD_COUNT] = { -1, -1, -1, -1 };
   int *logged_in = sceUserServiceGetLoginUserIdList(users) == 0 ? users : NULL;
+  if (logged_in && memcmp(users, in->listed_users, sizeof(users))) {
+   memcpy(in->listed_users, users, sizeof(users));
+   ps5log("login users %#x %#x %#x %#x", users[0], users[1], users[2], users[3]);
+  }
   if (poll % 1250 == 0 || in->devices_dirty) {
    in->devices_dirty = false;
    open_devices(in, logged_in);
