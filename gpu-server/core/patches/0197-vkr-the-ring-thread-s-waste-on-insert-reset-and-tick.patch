@@ -1,0 +1,50 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring thread's waste on insert, command pool reset and the per-command tick
+
+PC samples of Shadow of the Tomb Raider's main ring (pf282, frontend pf340; 3,192 samples over 230 s, the ring 80-98 % of a core in the windows where the game missed frames):
+
+- vkr_object_table_insert, 13 % of all samples, every one of them on the load of the duplicate probe of the overflow hash. The probe is now made only for an ID whose directory entry counts overflow entries (ovf_dir), which every entry there does.
+- vkResetCommandPool waiting for every stream worker (5 %). The lookup of its pool handle already waits for that pool's streams, and no other stream can record into its buffers; so does vkResetCommandBuffer.
+- VKR_PF_TICK between commands (2.5 %). The loop around the batches ticks already.
+
+---
+--- a/src/venus/vkr_object_table.h
++++ b/src/venus/vkr_object_table.h
+@@ -317,8 +317,10 @@
+    if (!id)
+       return false;
+ 
+-   /* Writers are serialised, so the overflow may be read without its lock. */
+-   if (table->ovf.slots && table->ovf.slots[vkr_object_hash_probe(&table->ovf, id)].id == id)
++   /* Writers are serialised, so the overflow may be read without its lock.  Only an ID whose directory entry counts overflow entries can be there: the hash is large and a
++    * probe of it is a cache miss, which on every insert was an eighth of a game ring thread's time. */
++   if (atomic_load_explicit(&table->ovf_dir[vkr_object_table_dir_index(id)], memory_order_relaxed) &&
++       table->ovf.slots[vkr_object_hash_probe(&table->ovf, id)].id == id)
+       return false;
+ 
+    const uint64_t block = id >> VKR_OT_LEAF_BITS;
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -290,7 +290,6 @@
+    uint32_t unpublished = ring_head; /* head after the last finished command */
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+-      VKR_PF_TICK("ring-worker");
+       /* A stopping ring leaves the rest of the batch: its streams were cut short. */
+       if ((s || streams) && !ring->started)
+          break;
+--- a/src/venus/vkr_streams.c
++++ b/src/venus/vkr_streams.c
+@@ -57,9 +57,11 @@
+                starts_with(name, "vkTrim"))
+          join_class[type] = JOIN_DESTROY;
+       else if (starts_with(name, "vkReset") && strcmp(name, "vkResetFences") &&
++               strcmp(name, "vkResetCommandPool") && strcmp(name, "vkResetCommandBuffer") &&
+                strcmp(name, "vkResetEvent") && strcmp(name, "vkResetQueryPool") &&
+                strcmp(name, "vkResetDescriptorPool"))
+-         /* vkResetDescriptorPool decides itself (vkr_streams_descriptor_pool_reset). */
++         /* vkResetDescriptorPool decides itself (vkr_streams_descriptor_pool_reset). A command pool or buffer reset waits for the streams of that pool alone, when its handle
++          * is looked up (vkr_streams_check_object): no other stream can record into its buffers. */
+          join_class[type] = JOIN_DESTROY;
+    }
+ }

@@ -50,7 +50,9 @@ struct venus_streams {
     size_t bytes_inflight;
     struct sjob job[VENUS_STREAMS_JOBS];
     struct sowner owner[OWNERS];
-    uint32_t ring_head, published;
+    atomic_uint ring_head; /* written by the ring thread, without the lock */
+    uint32_t published;
+    unsigned done_waiters; /* threads asleep on done */
     uint64_t started_ns;
     struct venus_stream_stats stats;
 };
@@ -63,6 +65,14 @@ static uint64_t now_ns(void)
 }
 
 static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
+
+/* The caller holds the lock. */
+static void wait_done(struct venus_streams *q)
+{
+    q->done_waiters++;
+    pthread_cond_wait(&q->done, &q->lock);
+    q->done_waiters--;
+}
 
 static struct sjob *slot(struct venus_streams *q, uint64_t seq)
 {
@@ -79,7 +89,7 @@ bool venus_streams_cancelled(const struct venus_streams *q)
  * job's start, never backwards. The caller holds the lock. */
 static void publish_locked(struct venus_streams *q)
 {
-    uint32_t limit = q->ring_head;
+    uint32_t limit = atomic_load(&q->ring_head);
     if (q->head_seq < q->tail_seq) {
         const uint32_t start = slot(q, q->head_seq)->start;
         if (!seq_ge(start, limit)) limit = start;
@@ -120,14 +130,21 @@ static void finish_locked(struct venus_streams *q, struct sjob *j)
     j->done = true;
     o->active = false;
     o->inflight--;
-    atomic_fetch_sub_explicit(&q->inflight, 1, memory_order_release);
+    /* Sequentially consistent, before publish_locked reads ring_head: venus_streams_publish relies on it. */
+    atomic_fetch_sub(&q->inflight, 1);
     while (q->head_seq < q->tail_seq && slot(q, q->head_seq)->done) {
         q->bytes_inflight -= slot(q, q->head_seq)->bytes;
         q->head_seq++;
     }
     publish_locked(q);
-    pthread_cond_broadcast(&q->done);
-    pthread_cond_broadcast(&q->work);
+    /* Wake only those who can use it: every wake-up of a sleeper is a trip to this lock, which the ring thread takes to submit. */
+    if (q->done_waiters)
+        pthread_cond_broadcast(&q->done);
+    /* This worker takes the next job itself.  A second one is only newly runnable if it waited behind this owner. */
+    if (atomic_load_explicit(&q->stopping, memory_order_acquire))
+        pthread_cond_broadcast(&q->work);
+    else if (o->inflight)
+        pthread_cond_signal(&q->work);
 }
 
 static void *worker_main(void *arg)
@@ -184,7 +201,8 @@ struct venus_streams *venus_streams_create(unsigned workers, const atomic_bool *
     q->publish = publish;
     q->nworkers = workers;
     q->head_seq = q->tail_seq = 1;
-    q->ring_head = q->published = head0;
+    atomic_init(&q->ring_head, head0);
+    q->published = head0;
     q->stats.workers = workers;
     q->started_ns = now_ns();
     for (unsigned i = 0; i < workers; i++) {
@@ -246,7 +264,7 @@ void *venus_streams_reserve(struct venus_streams *q, size_t bytes)
             (q->head_seq != q->tail_seq && q->bytes_inflight + bytes > VENUS_STREAMS_MAX_BYTES))) {
         if (!waited) begin = now_ns();
         waited = true;
-        pthread_cond_wait(&q->done, &q->lock);
+        wait_done(q);
     }
     if (waited) q->stats.wait_ns += now_ns() - begin;
     if (atomic_load_explicit(&q->stopping, memory_order_acquire)) {
@@ -335,7 +353,7 @@ bool venus_streams_touch(struct venus_streams *q, const void *owner)
             q->stats.touch_waits++;
         }
         waited = true;
-        pthread_cond_wait(&q->done, &q->lock);
+        wait_done(q);
     }
     if (waited) q->stats.wait_ns += now_ns() - begin;
     const bool ok = !owner_busy_locked(q, owner);
@@ -356,7 +374,7 @@ bool venus_streams_join_all(struct venus_streams *q)
             q->stats.join_waits++;
         }
         waited = true;
-        pthread_cond_wait(&q->done, &q->lock);
+        wait_done(q);
     }
     if (waited) q->stats.wait_ns += now_ns() - begin;
     /* Jobs dropped or cut short by a stop count as finished for the scheduler,
@@ -368,8 +386,14 @@ bool venus_streams_join_all(struct venus_streams *q)
 
 void venus_streams_publish(struct venus_streams *q, uint32_t head)
 {
+    if (!seq_ge(head, atomic_load_explicit(&q->ring_head, memory_order_relaxed)))
+        return;
+    atomic_store(&q->ring_head, head);
+    /* With a job in flight the head cannot pass that job's start, which is behind this one: there is nothing to publish, and the worker
+     * that finishes the job reads ring_head after it lowers inflight (both sequentially consistent), so it sees this value. */
+    if (atomic_load(&q->inflight))
+        return;
     pthread_mutex_lock(&q->lock);
-    if (seq_ge(head, q->ring_head)) q->ring_head = head;
     publish_locked(q);
     pthread_mutex_unlock(&q->lock);
 }
@@ -385,7 +409,7 @@ bool venus_streams_ordered(struct venus_streams *q, uint64_t seq)
             q->stats.ordered_waits++;
         }
         waited = true;
-        pthread_cond_wait(&q->done, &q->lock);
+        wait_done(q);
     }
     if (waited) q->stats.wait_ns += now_ns() - begin;
     const bool ok = q->head_seq >= seq;
