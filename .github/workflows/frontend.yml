@@ -76,7 +76,7 @@ jobs:
           PS5WL_RUNTIME_DIR: ${{ env.INNEROS_RUNTIME_DIR }}
           PS5WL_BUILD_VERSION: ${{ github.ref_name }}
           PS5WL_BUILD_COMMIT: ${{ github.sha }}
-          PS5WL_CORE_TAG: ${{ (github.ref_name == 'v0.1.67-pf317' && 'v0.1.72-pf177') || (github.ref_name == 'v0.1.67-pf316' && 'v0.1.72-pf177') || inputs.core_tag || env.CORE_TAG }}
+          PS5WL_CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
         run: |
           gpud_flags=(--host3d)
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
@@ -101,7 +101,7 @@ jobs:
             --destdir "$GITHUB_WORKSPACE/build/ps5/install-session"
       - name: Stage frontend artifacts and receipts
         env:
-          CORE_TAG: ${{ (github.ref_name == 'v0.1.67-pf317' && 'v0.1.72-pf177') || (github.ref_name == 'v0.1.67-pf316' && 'v0.1.72-pf177') || inputs.core_tag || env.CORE_TAG }}
+          CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
