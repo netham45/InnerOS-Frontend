@@ -67,7 +67,15 @@ struct sdk_pad {
  uint32_t data_seen;              /* the last sample logged of a privileged pad */
  unsigned data_logs;
  struct ps5_pad_vibration vibration;
+ /* A DualShock 4 on Bluetooth: Sony's pad driver keeps its motors at zero for a PS5 app, so its rumble goes through the core
+  * (hooks.pad_ds4_rumble), which writes it to the Bluetooth stack itself.  0 = scePadSetVibration. */
+ uint64_t ds4_addr;
+ unsigned player;
+ uint64_t ds4_sent_ns;            /* when the core last took (or was asked for) this pad's levels */
+ int ds4_rc;                      /* what the core last answered, logged on change */
 };
+/* Running motors are told to the core again this often: it stops them when it hears nothing for 2 s (core/target/ps5/ps5_bthid.c). */
+#define DS4_RUMBLE_RENEW_NS 500000000ull
 struct pad_feedback {
  uint32_t epoch;
  struct ps5_pad_vibration vibration;
@@ -288,7 +296,29 @@ static void open_devices(struct ps5_input *in, const int users[PS5WL_PAD_COUNT])
 }
 
 static void sdk_rumble(struct sdk_pad *p, struct ps5_pad_vibration v) {
- if (p->fd < 0 || (p->vibration.large_motor == v.large_motor && p->vibration.small_motor == v.small_motor))
+ if (p->fd < 0)
+  return;
+ const bool same = p->vibration.large_motor == v.large_motor && p->vibration.small_motor == v.small_motor;
+ if (p->ds4_addr && hooks.pad_ds4_rumble) {
+  /* Not scePadSetVibration as well: each call makes Sony's driver send its own zero motors over the core's. */
+  const uint64_t now = host_now_ns();
+  if (same && ((!v.large_motor && !v.small_motor) || now - p->ds4_sent_ns < DS4_RUMBLE_RENEW_NS))
+   return;
+  const int rc = hooks.pad_ds4_rumble(p->player, p->ds4_addr, v.large_motor, v.small_motor);
+  if (rc != p->ds4_rc) {
+   ps5log("pad player=%u user=%#x DualShock 4 %012llx: the core %s its rumble %02x/%02x (%d)", p->player + 1, p->user,
+    (unsigned long long)p->ds4_addr, rc ? "refused" : "took", v.large_motor, v.small_motor, rc);
+   p->ds4_rc = rc;
+  }
+  if (rc == 0 || rc == -ENODEV) {
+   /* -ENODEV: the core does not list this controller as a connected DualShock 4 (yet): asked again at the next renewal */
+   p->vibration = v;
+   p->ds4_sent_ns = now;
+   return;
+  }
+  p->ds4_addr = 0;                /* this core cannot (an older one, or no Bluetooth facts): as before */
+ }
+ if (same)
   return;
  p->vibration = v;
  int rc = scePadSetVibration(p->fd, &v);
@@ -302,6 +332,8 @@ static void sdk_pad_close(struct sdk_pad *p) {
   p->fd = -1;
   p->privileged = false;
   p->probe_polls = 0;
+  p->ds4_addr = 0;
+  p->ds4_rc = 0;
  }
  if (p->epoch & 1) p->epoch++;
 }
@@ -362,16 +394,20 @@ static void discover_pads(struct ps5_input *in, int users[PS5WL_PAD_COUNT]) {
  }
 }
 
-/* Which model just connected.  Logged for every connect, with what the library answered. */
-static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned connected) {
+/* Which model just connected.  Logged for every connect, with what the library answered.  `ds4_addr` (may be NULL): the Bluetooth
+ * address of a DualShock 4 on Bluetooth, else 0. */
+static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned connected, uint64_t *ds4_addr) {
  uint8_t info[PS5WL_PAD_INFO_BYTES] = {0};
  int device = -1;
  const int id_rc = scePadGetDeviceId(p->fd, &device);
  const int info_rc = id_rc ? id_rc : scePadGetDeviceInfo(device, info);
  const struct ps5wl_pad_ids ids = info_rc ? (struct ps5wl_pad_ids){0} : ps5wl_pad_info_ids(info);
  const char *name = ps5wl_pad_model_name(ids);
- ps5log("pad model player=%u user=%#x connected=%u id_rc=%#x device=%#x info_rc=%#x vendor=%04x product=%04x name=%s",
-  slot + 1, p->user, connected, id_rc, device, info_rc, ids.vendor, ids.product, name ? name : "(unknown: guest shows InnerOS Controller)");
+ const uint64_t bt = info_rc ? 0 : ps5wl_pad_info_bt_addr(info);
+ ps5log("pad model player=%u user=%#x connected=%u id_rc=%#x device=%#x info_rc=%#x vendor=%04x product=%04x transport=%u bt=%012llx name=%s",
+  slot + 1, p->user, connected, id_rc, device, info_rc, ids.vendor, ids.product, info[0], (unsigned long long)bt,
+  name ? name : "(unknown: guest shows InnerOS Controller)");
+ if (ds4_addr) *ds4_addr = ps5wl_pad_is_ds4(ids) ? bt : 0;
  return name;
 }
 
@@ -385,7 +421,7 @@ static void report_unconnected_pad(struct sdk_pad *p, unsigned slot) {
  p->idle_device = device;
  p->idle_rc = rc;
  ps5log("pad not connected player=%u user=%#x id_rc=%#x device=%#x", slot + 1, p->user, rc, device);
- if (!rc && device != -1) (void)identify_pad(p, slot, 0);
+ if (!rc && device != -1) (void)identify_pad(p, slot, 0, NULL);
 }
 
 /* A DualShock 4 a PS5 title is refused does not report as connected: about every 2 s look at an unconnected pad as a privileged reader,
@@ -455,7 +491,12 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
     int mode = scePadSetVibrationMode(p->fd, 2);
     int light = scePadSetLightBar(p->fd, &colors[slot]);
     ps5log("pad connected player=%u user=%#x vibration_mode=%#x light_bar=%#x", slot + 1, p->user, mode, light);
-    p->name = identify_pad(p, slot, 1);
+    p->name = identify_pad(p, slot, 1, &p->ds4_addr);
+    p->player = slot;
+    p->ds4_rc = 0;
+    if (p->ds4_addr && hooks.pad_ds4_rumble)
+     ps5log("pad player=%u DualShock 4 on Bluetooth %012llx: its rumble goes through the core (Sony's pad driver keeps a DualShock 4's motors "
+      "at zero for a PS5 app)", slot + 1, (unsigned long long)p->ds4_addr);
    } else {
     ps5log("pad disconnected player=%u user=%#x", slot + 1, p->user);
    }

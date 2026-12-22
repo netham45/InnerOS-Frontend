@@ -25,6 +25,20 @@ static inline int ps5wl_pad_is_ds4(struct ps5wl_pad_ids ids)
 	return ids.vendor == 0x054c && (ids.product == 0x05c4 || ids.product == 0x09cc || ids.product == 0x0ba0);
 }
 
+/* The record is the kernel's pad entry from its transport byte on (10.60): byte 0 the transport (1 = Bluetooth), bytes 8..15 the
+ * controller's Bluetooth address.  0: not on Bluetooth. */
+#define PS5WL_PAD_INFO_BLUETOOTH 1u
+static inline uint64_t ps5wl_pad_info_bt_addr(const uint8_t info[PS5WL_PAD_INFO_BYTES])
+{
+	uint64_t addr = 0;
+
+	if (info[0] != PS5WL_PAD_INFO_BLUETOOTH)
+		return 0;
+	for (unsigned i = 0; i < 8; i++)
+		addr |= (uint64_t)info[8 + i] << (8 * i);
+	return addr;
+}
+
 /* NULL: unknown. */
 static inline const char *ps5wl_pad_model_name(struct ps5wl_pad_ids ids)
 {

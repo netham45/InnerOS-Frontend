@@ -981,6 +981,11 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			a->rumble[3] = (struct lkl_input_rumble){ 0xba00, 0x4300 };
 			return 0;
 		}
+		if (a->action == LKL_BRIDGE_A_PAD_DS4_RUMBLE) {
+			CHECK(a->size == sizeof(*a) && a->input_kind == LKL_INPUT_GAMEPAD_2 && a->ds4.addr_lo == 0xd2a15f3du &&
+					a->ds4.addr_hi == 0x1c66u && a->ds4.strong == 0xc0 && a->ds4.weak == 0x28, "DualShock 4 rumble ABI");
+			return -ENODEV;
+		}
 		if (a->action == LKL_BRIDGE_A_INPUT) {
 			if (script_test_mode && core_state == LKL_STATE_RUNNING &&
 					a->size == sizeof(*a) && a->input_n > 0 &&
@@ -1921,6 +1926,8 @@ int main(void) {
 			ps5wl_session_pad_present(PS5WL_PAD_COUNT, true, NULL) == -EINVAL, "fourth gamepad can hotplug");
 	CHECK(ps5wl_session_pad_rumble(rumble) == 0 && rumble[0].strong == 0 &&
 			rumble[3].strong == 0xba00 && rumble[3].weak == 0x4300, "read all four FF outputs in player order");
+	CHECK(ps5wl_session_pad_ds4_rumble(1, 0x1c66d2a15f3dull, 0xc0, 0x28) == -ENODEV &&
+			ps5wl_session_pad_ds4_rumble(PS5WL_PAD_COUNT, 1, 1, 1) == -EINVAL, "DualShock 4 rumble reaches the core with its address, the core's answer back");
 	/* A complete preflight precedes any input. The fake exposes guest
 	 * process readiness independently of the key and touchpad bridge. */
 	static const char recipe[] = "wait greeter\nclick 700 400\n"

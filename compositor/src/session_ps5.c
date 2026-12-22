@@ -3603,6 +3603,15 @@ int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name) {
 	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
 }
 
+int ps5wl_session_pad_ds4_rumble(unsigned slot, uint64_t addr, uint8_t strong, uint8_t weak) {
+	if (slot >= LKL_INPUT_GAMEPADS)
+		return -EINVAL;
+	struct lkl_ctl_bridge_args args = { .size = sizeof(args), .action = LKL_BRIDGE_A_PAD_DS4_RUMBLE,
+		.input_kind = lkl_input_gamepad_kind(slot) };
+	args.ds4 = (struct lkl_input_ds4_rumble){ (uint32_t)addr, (uint32_t)(addr >> 32), strong, weak };
+	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
+}
+
 int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble) {
 	struct lkl_ctl_bridge_args args = { .size = sizeof(args), .action = LKL_BRIDGE_A_PAD_RUMBLE };
 	int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);

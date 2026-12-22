@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
 #include <time.h>
 #include <stdarg.h>
@@ -87,14 +88,19 @@ int scePadSetVibrationMode(int h, int m) {
 int scePadSetVibration(int h, const struct ps5_pad_vibration *v) {
 	assert(pad_open[h - 4]); motors[h - 4] = *v; return 0;
 }
-/* The library's device record, per user: DualSense, DualShock 4, DualSense Edge, a pad of another maker, and user 9's Access controller. */
+/* The library's device record, per user: DualSense, DualShock 4 on Bluetooth, DualSense Edge, a pad of another maker, and user 9's
+ * Access controller.  The record starts at the kernel pad entry's transport byte (1 = Bluetooth) with the address at byte 8. */
+#define DS4_ADDR 0x1c66d2a15f3dull
 int scePadGetDeviceId(int h, int *id) { assert(pad_open[h - 4]); *id = 100 + h - 4; return 0; }
 int scePadGetDeviceInfo(int id, void *out) {
-	static const struct { uint16_t vendor, product; } models[10] = {
-		[1] = { 0x054c, 0x0ce6 }, [2] = { 0x054c, 0x09cc }, [3] = { 0x054c, 0x0df2 }, [4] = { 0x0f0d, 0x0ce6 }, [9] = { 0x054c, 0x0e5f },
+	static const struct { uint16_t vendor, product; uint8_t transport; uint64_t addr; } models[10] = {
+		[1] = { 0x054c, 0x0ce6, 1, 0x1111 }, [2] = { 0x054c, 0x09cc, 1, DS4_ADDR }, [3] = { 0x054c, 0x0df2, 0, 0 }, [4] = { 0x0f0d, 0x0ce6, 1, 0x4444 },
+		[9] = { 0x054c, 0x0e5f, 1, 0x9999 },
 	};
 	unsigned char *r = out;
 	assert(id > 100 && id < 110);
+	r[0] = models[id - 100].transport;
+	for (unsigned i = 0; i < 8; i++) r[8 + i] = (unsigned char)(models[id - 100].addr >> (8 * i));
 	r[16] = (unsigned char)models[id - 100].vendor; r[17] = (unsigned char)(models[id - 100].vendor >> 8);
 	r[18] = (unsigned char)models[id - 100].product; r[19] = (unsigned char)(models[id - 100].product >> 8);
 	return 0;
@@ -169,6 +175,18 @@ static int h_guest_present(unsigned slot, bool connected, const char *name) {
 	return 0;
 }
 static int h_guest_rumble(struct ps5wl_pad_rumble *out) { memcpy(out, rumble, sizeof(rumble)); return 0; }
+/* The core's DualShock 4 rumble: what it was last told, and how often. */
+static unsigned ds4_calls, ds4_player;
+static uint64_t ds4_addr;
+static uint8_t ds4_large, ds4_small;
+static int ds4_answer;          /* nonzero: the core refuses (and takes nothing) */
+static int h_ds4_rumble(unsigned slot, uint64_t addr, uint8_t large, uint8_t small) {
+	ds4_calls++;
+	if (ds4_answer) return ds4_answer;
+	ds4_player = slot; ds4_addr = addr; ds4_large = large; ds4_small = small;
+	return 0;
+}
+static bool ds4_running(uint8_t large, uint8_t small) { return ds4_player == 1 && ds4_addr == DS4_ADDR && ds4_large == large && ds4_small == small; }
 static bool h_modal(void *d) { (void)d; return modal_flag; }
 static void h_quit(void *d) { (void)d; quit_requests++; }
 static int h_guest_input(unsigned kind, const struct ps5wl_pad_event *e, unsigned count) {
@@ -372,7 +390,7 @@ int main(void) {
 	test_input_revalidate(&backend);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
 	static const struct ps5_input_hooks hooks = {.quit_request = h_quit, .modal = h_modal, .lane_post = h_guest_input,
-		.lane_pad_present = h_guest_present, .lane_pad_rumble = h_guest_rumble};
+		.lane_pad_present = h_guest_present, .lane_pad_rumble = h_guest_rumble, .pad_ds4_rumble = h_ds4_rumble};
 	ps5_input_set_hooks(&hooks);
 	const unsigned keyboard_opens0 = keyboard_opens, mouse_opens0 = mouse_opens;
 	input = ps5_input_create(&backend, display);
@@ -615,22 +633,75 @@ int main(void) {
 	reset_script();
 	for (unsigned i = 0; i < 12; i++) *add_step() = attached;
 	run_script();
-	assert(motors[2].large_motor == 0xc0 && motors[2].small_motor == 0x28);
+	/* the DualShock 4 on Bluetooth rumbles through the core, never through the library (whose driver mutes it) */
+	assert(ds4_running(0xc0, 0x28) && !motors[2].large_motor && !motors[2].small_motor);
 	assert(motors[4].large_motor == 0x10 && motors[4].small_motor == 0xe0);
 	assert(!motors[1].large_motor && !motors[3].large_motor);
+	/* a change goes out at once; running motors are renewed about every 500 ms and not every poll */
+	rumble[1] = (struct ps5wl_pad_rumble){ 0x3000, 0x9000 };
+	unsigned calls0 = ds4_calls;
+	reset_script();
+	for (unsigned i = 0; i < 300; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_running(0x30, 0x90) && ds4_calls - calls0 >= 2 && ds4_calls - calls0 <= 6 && !motors[2].large_motor);
 
 	reset_script();
 	for (unsigned i = 0; i < 8; i++) {
 		st = add_step(); *st = attached; st->extra[0].connected = 0;
 	}
 	run_script();
-	assert(!published[1] && detaches[1] == 1 && pad_open[2] && !motors[2].large_motor && !motors[2].small_motor);
+	assert(!published[1] && detaches[1] == 1 && pad_open[2] && ds4_running(0, 0) && !motors[2].large_motor);   /* stopped */
 	assert(motors[4].small_motor == 0xe0 && detaches[3] == 0);
+	calls0 = ds4_calls;
 	reset_script();
 	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
 	run_script();
-	assert(published[1] && attaches[1] == 2 && lights[2] == 2 && !motors[2].large_motor);
+	assert(published[1] && attaches[1] == 2 && lights[2] == 2 && ds4_running(0, 0) && ds4_calls == calls0 && !motors[2].large_motor);
 	assert(guest_event(PS5WL_PAD_GAMEPAD_2, 1, 0x130, 1));
+
+	/* a core that cannot (an older one): the library as before */
+	rumble[1] = (struct ps5wl_pad_rumble){ 0x2000, 0x1000 };
+	ds4_answer = -EINVAL;
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	assert(motors[2].large_motor == 0x20 && motors[2].small_motor == 0x10);
+	ds4_answer = 0;
+	rumble[1] = (struct ps5wl_pad_rumble){0};
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	assert(!motors[2].large_motor && ds4_running(0, 0));
+	/* the next connection asks the core again */
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) { st = add_step(); *st = attached; st->extra[0].connected = 0; }
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	rumble[1] = (struct ps5wl_pad_rumble){ 0x4400, 0x5500 };
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_running(0x44, 0x55) && !motors[2].large_motor);
+	/* not listed by the core yet: asked again at the renewal, never the library */
+	ds4_answer = -ENODEV;
+	rumble[1] = (struct ps5wl_pad_rumble){ 0x6600, 0x7700 };
+	calls0 = ds4_calls;
+	reset_script();
+	for (unsigned i = 0; i < 200; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_calls - calls0 >= 2 && ds4_calls - calls0 <= 4 && !motors[2].large_motor);
+	ds4_answer = 0;
+	reset_script();
+	for (unsigned i = 0; i < 200; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_running(0x66, 0x77));
+	rumble[1] = (struct ps5wl_pad_rumble){0};
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_running(0, 0));
+	attaches[1] = 2; detaches[1] = 1;
+	lights[2] = 2; vibration_modes[2] = 2;
 
 	/* The system refuses the title the DualShock 4: it stops reporting, then answers the privileged look and is used as before. */
 	ds4_refused = true;
@@ -668,10 +739,25 @@ int main(void) {
 	assert(published[1] && published[3] && !motors[4].large_motor && !motors[4].small_motor);
 	puts("gamepads: four independent input / LED / FF routes, reconnect, logout/replacement and focus mute");
 
+	/* the app quits while the DualShock 4 rumbles: its stop goes out as the input closes */
+	users[2] = 2;                       /* user 9 logs out; the DualShock 4's user takes player 2's seat again */
+	set_guest(true, true);
+	reset_script();
+	for (unsigned i = 0; i < 300; i++) *add_step() = attached;
+	run_script();
+	assert(pad_open[2] && published[1]);
+	rumble[1] = (struct ps5wl_pad_rumble){ 0xff00, 0xff00 };
+	reset_script();
+	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
+	run_script();
+	assert(ds4_running(0xff, 0xff) && !motors[2].large_motor);
+
 	wl_list_remove(&l_pad_key.link);
 	wl_list_remove(&l_motion.link); wl_list_remove(&l_button.link); wl_list_remove(&l_axis.link);
 	wl_list_remove(&pad_l_motion.link); wl_list_remove(&pad_l_button.link); wl_list_remove(&pad_l_axis.link);
 	ps5_input_destroy(input);
+	assert(ds4_running(0, 0));
+	puts("DualShock 4 rumble: through the core (start, change, renewal, stop at disconnect and at exit), the library only for a core that cannot");
 	puts("INPUT_PATH_HOST PASS");
 	return 0;
 }

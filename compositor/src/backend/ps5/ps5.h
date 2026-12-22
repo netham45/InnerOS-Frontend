@@ -135,6 +135,9 @@ struct ps5_input_hooks {
  int (*lane_post)(unsigned kind, const struct ps5wl_pad_event *, unsigned count);
  int (*lane_pad_present)(unsigned slot, bool connected, const char *name);    /* name: the model (NULL = unknown) */
  int (*lane_pad_rumble)(struct ps5wl_pad_rumble *rumble);
+ /* Player `slot`'s DualShock 4 on Bluetooth (`addr` from the pad library's device record) gets these levels through the core, which
+  * writes them to the Bluetooth stack itself.  Negative errno = not taken (the caller uses scePadSetVibration). */
+ int (*pad_ds4_rumble)(unsigned slot, uint64_t addr, uint8_t large, uint8_t small);
 };
 /* Who owns the native input right now.  The compositor loop publishes it whenever it changes (focus, prompt, session state) as one atomic word (it never
  * waits for the input thread); the input thread applies it before it samples again, and a device that stops being the guest's is released in the guest

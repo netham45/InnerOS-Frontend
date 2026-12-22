@@ -49,6 +49,8 @@ int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events
 struct ps5wl_pad_rumble;
 int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name);
 int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble);
+/* Player `slot`'s DualShock 4 on Bluetooth rumbles through the core (LKL_BRIDGE_A_PAD_DS4_RUMBLE): 0 or a negative errno. */
+int ps5wl_session_pad_ds4_rumble(unsigned slot, uint64_t addr, uint8_t strong, uint8_t weak);
 /* The installer sends a single fully preflighted fixed-path recipe over a
  * private native socket only when PS5WL_SCRIPTED_INPUT=1. */
 int ps5wl_session_script_submit(const char *data, size_t len);

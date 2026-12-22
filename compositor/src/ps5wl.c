@@ -754,6 +754,10 @@ static int ps5_lane_pad_rumble(struct ps5wl_pad_rumble *rumble) {
 	return ps5wl_session_pad_rumble(rumble);
 }
 
+static int ps5_pad_ds4_rumble(unsigned slot, uint64_t addr, uint8_t large, uint8_t small) {
+	return ps5wl_session_pad_ds4_rumble(slot, addr, large, small);
+}
+
 /* The compositor loop tells the input thread who owns the native input.  Called wherever one of the inputs of that decision changes
  * (focus, the quit prompt, the session, the toplevel list) and on a timer for the session state, which changes without a callback. */
 static void server_publish_input_route(struct tinywl_server *server) {
@@ -3179,6 +3183,7 @@ static int compositor_main(int argc, char *argv[]) {
 		hooks.lane_post = ps5_lane_post;
 		hooks.lane_pad_present = ps5_lane_pad_present;
 		hooks.lane_pad_rumble = ps5_lane_pad_rumble;
+		hooks.pad_ds4_rumble = ps5_pad_ds4_rumble;
 #endif
 		ps5_input_set_hooks(&hooks);
 	}
