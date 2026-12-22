@@ -36,5 +36,17 @@ int main(void)
 	assert(!ps5wl_display_description(raw, sizeof(raw), out, sizeof(out)));
 	memset(raw, 0, sizeof(raw));
 	assert(!ps5wl_display_description(raw, sizeof(raw), out, sizeof(out)));
+
+	/* What a console returned: block count 2, then a base block whose first header byte is 1. */
+	static const char seen[] = "0201ffffffffffff0006d8360000000000101c010380a05a780aee91a3544c99260f50542108008180d1c001010101010101010101010108e80030f2705a80b0"
+				   "588a0040846300001e6fc200a0a0a055503020350040846300001e000000fc004156542047433537330a202020000000fd0018781eff77000a20202020202001"
+				   "91";
+	for (unsigned i = 0; 2 * i + 1 < sizeof(seen); ++i) {
+		unsigned v;
+		assert(sscanf(seen + 2 * i, "%2x", &v) == 1);
+		raw[i] = (uint8_t)v;
+	}
+	assert(ps5wl_display_description(raw, sizeof(raw), out, sizeof(out)));
+	assert(!strcmp(out, "monitor:AVX:0036:AVT GC573"));
 	return 0;
 }

@@ -1,4 +1,6 @@
-/* The connected TV's or monitor's identity, from the EDID sceVideoOutGetHdmiRawEdid_ returns (firmware 10.60: a 513-byte buffer).
+/* The connected TV's or monitor's identity, from the EDID sceVideoOutGetHdmiRawEdid_ returns (firmware 10.60: a 513-byte buffer: a block
+ * count, then the blocks).  Seen on a console (an AVerMedia capture card): the first header byte is 1, not 0, and the block's checksum
+ * holds with it, so that byte is not tested.
  *
  * The result is the output's description, "monitor:PPP:XXXX:name" (PNP manufacturer id, product code in hex, monitor name descriptor):
  * the core builds the guest's EDID identity from it.  An EDID without a readable name gives none. */
@@ -22,11 +24,11 @@ static inline bool ps5wl_display_description(const uint8_t *raw, size_t size, ch
 		const uint8_t *e = raw + at;
 		uint8_t sum = 0;
 
-		if (memcmp(e, header, sizeof(header)))
+		if (memcmp(e + 1, header + 1, sizeof(header) - 1))
 			continue;
 		for (unsigned i = 0; i < 128; ++i)
 			sum = (uint8_t)(sum + e[i]);
-		if (sum)
+		if (sum && (uint8_t)(sum - e[0]))		/* as returned, or with the header byte the standard has */
 			continue;
 		const unsigned mfg = (unsigned)e[8] << 8 | e[9];
 		char pnp[4] = { 0 };
