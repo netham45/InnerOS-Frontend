@@ -3287,11 +3287,21 @@ static void virgl_begin_guest(void) { (void)virgl_enter(false, false); }
 /* Release the EGL context this thread holds, if it holds one.  A lock hold that never bound a GL context (the closing client's 1 ms idle poll, a registry or
  * metadata section) has nothing to release: no eglMakeCurrent, so no display-mutex round trip under virgl_lock.  eglGetCurrentContext reads only the
  * thread's own EGL state (no display lock). */
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+static _Thread_local bool virgl_test_slow_unbind;    /* native host test: this thread's next release of a context takes 2 s, as the console's driver can */
+#endif
 static void virgl_unbind_current(void)
 {
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     if (eglGetCurrentContext() == EGL_NO_CONTEXT)
         return;
+#endif
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    if (virgl_test_slow_unbind) {
+        virgl_test_slow_unbind = false;
+        gpud_note("synthetic guest GL context unbind begin");
+        nanosleep(&(struct timespec){.tv_sec = 2}, NULL);
+    }
 #endif
     vrend_winsys_make_context_current(NULL);
 }
@@ -7227,6 +7237,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             /* The private EGL context just needs the live display and share
              * root. The client is joined before renderer teardown. */
             virgl_renderer_gl_context prepared = virgl_renderer_prepare_guest_gl(c->name);
+            virgl_owner_enter(c);     /* for the unbind of the new context: after the lock, by virgl_owner_leave */
             virgl_begin_guest();      /* nothing to bind: the new context binds itself in publish */
             uint32_t id = virgl_next_ctx < 0x80000000u ? virgl_next_ctx++ : 0;
             virgl_unlock_armed = true;       /* the new context's first bind lends the lock (vrend 0185); the context is private until published */
@@ -7235,6 +7246,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             virgl_unlock_armed = false;
             if (rc) {
                 virgl_end();
+                virgl_owner_leave(c);
                 util_hash_table_destroy(c->virgl_owned);
                 c->virgl_owned = NULL;
 #ifdef PS5WL_PS5
@@ -7249,8 +7261,15 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             virgl_contexts_created++;
             GPUD_PF_START(at);
             GPUD_PF_MARK(GPUD_VTEST_CONTEXT, at, gpud_pf_request(), gpud_pf_vctx(c), p[0]);
+            /* publish left the new context current: virgl_end must not release it under the lock (that eglMakeCurrent waited 2.5-4.3 s
+             * in the driver on pf253, with every other GL client behind the lock) */
+            virgl_prebound_gl = c->virgl_gl;
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+            virgl_test_slow_unbind = !strcmp(c->name, "slow-native-context-unbind");
+#endif
             virgl_flush_all_deferred_locked(c);
             virgl_end();
+            virgl_owner_leave(c);
 #if defined(PS5WL_PS5) && PS5WL_GPUD_VTEST_TRACE
             ps5log("gpud vtest CONTEXT_INIT ok fd=%d name=%s capset=%u ctx=%u",
                    c->fd, c->name, p[0], id);

@@ -9,6 +9,7 @@ A different context must create and unref a real HOST3D GL blob and retire
 its own fence during that interval. Later fences on the slow timeline must
 stay ordered, even while a third context closes.
 Independent GL buffer work and a fence also pass a delayed context create.
+A new context's release from its creating thread holds no lock.
 A native-ready fence without queries can publish during held resource work.
 Only the reserved generation waits during native resource preparation.
 An unrelated framebuffer clear and readback pass a held GLSL translation.
@@ -854,6 +855,21 @@ def check_proven_pinned_release(path, log, server, other):
     print('PASS proven private HOST3D release excludes just its ID and preserves backing bytes')
 
 
+def check_new_context_release(path, log, server):
+    with context(path, 'release-bystander') as other:
+        create_blob(other, 8900)
+        with context(path, 'slow-native-context-unbind', await_create=False) as created:
+            wait_for_marker(log, server, 'synthetic guest GL context unbind begin')
+            start = time.monotonic()
+            create_blob(other, 8901)
+            elapsed = time.monotonic() - start
+            if elapsed >= 1:
+                raise RuntimeError(f'CREATE_BLOB waited {elapsed:.3f}s on a new context being released under the GL lock')
+            receive(created, 10, 0)
+            create_blob(created, 8902)    # the released context binds again for its owner's requests
+    print(f'PASS independent GL work={elapsed:.3f}s while a new context is released')
+
+
 def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER, *, count=1):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
@@ -894,6 +910,7 @@ def main(executable):
                     time.sleep(.05)
                 else:
                     raise RuntimeError('vtest did not start')
+                check_new_context_release(work / 'vtest', log, server)
                 check_first_context_transition(work / 'vtest', log, server)
                 check_unbound_shared_detach(work / 'vtest', log, server)
                 with context(work / 'vtest', 'slow-fence-ctx10') as slow, \
