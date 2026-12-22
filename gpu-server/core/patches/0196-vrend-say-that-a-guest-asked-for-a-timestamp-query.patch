@@ -1,21 +1,23 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] vrend: say that a guest issued a timestamp query
+Subject: [PATCH] vrend: say which query types a guest makes
 
-A console session carried no "guest timestamp queries" line, which is printed when a timestamp result is moved onto the guest's clock: the log could not tell a guest that issues no timestamp query from one whose results are read by another path. One line at the first issued query, with whether the guest clock was known.
+A console session made 83,000 queries and carried no "guest timestamp queries" line, which is printed when a timestamp result is moved onto the guest's clock: the log could not tell which queries those were. One line the first time each query type is created, with whether the guest clock is known.
 
 ---
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -14765,6 +14765,12 @@
-       if (q->gltype == GL_TIMESTAMP && !has_feature(feat_timer_query)) {
-          report_gles_warn(ctx, GLES_WARN_TIMESTAMP);
-       } else if (q->gltype == GL_TIMESTAMP) {
-+         static bool said;
-+         if (!said) {
-+            said = true;
-+            virgl_info("vrend: guest timestamp query issued, guest clock %s\n",
-+                       vrend_guest_now_ns && vrend_guest_now_ns() ? "known" : "unknown");
-+         }
-          glQueryCounter(q->id, q->gltype);
-       } else {
-          /* remove from active query list for this context */
+@@ -14632,6 +14632,14 @@
+ 
+    vrend_resource_reference(&q->res, res);
+ 
++   /* Once per type: a console log tells which queries the guest makes, and so whether any result should be moved to its clock. */
++   static uint32_t types_said;
++   if (q->type < 32 && !(types_said & (1u << q->type))) {
++      types_said |= 1u << q->type;
++      virgl_info("vrend: guest timestamp record: first guest query of virgl type %u%s, guest clock %s\n", q->type,
++                 q->type == PIPE_QUERY_TIMESTAMP ? " (timestamp)" : "", vrend_guest_now_ns && vrend_guest_now_ns() ? "known" : "unknown");
++   }
++
+    switch (q->type) {
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+       q->gltype = GL_SAMPLES_PASSED_ARB;

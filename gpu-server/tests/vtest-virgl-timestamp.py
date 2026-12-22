@@ -86,6 +86,11 @@ def run(exe):
         finally:
             server.kill()
             server.wait()
+            said = (work / 'gpud.log').read_text(errors='replace')
+        for line in ('first guest query of virgl type 2 (timestamp), guest clock known', 'vrend: guest timestamp queries: host GPU clock is'):
+            if line not in said:
+                print('gpud log lacks: ' + line)
+                ok = False
     print('VTEST_VIRGL_TIMESTAMP_RESULT ' + ('PASS' if ok else 'FAIL: the result is on the host clock, not the guest\'s'))
     return 0 if ok else 1
 
