@@ -183,9 +183,9 @@ jobs:
           PY
       # A changed id empties every user's shader cache. A release that means to says so: the tagged commit's
       # message has the line "Shader-cache-reset: intended" (manual runs: the cache_reset_intended input).
-      - name: Check the shader cache ids against the previous release
+      # It also records the new ids in that file; a manual run of the same source prints them.
+      - name: Check the shader cache ids against env/shader-cache-ids.json
         env:
-          GH_TOKEN: ${{ github.token }}
           CACHE_RESET_INTENDED: ${{ inputs.cache_reset_intended }}
         run: python3 .github/shader_cache_ids.py "$RUNNER_TEMP/frontend-release"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

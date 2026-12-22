@@ -4,6 +4,8 @@ name: Frontend toolchain image
 # (toolchain_image). This is the only workflow that makes one. apt.llvm.org replaces
 # its packages all the time, so the compiler is kept as a finished image, not rebuilt.
 # A new image is a compiler change: it can reset users' shader caches.
+# Do NOT purge the package ghcr.io/netham45/inneros-frontend-toolchain (or its versions) when cleaning up old
+# releases and caches: env/env.lock.json names its image by digest, and it cannot be rebuilt the same.
 on:
   workflow_dispatch:
     inputs:
