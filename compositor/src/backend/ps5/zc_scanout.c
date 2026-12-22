@@ -120,6 +120,8 @@ struct ps5_zc_scanout {
     struct ps5_import_svc *svc;
     struct wl_event_source *svc_source;
     bool render_inflight;     /* a commit was made whose render has not been reported complete (ps5_zc_scanout_render_complete) */
+    bool direct_on_screen;    /* the last commit scanned a guest image out: the display reads it until the next commit's flip */
+    uint64_t last_frame;      /* handle of the image the last answered or composed frame was in */
     struct zc_grave *graveyard;
     struct wl_event_source *stall_timer;
     struct ps5_path_log paths;
@@ -768,11 +770,25 @@ static void note_path(struct ps5_zc_scanout *owner, const struct wlr_output_stat
         path == PS5_PATH_DIRECT ? "" : ps5_scanout_path_name(path), commit_seq, suppressed);
 }
 
-/* A frame of a guest image is READ by the commit that shows it. Composited: by its render pass, which the PS5's host-memory renderer submits without a CPU wait (wlroots
- * patch 0005) and the backend's render worker completes. Scanned out directly: by the display, from the flip until the next one. The backend decides when the commit's
- * frame is done (direct_scanout.h, ps5_done_*) and calls ps5_zc_scanout_render_complete, which answers `done`: only then may the guest rewrite the image. A composited
- * frame is free at its render's completion, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest that waits for done at
- * ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the backend. This listener only records which frames the commit took. */
+static void image_done(struct ps5_zc_image *image, uint32_t commit_seq) {
+    image->pending = false;
+    image->composed = false;
+    ZT(image->owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
+    ps5_zc_image_send_done(image->resource, image->pending_seq);
+    PCOMP_EVENT(COMP_ZC_DONE, commit_seq, image->pending_seq, image->handle);
+    PDISP_ZC_DONE(image->handle, image->pending_seq);
+}
+
+/* `done` of frame N is the guest's page flip: it may then rewrite any buffer it showed before N, never N itself before the `done` of the frame after it.  So N is
+ * answered as soon as nothing older is still read, which for a commit is usually at once: the flip before it has completed, so the render before it has too, and
+ * N's own read (this commit's render pass, submitted without a CPU wait, wlroots patch 0005) goes on while the guest draws N+1.  The next frame cannot be committed,
+ * and so not answered, before N's render has completed and N has flipped: the guest runs at most one frame ahead.  Not at once, but when the backend says the commit is
+ * done (ps5_zc_scanout_render_complete; direct_scanout.h, ps5_done_*):
+ *   - a guest image is on screen itself (the display reads it until this commit's flip);
+ *   - the render before this one never completed (failed wait: no proof);
+ *   - the frame is in the same image as the one before (the guest draws into what it shows: it could rewrite N while N is read).
+ * The composed buffer stays held through the flip by the backend; answering at the flip instead capped a guest that waits for done at ~30 Hz (present -> done 28.5 ms
+ * average). */
 static void output_commit(struct wl_listener *listener, void *event_data) {
     PS5_SAFETY_MARK_CALLBACK("zc_output_commit");
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_commit);
@@ -781,6 +797,8 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
     const uint32_t commit_seq = owner->output->commit_seq;
     PDISP_ZC_COMMIT_BEGIN(commit_seq);
     note_path(owner, event->state, commit_seq);
+    const bool older_read = owner->direct_on_screen || owner->render_inflight;
+    owner->direct_on_screen = event->state->buffer->impl == &zc_buffer_impl;
     owner->render_inflight = true;
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
@@ -789,6 +807,10 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
             image->composed = true;
             image->render_seq = commit_seq;
             PCOMP_EVENT(COMP_ZC_BIND, commit_seq, image->pending_seq, image == owner->active);
+            const bool redrawn = image->handle == owner->last_frame;
+            owner->last_frame = image->handle;
+            if (!older_read && !redrawn)
+                image_done(image, commit_seq);
         }
     }
 }
@@ -797,14 +819,8 @@ void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commi
     PS5_SAFETY_MARK_CALLBACK("zc_render_complete");
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
-        if (image->pending && image->composed && (int32_t)(commit_seq - image->render_seq) >= 0) {
-            image->pending = false;
-            image->composed = false;
-            ZT(owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
-            ps5_zc_image_send_done(image->resource, image->pending_seq);
-            PCOMP_EVENT(COMP_ZC_DONE, commit_seq, image->pending_seq, image->handle);
-            PDISP_ZC_DONE(image->handle, image->pending_seq);
-        }
+        if (image->pending && image->composed && (int32_t)(commit_seq - image->render_seq) >= 0)
+            image_done(image, commit_seq);
     }
     owner->render_inflight = false;
     while (owner->graveyard) {

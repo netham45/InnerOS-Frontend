@@ -266,15 +266,20 @@ static unsigned scene_nodes(void) {
 	wl_list_for_each(node, &scene->tree.children, link) n++;
 	return n;
 }
-struct commit_arg { uint32_t seq; };
+struct commit_arg { uint32_t seq; bool direct; };
 static void emit_present(void *a) {
 	struct commit_arg *c = a;
-	/* the backend's commit event: the render pass is SUBMITTED, not complete; done follows ps5_zc_scanout_render_complete */
-	struct wlr_output_state state = {.committed = WLR_OUTPUT_STATE_BUFFER};
+	/* the backend's commit event: the render pass is SUBMITTED, not complete. The committed buffer is a render target, or (direct) the shown guest image itself. */
+	static struct wlr_buffer render_target;
+	struct wlr_output_state state = {.committed = WLR_OUTPUT_STATE_BUFFER, .buffer = &render_target};
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &scene->tree.children, link)
+		if (c->direct && node->enabled && node->type == WLR_SCENE_NODE_BUFFER) state.buffer = wlr_scene_buffer_from_node(node)->buffer;
+	assert(state.buffer && (state.buffer != &render_target) == c->direct);
 	struct wlr_output_event_commit ev = {.output = &output, .state = &state};
 	wl_signal_emit_mutable(&output.events.commit, &ev);
 }
-static void commit_seq(uint32_t seq) { struct commit_arg a = {seq}; on_server(emit_present, &a); sync_client(); }
+static void commit_seq(uint32_t seq, bool direct) { struct commit_arg a = {seq, direct}; on_server(emit_present, &a); sync_client(); }
 static uint32_t hw_seq;
 /* backend.c render_ready(): the render worker saw the commit's timeline complete.
  * Failing mutants (this test only; each must abort it):  -DZCRW_MUTANT_NO_COMPLETE  the completion is never reported;
@@ -290,7 +295,8 @@ static void complete_render(uint32_t seq) {
 	on_server(render_complete_cb, &seq); sync_client();
 #endif
 }
-static void commit_only(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq); }
+static void commit_only(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq, false); }
+static void commit_direct(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq, true); }
 static void flip(void) { commit_only(); complete_render(hw_seq); }
 static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
 static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
@@ -619,20 +625,52 @@ int main(void) {
 	destroy_image(unknown);
 	puts("forged descriptor -> EACCES, unknown handle -> ENOENT (never 35)");
 
-	/* 10b. done waits for the render: a commit only composes; the guest image is answered, and an image destroyed while the
-	 * render may still sample it is released, when the render completes. */
+	/* 10b. A composited frame is answered at its commit, so the guest draws the next one while this render is still running; an image destroyed while the render may
+	 * sample it is released when the render completes. Without that early answer the first assertion fails. */
 	{
+		present(img[0], 699); flip();
 		unsigned d0 = retry->done_count;
 		present(retry, 700);
 		commit_only();
-		assert(retry->done_count == d0);                                   /* composed, render not complete: no done */
+		assert(retry->done_count == d0 + 1 && retry->last_done == 700);     /* render still running */
 		unsigned rel0 = releases;
 		destroy_image(fill[4]); fill[4] = NULL;                            /* destroyed while the render is in flight */
 		assert(releases == rel0);                                          /* its texture/buffer are kept until then */
 		complete_render(hw_seq);
-		assert(retry->done_count == d0 + 1 && retry->last_done == 700);
+		assert(retry->done_count == d0 + 1);                               /* answered once */
 		assert(releases == rel0 + 1);
-		puts("done is sent when the render completes, not at the commit; an image destroyed meanwhile is released then");
+		puts("done is sent at the commit, while the render runs; an image destroyed meanwhile is released when it completes");
+
+		/* A render that was never reported done (failed wait): no proof, so the next frame waits for its own. */
+		present(img[0], 701); commit_only();
+		assert(img[0]->last_done == 701);
+		d0 = retry->done_count;
+		present(retry, 702); commit_only();                                /* 701's render has not completed */
+		assert(retry->done_count == d0);
+		complete_render(hw_seq);
+		assert(retry->done_count == d0 + 1 && retry->last_done == 702);
+		/* The same image again: the guest draws into what it shows. */
+		present(retry, 703); commit_only();
+		assert(retry->last_done == 702);
+		complete_render(hw_seq);
+		assert(retry->last_done == 703);
+		/* A guest image on screen itself is read until the flip that replaces it, whatever that flip shows. */
+		present(img[0], 704); commit_direct();
+		assert(img[0]->last_done == 704);                                  /* our render buffer was on screen: the guest may draw */
+		complete_render(hw_seq);                                           /* the direct flip */
+		present(retry, 705); commit_only();
+		assert(retry->last_done == 703);                                   /* img[0] is on screen */
+		complete_render(hw_seq);
+		assert(retry->last_done == 705);
+		present(img[0], 706); commit_direct();
+		complete_render(hw_seq);
+		present(retry, 707); commit_direct();
+		assert(retry->last_done == 705);                                   /* direct after direct: at the flip */
+		complete_render(hw_seq);
+		assert(retry->last_done == 707);
+		present(img[0], 708); flip();
+		assert(img[0]->last_done == 708);
+		puts("not before the flip while a guest image is on screen, a render is unproven or the frame reuses its image");
 	}
 	/* 10c. the frame watchdog: a present nobody answered is reported once, with its present seq (the core's img_seq), until the frame completes; a younger one is not reported */
 	{

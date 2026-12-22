@@ -44,7 +44,7 @@ run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefin
     *(ps5 / name for name in ('backend.c', 'zc_scanout.c', 'direct_scanout.c', 'display_thread.c', 'render_wait.c',
                               'guest_clock.c', 'video_recover.c', 'sysevent.c', 'profile_stats.c')),
     src / 'thread_hb.c', gen / 'ps5-zc-scanout-protocol.c',
-    '-o', test, *shlex.split(flags), '-lvulkan', '-lm', '-ldl', '-lpthread', '-Wl,--export-dynamic',
+    '-o', test, *shlex.split(flags), '-lvulkan', '-lm', '-ldl', '-lpthread', '-Wl,--export-dynamic', '-Wl,--wrap=wlr_vk_renderer_host_wait',
     '-Wl,-rpath,' + str(prefix / 'lib'))
 env.update(PS5WL_NO_EXTERNAL_FD='true', PS5WL_VULKAN_LIBRARY=str(icd),
            VK_ICD_FILENAMES=str(icd_json), LD_LIBRARY_PATH=str(prefix / 'lib'),

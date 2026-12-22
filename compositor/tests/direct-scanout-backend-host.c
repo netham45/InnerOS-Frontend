@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -474,18 +475,36 @@ static void present_until_pending(struct cimage *c, uint32_t seq) {
 	}
 	CHECK(!"the frame was never submitted");
 }
-/* Shows a frame to completion and returns whether it was scanned out directly. */
+/* Shows a frame to completion (answered, and no frame waiting for its flip) and returns whether it was scanned out directly. */
 static bool show(struct cimage *c, uint32_t seq) {
 	const unsigned done = c->done;
 	present(c, seq);
 	bool direct = false;
 	int ms = 0;
-	for (; c->done == done && ms < 3000; ms += 2) {
+	for (; (c->done == done || ms < 40 || (pending_address() && pending_address() != displayed_address())) && ms < 3000; ms += 2) {
 		direct |= pending_address() == c->memory;
 		vblank(); sleep_ms(2); sync_client();
 	}
 	CHECK(c->done == done + 1 && c->last_done == seq);
 	return direct || displayed_address() == c->memory;
+}
+
+/* The render waits of the backend can be held: a composite that is slow, as the compositor sees it. */
+static _Atomic bool hold_renders;
+bool __real_wlr_vk_renderer_host_wait(struct wlr_renderer *renderer, uint64_t point, uint64_t timeout_ns);
+bool __wrap_wlr_vk_renderer_host_wait(struct wlr_renderer *r, uint64_t point, uint64_t timeout_ns) {
+	for (unsigned ms = 0; atomic_load(&hold_renders) && ms < 1500; ms += 2) sleep_ms(2);
+	return __real_wlr_vk_renderer_host_wait(r, point, timeout_ns);
+}
+/* The first pixel of the render buffer on screen. */
+static uint32_t screen_pixel(void) {
+	const uint32_t *p = displayed_address();
+	CHECK(p && displayed_slot() < (int)PS5_VO_FIRST_SLOT);
+	return p[0] & 0xffffff;
+}
+static void paint(struct cimage *c, uint32_t color) {
+	uint32_t *p = c->memory;
+	for (size_t i = 0; i < W * H; i++) p[i] = color;
 }
 
 int main(void) {
@@ -622,6 +641,30 @@ int main(void) {
 	CHECK(strstr(line, " linear=") && strstr(line, " direct=") && !registered(dumb->memory));
 	CHECK(show(a, 202));
 	printf("PASS a linear image is composited\n%s\n", line);
+
+	/* 7. A slow composite: the guest is answered while it runs and draws its next frame into the other buffer (a two-buffer guest: linear images, so composited);
+	 * the frame on screen is the one it presented, and it is not answered again before that render has completed. */
+	{
+		struct cimage *x = create_image(true), *y = create_image(true);
+		paint(x, 0x0000ff); paint(y, 0x00ff00);
+		(void)show(x, 300); (void)show(y, 301);
+		drain();
+		atomic_store(&hold_renders, true);
+		paint(x, 0x202020);
+		present(x, 302);
+		for (int ms = 0; ms < 500 && x->last_done != 302; ms += 2) { sleep_ms(2); sync_client(); }
+		CHECK(x->last_done == 302);                      /* answered while the composite of 302 is held (up to 1.5 s): fails if done waits for it */
+		CHECK(pending_address() == NULL || pending_address() == displayed_address());
+		paint(y, 0x404040);                              /* the next frame, drawn into the buffer the guest was given back */
+		present(y, 303);
+		sleep_ms(100); sync_client();
+		CHECK(y->last_done == 301);                      /* one frame ahead at most */
+		atomic_store(&hold_renders, false);
+		RUN_UNTIL(y->last_done == 303);
+		drain();
+		CHECK(screen_pixel() == 0x404040);
+		printf("PASS the guest draws the next frame while a slow composite runs, one frame ahead at most\n");
+	}
 
 	/* 6. A SubmitFlip fails: recovery re-registers the guest sets on the new handle and the image is scanned out again. */
 	drain();
