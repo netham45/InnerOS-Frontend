@@ -1,6 +1,6 @@
 /* The pure part of direct scanout (src/backend/ps5/direct_scanout.c): which images VideoOut can display, how guest images share its 16 slots and 4 attribute sets without
- * ever touching a set that is on screen, when a frame is reported done, and the bounded path log.  The fake VideoOut enforces the real rules: a set is registered once,
- * slots are not shared, and unregistering a set holding the displayed buffer is a bug.  tests/direct-scanout-backend-host.c runs the whole backend. */
+ * ever touching a set that is on screen, when a frame is reported done, and the bounded path log.  The fake VideoOut enforces the real rules: a set is registered once
+ * with at least two buffers, slots are not shared, and unregistering a set holding the displayed buffer is a bug.  tests/direct-scanout-backend-host.c runs the whole backend. */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +13,8 @@ static int fake_register(void *ctx, unsigned set, unsigned first, void *const *d
 	(void)ctx; (void)format;
 	if (vo.fail_next) { vo.fail_next--; return -1; }
 	assert(set >= 1 && set < PS5_VO_SETS && !vo.set[set]);
-	assert(first >= PS5_VO_FIRST_SLOT && n >= 1 && first + n <= PS5_VO_SLOTS);
+	if (n < 2) return (int)0x80290001;      /* libSceVideoOut: INVALID_VALUE */
+	assert(first >= PS5_VO_FIRST_SLOT && first + n <= PS5_VO_SLOTS);
 	for (unsigned i = 0; i < n; i++) {
 		assert(vo.slot[first + i] == NULL);
 		vo.slot[first + i] = data[i];

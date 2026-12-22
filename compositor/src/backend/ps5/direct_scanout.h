@@ -19,6 +19,8 @@
 #define PS5_VO_SLOTS 16
 #define PS5_VO_FIRST_SLOT 3u
 #define PS5_VO_GUESTS (PS5_VO_SLOTS - PS5_VO_FIRST_SLOT)
+/* The fewest buffers VideoOut takes in one set from a PS5 process: libSceVideoOut 10.60 answers RegisterBuffers2 with INVALID_VALUE (0x80290001) for fewer. */
+#define PS5_VO_SET_MIN 2u
 /* Address alignment of a registered buffer: what the compositor's own scanouts have. */
 #define PS5_VO_ALIGNMENT (2u * 1024 * 1024)
 

@@ -156,7 +156,11 @@ int sceVideoOutRegisterBuffers2(int v, int set, int first, struct ps5_video_buff
 	(void)v; (void)category; (void)option;
 	pthread_mutex_lock(&vo.mu);
 	CHECK(set >= 0 && set < PS5_VO_SETS && !vo.set[set]);
-	CHECK(first >= 0 && n > 0 && first + n <= PS5_VO_SLOTS);
+	/* libSceVideoOut 10.60: fewer than two buffers from a PS5 process, or buffers past slot 15, is INVALID_VALUE. */
+	if (first < 0 || n < 2 || first + n > PS5_VO_SLOTS) {
+		pthread_mutex_unlock(&vo.mu);
+		return (int)0x80290001;
+	}
 	for (int i = 0; i < n; i++) {
 		CHECK(vo.slot[first + i] == NULL);
 		CHECK((uintptr_t)buffers[i].data % PS5_VO_ALIGNMENT == 0);

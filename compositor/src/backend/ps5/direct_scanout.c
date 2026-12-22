@@ -122,17 +122,19 @@ static unsigned free_run(const struct ps5_direct *d, unsigned *first) {
 	return best;
 }
 
+/* A lone image fills PS5_VO_SET_MIN slots with itself: VideoOut keeps a buffer per slot and flips name its first one.  set[].n counts slots, not images. */
 static void register_group(struct ps5_direct *d, unsigned set, unsigned first, const int *members, unsigned n) {
 	void *data[PS5_VO_GUESTS];
-	for (unsigned j = 0; j < n; j++)
-		data[j] = d->guest[members[j]].image.data;
+	const unsigned slots = n < PS5_VO_SET_MIN ? PS5_VO_SET_MIN : n;
+	for (unsigned j = 0; j < slots; j++)
+		data[j] = d->guest[members[j < n ? j : 0]].image.data;
 	const enum ps5_vo_format format = d->guest[members[0]].image.format;
-	if (d->ops.register_set(d->ops.ctx, set, first, data, n, format) != 0) {
+	if (d->ops.register_set(d->ops.ctx, set, first, data, slots, format) != 0) {
 		for (unsigned j = 0; j < n; j++)
 			publish(&d->guest[members[j]], PS5_GUEST_FAILED);
 		return;
 	}
-	d->set[set].n = n;
+	d->set[set].n = slots;
 	d->set[set].first = first;
 	d->set[set].format = format;
 	for (unsigned j = 0; j < n; j++) {
@@ -174,7 +176,7 @@ void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use) {
 	g->used_d = ++d->tick_d;
 	unsigned first = 0;
 	for (unsigned k = 1; k < PS5_VO_SETS; k++)
-		if (d->set[k].n == 0 && free_run(d, &first) != 0) {
+		if (d->set[k].n == 0 && free_run(d, &first) >= PS5_VO_SET_MIN) {
 			register_group(d, k, first, &i, 1);
 			return;
 		}
@@ -249,14 +251,15 @@ int ps5_direct_slot(const struct ps5_direct *d, int i) {
 
 void ps5_direct_reregister(struct ps5_direct *d) {
 	for (unsigned k = 1; k < PS5_VO_SETS; k++) {
-		const unsigned n = d->set[k].n;
-		if (n == 0)
+		if (d->set[k].n == 0)
 			continue;
 		int members[PS5_VO_GUESTS];
+		unsigned n = 0;
 		for (unsigned i = 0; i < PS5_VO_GUESTS; i++)
 			if (d->guest[i].set == (int)k) {
 				members[d->guest[i].slot - d->set[k].first] = (int)i;
 				d->guest[i].set = 0;
+				n++;
 			}
 		d->set[k].n = 0;
 		register_group(d, k, d->set[k].first, members, n);
