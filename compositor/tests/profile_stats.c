@@ -22,6 +22,18 @@ int main(void)
 	result = ps5wl_profile_summarize(&stats);
 	assert(result.count == 2 && result.mean_us == 16833);
 	assert(result.p50_us == 16000 && result.p99_us == 17000 && result.max_us == 17000);
+
+	const uint64_t P = 16683350;
+	struct ps5wl_late_stats late = {0};
+	ps5wl_late_add(&late, P, 0, 2 * P, 2 * P, 0);        /* no animation yet */
+	ps5wl_late_add(&late, P, 30 * P, 2 * P, 2 * P, 0);   /* nor after a gap */
+	assert(late.animating == 0);
+	ps5wl_late_add(&late, P, P, P, P, P / 4);
+	ps5wl_late_add(&late, P, P, 2 * P, 2 * P, 15000000); /* a late guest frame is the guest's, whatever else waited */
+	ps5wl_late_add(&late, P, P, 2 * P, P, 15000000);     /* on-time present, the render waited for the GPU */
+	ps5wl_late_add(&late, P, P, 2 * P, P, 600000);
+	ps5wl_late_add(&late, P, P, 200000000, 200000000, 0);
+	assert(late.animating == 4 && late.guest == 1 && late.gpu == 1 && late.other == 1 && late.pauses == 1);
 	puts("ps5-profile-stats: PASS");
 	return 0;
 }

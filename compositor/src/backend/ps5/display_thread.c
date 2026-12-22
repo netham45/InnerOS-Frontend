@@ -376,6 +376,9 @@ bool ps5_display_commit_queued(const struct ps5_display *d) { return d->q_valid;
 unsigned ps5_display_displayed(const struct ps5_display *d) { return d->displayed; }
 uint64_t ps5_display_period_ns(const struct ps5_display *d) { return d->pacing.period_ns; }
 uint64_t ps5_display_last_flip_ns(const struct ps5_display *d) { return d->pacing.last_flip_ns; }
+uint64_t ps5_display_last_guest_present_ns(const struct ps5_display *d) {
+	return atomic_load_explicit(&((struct ps5_display *)d)->last_guest_present_ns, memory_order_relaxed);
+}
 
 static void *thread_main(void *arg) {
 	struct ps5_display *d = arg;

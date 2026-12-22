@@ -134,6 +134,10 @@ struct ps5_backend {
 
 
  uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
+ /* The commit in flight and the frame before it, for late_stats (display thread only). */
+ struct ps5wl_late_stats late_stats;
+ uint64_t late_commit_ns, late_render_ns, late_present_ns, late_prev_present_ns, late_prev_gap_ns;
+ uint32_t late_commit_seq;
  struct ps5wl_profile_stats profile_flips, profile_scenes, profile_input;
 #if PS5WL_PROFILE
  struct gpud_profile profile_main;
@@ -168,6 +172,10 @@ static void profile_report(struct ps5_backend *b, uint64_t when_ns) {
  ps5log("profile input-to-next-commit count=%llu mean_us=%llu p50_us=%llu p99_us=%llu max_us=%llu",
   (unsigned long long)in.count, (unsigned long long)in.mean_us,
   (unsigned long long)in.p50_us, (unsigned long long)in.p99_us, (unsigned long long)in.max_us);
+ ps5log("profile late-frames animating=%llu guest=%llu gpu-wait=%llu other=%llu pauses=%llu",
+  (unsigned long long)b->late_stats.animating, (unsigned long long)b->late_stats.guest, (unsigned long long)b->late_stats.gpu,
+  (unsigned long long)b->late_stats.other, (unsigned long long)b->late_stats.pauses);
+ memset(&b->late_stats, 0, sizeof(b->late_stats));
  memset(&b->profile_flips, 0, sizeof(b->profile_flips));
  memset(&b->profile_scenes, 0, sizeof(b->profile_scenes));
  memset(&b->profile_input, 0, sizeof(b->profile_input));
@@ -731,7 +739,12 @@ static void refresh_power(struct ps5_backend *b) {
 static void d_committed(void *ctx, unsigned index, uint32_t commit_seq, bool deferred) {
  struct ps5_backend *b = ctx;
  (void)deferred;
- flight_record(b, FLIGHT_COMMIT, mono_ns(), index, 0, true, commit_seq);
+ const uint64_t committed = mono_ns();
+ flight_record(b, FLIGHT_COMMIT, committed, index, 0, true, commit_seq);
+ b->late_commit_seq = commit_seq;
+ b->late_commit_ns = committed;
+ b->late_render_ns = 0;
+ b->late_present_ns = ps5_display_last_guest_present_ns(b->disp);
 }
 static void d_submitted(void *ctx, unsigned index, uint32_t commit_seq, bool idle) {
  struct ps5_backend *b = ctx;
@@ -752,6 +765,7 @@ static void d_render_handled(void *ctx, uint32_t commit_seq, bool ok) {
  struct ps5_backend *b = ctx;
  const uint64_t handled = mono_ns();
  flight_record(b, FLIGHT_RENDER, handled, ps5_display_hw_index(b->disp), 0, ok, commit_seq);
+ if (commit_seq == b->late_commit_seq) b->late_render_ns = handled;
  PCOMP_AT(COMP_RENDER_HANDLED, handled, commit_seq, atomic_load_explicit(&b->flight_point, memory_order_relaxed), ok);
  if (!ok) flight_dump(b, "render-wait-failed");
 }
@@ -848,6 +862,9 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
   if (b->profile_prev_scene_ns && when_ns >= b->profile_prev_scene_ns) {
    const uint64_t scene_gap_ns = when_ns - b->profile_prev_scene_ns;
    ps5wl_profile_add(&b->profile_scenes, scene_gap_ns);
+   ps5wl_late_add(&b->late_stats, ps5_display_period_ns(b->disp), b->late_prev_gap_ns, scene_gap_ns,
+    b->late_present_ns - b->late_prev_present_ns, b->late_render_ns ? b->late_render_ns - b->late_commit_ns : 0);
+   b->late_prev_gap_ns = scene_gap_ns;
 #if PS5WL_PROFILE && defined(PS5WL_SESSION) && PS5WL_SESSION
    /* Idle re-flips keep the display alive; a >100 ms hardware gap on
     * an actual new commit is a real compositor/output stall. */
@@ -856,6 +873,7 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
 #endif
   }
   b->profile_prev_scene_ns = when_ns;
+  b->late_prev_present_ns = b->late_present_ns;
   const uint64_t input_ms_plus1 = atomic_exchange_explicit(&input_first_ms_plus1, 0, memory_order_relaxed);
   if (input_ms_plus1) {
    const uint32_t input_age_ms = (uint32_t)(when_ns / 1000000) - (uint32_t)(input_ms_plus1 - 1);

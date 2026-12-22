@@ -82,5 +82,7 @@ bool ps5_display_commit_queued(const struct ps5_display *d);
 unsigned ps5_display_displayed(const struct ps5_display *d);
 uint64_t ps5_display_period_ns(const struct ps5_display *d);
 uint64_t ps5_display_last_flip_ns(const struct ps5_display *d);
+/* Time of the last ps5_display_guest_present (0: none). */
+uint64_t ps5_display_last_guest_present_ns(const struct ps5_display *d);
 
 #endif

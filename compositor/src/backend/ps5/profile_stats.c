@@ -15,6 +15,27 @@ void ps5wl_profile_add(struct ps5wl_profile_stats *stats, uint64_t duration_ns)
 		stats->over_20ms++;
 }
 
+void ps5wl_late_add(struct ps5wl_late_stats *late, uint64_t period_ns, uint64_t prev_gap_ns, uint64_t gap_ns,
+		uint64_t present_gap_ns, uint64_t render_wait_ns)
+{
+	const uint64_t on_time = period_ns + period_ns / 2;
+	if (!prev_gap_ns || prev_gap_ns > on_time)
+		return;
+	if (gap_ns >= 100000000) {
+		late->pauses++;
+		return;
+	}
+	late->animating++;
+	if (gap_ns <= on_time)
+		return;
+	if (present_gap_ns > on_time)
+		late->guest++;
+	else if (render_wait_ns > period_ns / 2)
+		late->gpu++;
+	else
+		late->other++;
+}
+
 struct ps5wl_profile_summary ps5wl_profile_summarize(const struct ps5wl_profile_stats *stats)
 {
 	struct ps5wl_profile_summary summary = {
