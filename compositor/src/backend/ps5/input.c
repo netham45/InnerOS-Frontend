@@ -302,6 +302,20 @@ static bool listed_user(const int users[PS5WL_PAD_COUNT], int user) {
  return false;
 }
 
+/* The system decides what a controller's port allows when the permit is made (and when the controller connects), and the core makes
+ * a DualShock 4 permittable only after the system has registered it.  So while a player's pad is not connected the permit is repeated,
+ * which makes the system look at its ports again. */
+static void repeat_ds4_permit(const struct ps5_input *in) {
+ for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
+  const struct sdk_pad *p = &in->sdk_pad[i];
+  if (p->fd >= 0 && !(p->epoch & 1)) {
+   const int rc = sceMbusSetHidPermittedUsableMode(1);
+   if (rc) ps5log("DualShock 4 permit rc=%#x", rc);
+   return;
+  }
+ }
+}
+
 static void discover_pads(struct ps5_input *in, int users[PS5WL_PAD_COUNT]) {
  if (users) {
   /* Keep a logged-in user's index through disconnections and list reordering.
@@ -610,6 +624,7 @@ static void sample_devices(struct ps5_input *in, struct raw_sample *snap) {
    open_devices(in, logged_in);
   }
   discover_pads(in, logged_in);
+  if (poll % 500 == 0 && poll != 0) repeat_ds4_permit(in);
  }
  snap->kb_source = snap->foreground ? "unopened" : "background";
  if (in->keyboard_fd >= 0 && snap->foreground) {
