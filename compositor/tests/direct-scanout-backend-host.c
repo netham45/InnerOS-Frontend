@@ -527,9 +527,6 @@ int main(void) {
 	CHECK(wlr_renderer_init_wl_shm(renderer, display));
 	backend = ps5_backend_create(display);
 	CHECK(backend);
-	/* The one-time registration probe ran and left nothing registered. */
-	CHECK(logged("guest-set probe one: register=0 unregister=0") && logged("guest-set probe second-mapping: register=0 unregister=0"));
-	CHECK(guest_slots() == 0);
 	ps5_backend_set_render(backend, renderer, render_done, NULL);
 	new_output.notify = on_new_output;
 	wl_signal_add(&backend->events.new_output, &new_output);

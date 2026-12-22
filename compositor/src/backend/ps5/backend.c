@@ -1368,33 +1368,6 @@ static uint32_t scanout_snapshot_pixel(const void *snapshot, void *data, unsigne
  const uint32_t pixel = pixels[(y / 128) * (128 * b->mode.width) + (b->xoff[x] ^ b->yoff[y % 128])];
  return b->snapshot_bgra ? pixel : ps5_videoout_swap_red_blue(pixel);
 }
-/* The console refuses a guest image's registration (RegisterBuffers2 0x80290001, set 1, slot 3, one buffer) where it takes our own three in set 0.  The log cannot say
- * whether it is the single buffer or the memory being a second mapping, so each form is tried once here, with scratch memory and nothing on screen, and undone at once. */
-static void probe_guest_registration(struct ps5_backend *b) {
- const size_t bytes = 2 * b->mode.buffer_bytes;
- int64_t physical = 0;
- void *first = NULL, *second = NULL;
- int rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5_SCANOUT_ALIGNMENT, 12, &physical);
- if (!rc) rc = sceKernelMapDirectMemory(&first, bytes, 0x33, 0, physical, PS5_SCANOUT_ALIGNMENT);
- if (!rc) rc = sceKernelMapDirectMemory(&second, bytes, 0x33, 0, physical, PS5_SCANOUT_ALIGNMENT);
- if (rc) {
-  ps5log("VideoOut guest-set probe: scratch memory rc=%#x", rc);
- } else {
-  struct ps5_video_attr attr = {0};
-  sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(PS5_VO_RGBA8), 0, b->mode.width, b->mode.height, 0, 0, 0);
-  const struct { const char *name; void *memory; int count; } form[] = { { "one", first, 1 }, { "two", first, 2 }, { "second-mapping", second, 1 } };
-  for (unsigned i = 0; i < sizeof(form) / sizeof(form[0]); i++) {
-   struct ps5_video_buffer buffers[2] = { { .data = form[i].memory }, { .data = (char *)form[i].memory + b->mode.buffer_bytes } };
-   const int registered = sceVideoOutRegisterBuffers2(b->video, 1, PS5_VO_FIRST_SLOT, buffers, form[i].count, &attr, 0, NULL);
-   const int released = registered ? 0 : sceVideoOutUnregisterBuffers(b->video, 1);
-   ps5log("VideoOut guest-set probe %s: register=%#x unregister=%#x", form[i].name, registered, released);
-   if (released) return;       /* VideoOut still holds the memory: keep it */
-  }
- }
- if (second) sceKernelMunmap(second, bytes);
- if (first) sceKernelMunmap(first, bytes);
- if (physical) sceKernelReleaseDirectMemory(physical, bytes);
-}
 struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  /* Reference: SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5video.c:188-242
   * (PS5_VideoInit): SYSTEM user, direct memory type3/prot0x33, equeue,
@@ -1508,7 +1481,6 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  rc = sceVideoOutRegisterBuffers2(b->video, 0, 0, b->buffers, BUFFER_COUNT, &attr, 0, NULL);
  ps5log("VideoOut RegisterBuffers2 rc=%#x format=0x8000000022000000 %dx%d", rc, mode.width, mode.height);
  if (rc) goto fail;
- probe_guest_registration(b);
  b->disp_source = wl_event_loop_add_fd(b->loop, ps5_display_event_fd(b->disp), WL_EVENT_READABLE, display_events_ready, b);
  if (!b->disp_source) goto fail;
  b->render_wait = ps5_render_wait_create(render_wait_fn, b, 2000000000ull, render_thread_init);
