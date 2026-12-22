@@ -1,0 +1,21 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: say that a guest issued a timestamp query
+
+A console session carried no "guest timestamp queries" line, which is printed when a timestamp result is moved onto the guest's clock: the log could not tell a guest that issues no timestamp query from one whose results are read by another path. One line at the first issued query, with whether the guest clock was known.
+
+---
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -14765,6 +14765,12 @@
+       if (q->gltype == GL_TIMESTAMP && !has_feature(feat_timer_query)) {
+          report_gles_warn(ctx, GLES_WARN_TIMESTAMP);
+       } else if (q->gltype == GL_TIMESTAMP) {
++         static bool said;
++         if (!said) {
++            said = true;
++            virgl_info("vrend: guest timestamp query issued, guest clock %s\n",
++                       vrend_guest_now_ns && vrend_guest_now_ns() ? "known" : "unknown");
++         }
+          glQueryCounter(q->id, q->gltype);
+       } else {
+          /* remove from active query list for this context */
