@@ -13,6 +13,12 @@ struct wlr_scene_tree;
 struct wlr_surface_state;
 struct ps5_zc_scanout;
 struct wlr_buffer;
+struct ps5_scanout_image;
+
+/* Direct scanout (direct_scanout.h). False: not a zero-copy guest image; else its VideoOut-relevant description. */
+bool ps5_zc_buffer_scanout(struct wlr_buffer *buffer, struct ps5_scanout_image *out);
+/* The backend's answer for scanning this image out in the commit `commit_seq` (a ps5_scanout_path): the path log names it if that commit composited the image. */
+void ps5_zc_buffer_scanout_result(struct wlr_buffer *buffer, uint32_t commit_seq, unsigned path);
 
 /* PS5 session only: never falls back to a CPU readback or wl_shm upload. */
 void ps5_zc_fit(int bw, int bh, int ow, int oh, int *x, int *y, int *w, int *h); /* guest image -> output rect: scaled to fill, aspect kept */

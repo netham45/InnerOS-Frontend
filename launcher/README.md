@@ -286,36 +286,6 @@ log stream alone does not prove the diagnostic's native assertions passed.
 Failure requires coordinator-directed cleanup, not automatic retries. The
 harness cleans up only its own host log observer and temporary host log.
 
-The VideoOut zero-copy eligibility experiment is a separate executable,
-`videoout-zc-probe.elf`. Ordinary builds exclude it by default; frontend
-release CI explicitly enables and builds this standalone target, then ships
-it as a release artifact. It is never linked into the compositor or run
-automatically. After obtaining an explicit console grant, run:
-
-```sh
-launcher/test.sh --videoout-zc-probe /absolute/path/to/videoout-zc-probe.elf
-```
-
-The path can be omitted when using a local PS5 build; the runner does not
-rebuild the probe. HDMI must be set to 3840×2160 (other modes skip). It
-compares type-12 direct memory and fd-backed anonymous SHM at tiled mode 0
-and linear mode 1 (pitch field 3840 or setter-default 0), using known-good
-slot 3/set 0 and candidate slot 4/set 1; indices 0–2 remain untouched.
-Each candidate is displayed briefly, flipped back to a
-known-good tiled buffer, and unregistered only after a bounded completion.
-The 35-second watchdog requests main-thread recovery. If an SDK call wedges
-or restoration cannot be confirmed, it leaves the foreground title alive with
-its mappings; the driver reports a timeout for coordinator-directed recovery,
-not an automatic title exit. Record return codes, flip events and the **visible**
-colour order per candidate: red top-left, green top-right, blue bottom-left,
-white bottom-right. `GetFlipStatus` cannot establish HDMI colour correctness;
-`colour_order=VISUAL_UNVERIFIED` in the native log is not a pass. Note the
-colours during each two-second candidate display and enter them into the six
-interactive runner prompts after the diagnostic exits. The runner emits
-separate `observed_colour_order` log lines marked `source=operator`; without
-a terminal, it logs `VISUAL_UNVERIFIED` rather than inventing observations.
-The attribute hex bytes are logged for comparison with the native SDK ABI.
-
 ## Files and ports
 
 - `/user/app/PSWL00001/sce_sys/{param.json,icon0.png}`: browser icon registration.

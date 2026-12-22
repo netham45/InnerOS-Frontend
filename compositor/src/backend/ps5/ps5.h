@@ -46,6 +46,7 @@ void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *, uint64_t, uint32_t,
  uint32_t, uint32_t, uint64_t, uint32_t, uint64_t);
 int sceVideoOutRegisterBuffers2(int, int, int, struct ps5_video_buffer *, int,
  struct ps5_video_attr *, int, void *);
+int sceVideoOutUnregisterBuffers(int handle, int set_index);
 int sceUserServiceInitialize(void *);
 int sceUserServiceGetForegroundUser(int *);
 int sceUserServiceGetLoginUserIdList(int users[4]);

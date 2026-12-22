@@ -456,6 +456,7 @@ int main(void) {
 	wl_signal_init(&backend.events.destroy);
 	wl_signal_init(&output.events.commit);
 	wl_signal_init(&output.events.destroy);
+	wl_list_init(&output.cursors);
 	zc = ps5_zc_scanout_create(display, &backend, renderer, scene);
 	assert(zc);
 	wl_signal_emit_mutable(&backend.events.new_output, &output);   /* the single VideoOut output */

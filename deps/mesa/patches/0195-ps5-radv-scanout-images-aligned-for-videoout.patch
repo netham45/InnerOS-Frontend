@@ -1,0 +1,39 @@
+Mesa 0195: a scanout image's memory is 2 MiB aligned and sized.
+
+The compositor now gives a fullscreen guest scanout image (0014) to VideoOut itself instead of compositing it, so its memory has to be what the compositor's own
+registered scanout buffers are: 2 MiB aligned, rounded to 2 MiB (32 MiB at 2160p; the 64KB_R_X image alone is 33423360 bytes).
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -217,6 +217,7 @@
+       uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
+ #endif
+       uint32_t heap_index;
++      uint32_t alignment = pdev->info.max_alignment;
+ 
+       heap_index = pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].heapIndex;
+       domain = pdev->memory_domains[pAllocateInfo->memoryTypeIndex];
+@@ -245,9 +246,13 @@
+       }
+ 
+ #ifdef RADV_PS5
+-      /* The compositor's scanout alias consumes a single physical address. */
+-      if (mem->image && mem->image->vk.wsi_legacy_scanout)
++      /* The compositor's scanout alias consumes a single physical address, and VideoOut is given that memory itself (direct scanout): 2 MiB aligned and sized, as
++       * the compositor's own scanout buffers are. */
++      if (mem->image && mem->image->vk.wsi_legacy_scanout) {
+          flags |= RADEON_FLAG_PS5_CONTIGUOUS;
++         alloc_size = align64(alloc_size, 2u * 1024 * 1024);
++         alignment = MAX2(alignment, 2u * 1024 * 1024);
++      }
+ #endif
+ 
+       if (flags_info && flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
+@@ -285,7 +290,7 @@
+          mtx_unlock(&device->overallocation_mutex);
+       }
+ 
+-      result = radv_bo_create(device, &mem->base, alloc_size, pdev->info.max_alignment, domain, flags, priority,
++      result = radv_bo_create(device, &mem->base, alloc_size, alignment, domain, flags, priority,
+                               replay_address, is_internal, &mem->bo);
+ 
+       if (result != VK_SUCCESS) {

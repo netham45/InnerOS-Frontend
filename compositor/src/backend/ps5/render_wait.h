@@ -29,7 +29,7 @@ typedef bool (*ps5_render_wait_fn)(void *ctx, uint64_t point, uint64_t timeout_n
 struct ps5_render_wait *ps5_render_wait_create(ps5_render_wait_fn wait, void *ctx, uint64_t timeout_ns,
                                                void (*thread_init)(void));
 int ps5_render_wait_fd(const struct ps5_render_wait *rw);
-/* Called on the worker thread when a wait ends, before the result is written to the pipe (ok: the point completed). Set it before the first submit. */
+/* Called on the worker thread when a wait ends, after the result is written to the pipe (ok: the point completed). Set it before the first submit. */
 void ps5_render_wait_set_on_done(struct ps5_render_wait *rw, void (*on_done)(void *ctx, uint32_t commit_seq, bool ok), void *ctx);
 /* Dispatch thread: hand a submitted render to the worker. False if the previous job has not been picked up yet. */
 bool ps5_render_wait_submit(struct ps5_render_wait *rw, uint32_t commit_seq, uint64_t point);

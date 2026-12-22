@@ -18,6 +18,7 @@
 #include "flip_pacing.h"
 #include "display_pipe.h"
 #include "display_thread.h"
+#include "direct_scanout.h"
 #include "render_wait.h"
 #include "sysevent.h"
 #include "video_recover.h"
@@ -44,6 +45,7 @@
 #include <wlr/render/vulkan.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output_layer.h>
+#include <wlr/util/box.h>
 #ifndef PS5WL_FLIP_TIMING
 #define PS5WL_FLIP_TIMING 0
 #endif
@@ -70,6 +72,7 @@ struct ps5_allocator {
  struct wlr_allocator base;
  struct ps5_backend *backend;
 };
+struct ps5_guest_ref { struct ps5_backend *backend; int i; };   /* a message to the display thread names a guest entry */
 struct ps5_backend {
  struct wlr_backend base;
  struct wlr_output output;
@@ -89,6 +92,14 @@ struct ps5_backend {
  struct ps5_video_buffer buffers[BUFFER_COUNT];
  struct ps5_render_buffer render_buffers[BUFFER_COUNT];
  struct wlr_buffer *current_buffer, *pending_buffer;
+ /* Direct scanout (direct_scanout.h): guest images registered with VideoOut and flipped themselves. A flip's buffer index below BUFFER_COUNT is one of ours,
+  * BUFFER_COUNT + i is guest entry i. Each entry holds a lock on its buffer until the display thread has let its registration go. */
+ struct ps5_direct direct;
+ struct ps5_guest_ref guest_ref[PS5_VO_GUESTS];
+ struct ps5_done_gate done_gate;
+ unsigned render_index;          /* display thread: the last buffer of ours it flipped */
+ bool render_unproven;           /* a render wait failed and none has completed since */
+ bool snapshot_bgra;             /* display thread writes, capture thread reads: the captured guest image's byte order */
  struct kevent *queue;
  /* VideoOut recovery (video_recover.h), display thread. While the handle is down no flip is submitted: commits keep theirs queued,
   * and recovery resubmits it. */
@@ -249,25 +260,91 @@ struct wlr_allocator *ps5_allocator_create(struct wlr_backend *base) {
  wlr_allocator_init(&allocator->base, &allocator_impl, WLR_BUFFER_CAP_HOST_MEMORY);
  return &allocator->base;
 }
-static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
- PS5_SAFETY_MARK_CALLBACK("videoout_output_test");
- struct ps5_backend *b = from_output(output);
+/* ---- direct scanout: the wlroots thread's side ---------------------------------------------------------------------------------------- */
+static void d_guest_add(void *arg);
+static void d_guest_remove(void *arg);
+static void guest_forget(struct ps5_backend *b, int i) {
+ b->direct.guest[i].forgetting = ps5_display_run(b->disp, d_guest_remove, &b->guest_ref[i]);
+}
+/* Forget the images their owner dropped; release those the display thread has let go of. */
+static void guest_reap(struct ps5_backend *b) {
+ for (int i = 0; i < (int)PS5_VO_GUESTS; i++) {
+  const enum ps5_guest_state state = ps5_direct_state(&b->direct, i);
+  if (state == PS5_GUEST_FREE) continue;
+  struct wlr_buffer *buffer = b->direct.guest[i].key;
+  if (state == PS5_GUEST_RELEASED) {
+   ps5_direct_free(&b->direct, i);
+   wlr_buffer_unlock(buffer);
+  } else if (!b->direct.guest[i].forgetting && buffer->dropped) {
+   guest_forget(b, i);
+  }
+ }
+}
+/* Whether the display can show this guest image itself in this commit; asks for its VideoOut registration on first sight. */
+static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct wlr_output_state *s,
+ const struct ps5_scanout_image *image) {
+ const enum ps5_scanout_path path = ps5_scanout_qualify(image, b->mode.width, b->mode.height, b->mode.buffer_bytes);
+ if (path != PS5_PATH_DIRECT) return path;
+ /* The whole image over the whole screen, or it is composited. */
+ const struct wlr_box *dst = &s->buffer_dst_box;
+ const struct wlr_fbox *src = &s->buffer_src_box;
+ if ((!wlr_box_empty(dst) && (dst->x || dst->y || dst->width != b->mode.width || dst->height != b->mode.height)) ||
+     (!wlr_fbox_empty(src) && (src->x != 0 || src->y != 0 || src->width != b->mode.width || src->height != b->mode.height)))
+  return PS5_PATH_OVERLAY;
+ if (b->render_unproven) return PS5_PATH_UNPROVEN;
+ int i = ps5_direct_find(&b->direct, s->buffer);
+ if (i < 0) {
+  i = ps5_direct_claim(&b->direct, s->buffer, image);
+  if (i < 0) {
+   const int oldest = ps5_direct_oldest(&b->direct, b->current_buffer, b->pending_buffer);
+   if (oldest >= 0) guest_forget(b, oldest);
+   return PS5_PATH_NO_SLOT;
+  }
+  wlr_buffer_lock(s->buffer);
+  if (!ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i])) {
+   ps5_direct_free(&b->direct, i);
+   wlr_buffer_unlock(s->buffer);
+  }
+  return PS5_PATH_REGISTERING;
+ }
+ switch (ps5_direct_state(&b->direct, i)) {
+ case PS5_GUEST_REGISTERED: return PS5_PATH_DIRECT;
+ case PS5_GUEST_FAILED: return PS5_PATH_REGISTER_FAILED;
+ case PS5_GUEST_UNSET:
+  if (ps5_direct_want(&b->direct, i) && !ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i]))
+   ps5_direct_defer(&b->direct, i);
+  return PS5_PATH_REGISTERING;
+ default: return PS5_PATH_REGISTERING;
+ }
+}
+/* committing: the commit of a state that was just tested. A guest image accepted then is not asked again: the display thread may have regrouped it since, and a commit
+ * that fails here would be taken for a lost GPU (d_submit shows our last buffer if it ever finds no registration). */
+static bool output_check(struct ps5_backend *b, const struct wlr_output_state *s, bool committing) {
  uint32_t allowed = WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
  WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT;
  if (s->committed & ~allowed) return false;
  if ((s->committed & WLR_OUTPUT_STATE_MODE) &&
  (s->mode_type != WLR_OUTPUT_STATE_MODE_CUSTOM || s->custom_mode.width != b->mode.width ||
  s->custom_mode.height != b->mode.height || s->custom_mode.refresh != b->mode.refresh_mhz)) return false;
- if ((s->committed & WLR_OUTPUT_STATE_BUFFER) &&
- (s->buffer->width != b->mode.width || s->buffer->height != b->mode.height)) return false;
- /* Never let a fullscreen wl_shm client bypass Vulkan composition through
-  * the CPU tile-copy fallback. Only our registered render targets scan out. */
- if ((s->committed & WLR_OUTPUT_STATE_BUFFER) && b->gpu &&
-  s->buffer->impl != &render_buffer_impl) return false;
  if (s->committed & WLR_OUTPUT_STATE_LAYERS) {
   for (size_t i = 0; i < s->layers_len; ++i) s->layers[i].accepted = false;
  }
- return true;
+ if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
+ /* With the Vulkan renderer only our render targets and qualifying zero-copy guest images reach VideoOut: never a wl_shm client buffer through the CPU
+  * tile-copy fallback. */
+ if (b->gpu && s->buffer->impl != &render_buffer_impl) {
+  struct ps5_scanout_image image;
+  if (!ps5_zc_buffer_scanout(s->buffer, &image)) return false;
+  if (committing) return ps5_direct_find(&b->direct, s->buffer) >= 0;
+  const enum ps5_scanout_path path = guest_scanout(b, s, &image);
+  ps5_zc_buffer_scanout_result(s->buffer, b->output.commit_seq + 1, path);
+  return path == PS5_PATH_DIRECT;
+ }
+ return s->buffer->width == b->mode.width && s->buffer->height == b->mode.height;
+}
+static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_output_test");
+ return output_check(from_output(output), s, false);
 }
 static uint64_t mono_ns(void) {
  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -322,7 +399,15 @@ static int d_submit(void *ctx, unsigned index, uint64_t flip_id, uint32_t commit
  struct ps5_backend *b = ctx;
  (void)idle;
  if (atomic_load_explicit(&b->stopping, memory_order_acquire)) return -1;   /* teardown closed the handle: no recovery */
- return fl_submit(b, index, flip_id, commit_seq);
+ unsigned slot = index;
+ if (index < BUFFER_COUNT) {
+  b->render_index = index;
+ } else {
+  const int guest = ps5_direct_slot(&b->direct, (int)index - BUFFER_COUNT);
+  if (guest < 0) ps5log("direct scanout image lost its registration: showing buffer %u instead", b->render_index);
+  slot = guest < 0 ? b->render_index : (unsigned)guest;
+ }
+ return fl_submit(b, slot, flip_id, commit_seq);
 }
 /* fe: flip n/fail/us_max = SubmitFlip calls, failures, slowest call; pend/age_ms = a submitted flip whose VideoOut event has not arrived, and its age;
  * eq_to = 100 ms equeue waits that timed out while a flip was pending; lat_us_avg/max = submit to event; zc = the zero-copy image ledger. */
@@ -330,7 +415,7 @@ int ps5_backend_flip_line(char *buf, size_t n) {
  const uint64_t since = atomic_load_explicit(&fl_pending_since_ns, memory_order_relaxed);
  const uint64_t now = mono_ns();
  const uint64_t done = atomic_load_explicit(&fl_completed, memory_order_relaxed);
- char zc[192];
+ char zc[384];
  if (ps5_zc_scanout_line(zc, sizeof(zc)) < 0) zc[0] = '\0';
  return snprintf(buf, n, "fe: flip n/fail/us_max=%llu/%llu/%llu pend/age_ms=%u/%llu eq_to=%llu lat_us_avg/max=%llu/%llu %s",
   (unsigned long long)atomic_load_explicit(&fl_submits, memory_order_relaxed),
@@ -433,7 +518,7 @@ static void flight_check_impulse(struct ps5_backend *b) {
 static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
  PS5_SAFETY_MARK_CALLBACK("videoout_output_commit");
  struct ps5_backend *b = from_output(output);
- if (!output_test(output, s)) return false;
+ if (!output_check(b, s, true)) return false;
  /* The display thread's idle clock reads this; published before any flip can depend on it. */
  ps5_display_set_enabled(b->disp, (s->committed & WLR_OUTPUT_STATE_ENABLED) ? s->enabled : output->enabled);
  if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
@@ -442,6 +527,26 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   return false;
  }
  const uint32_t seq = output->commit_seq + 1;
+ /* A guest image on screen stays readable by the display until this commit's flip completes: done waits for that flip. */
+ const bool guest_on_screen = b->gpu && b->current_buffer && b->current_buffer->impl != &render_buffer_impl;
+ if (b->gpu && s->buffer->impl != &render_buffer_impl) {
+  const unsigned index = BUFFER_COUNT + (unsigned)ps5_direct_find(&b->direct, s->buffer);
+  struct wlr_buffer *locked = wlr_buffer_lock(s->buffer);
+  if (!ps5_display_commit(b->disp, index, seq, false)) {
+   wlr_buffer_unlock(locked); ps5log("display thread queue refused the commit"); return false;
+  }
+  ps5_done_commit(&b->done_gate, seq, true, guest_on_screen);
+  atomic_store_explicit(&b->flight_point, 0, memory_order_relaxed);
+  b->done_outstanding = b->render_wait != NULL; b->done_seq = seq;
+  b->pending_buffer = locked;
+  b->pending_index = index; b->pending = true;
+  b->pending_since_ns = mono_ns(); b->pending_stall_reported = false;
+  b->commit_seq = seq;
+  PDISP_BACKEND_COMMIT(b->commit_seq);
+  PCOMP_EVENT(COMP_OUTPUT_COMMIT, b->commit_seq, 0, index);
+  guest_reap(b);
+  return true;
+ }
  if (s->buffer->impl == &render_buffer_impl) {
   struct ps5_render_buffer *buffer = from_buffer(s->buffer);
   if (buffer->backend != b || s->buffer == b->current_buffer) return false;
@@ -465,6 +570,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   if (!ps5_display_commit(b->disp, buffer->index, seq, point != 0)) {
    wlr_buffer_unlock(locked); ps5log("display thread queue refused the commit"); return false;
   }
+  ps5_done_commit(&b->done_gate, seq, false, guest_on_screen);
   if (!point && b->render_wait) ps5_render_wait_post(b->render_wait, seq);
   b->done_outstanding = b->render_wait != NULL; b->done_seq = seq;
   b->pending_buffer = locked;
@@ -477,6 +583,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
+  guest_reap(b);
   return true;
  }
  void *pixels; uint32_t format; size_t stride;
@@ -524,6 +631,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  PDISP_BACKEND_COMMIT(b->commit_seq);
  PCOMP_EVENT(COMP_OUTPUT_COMMIT, b->commit_seq, 0, b->pending_index);
  b->done_outstanding = b->render_wait != NULL; b->done_seq = b->commit_seq;
+ ps5_done_commit(&b->done_gate, b->commit_seq, false, false);
  if (b->render_wait) ps5_render_wait_post(b->render_wait, b->commit_seq); /* the CPU copy above is the render */
  if (++b->composites == 1 || b->composites % (60 * 15) == 0)
   ps5log("pixman composed buffer count=%llu damaged_rects=%d stride=%zu format=%08x",
@@ -637,10 +745,54 @@ static int recover_register_buffers(void *ctx, int video) {
   return -1;
  }
  struct ps5_video_attr attr = {0};
- sceVideoOutSetBufferAttribute2(&attr, 0x8000000022000000ULL, 0, b->mode.width, b->mode.height, 0, 0, 0);
+ sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(PS5_VO_RGBA8), 0, b->mode.width, b->mode.height, 0, 0, 0);
  const int rc = sceVideoOutRegisterBuffers2(video, 0, 0, b->buffers, BUFFER_COUNT, &attr, 0, NULL);
  ps5log("VideoOut recovery: RegisterBuffers2 rc=%#x %dx%d", rc, b->mode.width, b->mode.height);
+ if (rc == 0) {
+  b->video = video;               /* the guest sets go to the new handle */
+  ps5_direct_reregister(&b->direct);
+ }
  return rc;
+}
+/* ---- direct scanout: the display thread's side (every VideoOut registration call) -------------------------------------------------------- */
+static int d_register_set(void *ctx, unsigned set, unsigned first_slot, void *const *data, unsigned n, enum ps5_vo_format format) {
+ struct ps5_backend *b = ctx;
+ struct ps5_video_buffer buffers[PS5_VO_GUESTS] = {0};
+ for (unsigned i = 0; i < n; i++) buffers[i].data = data[i];
+ struct ps5_video_attr attr = {0};
+ sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(format), 0, b->mode.width, b->mode.height, 0, 0, 0);
+ const int rc = sceVideoOutRegisterBuffers2(b->video, (int)set, (int)first_slot, buffers, (int)n, &attr, 0, NULL);
+ ps5log("VideoOut guest RegisterBuffers2 rc=%#x set=%u slot=%u n=%u format=%#llx address=%p", rc, set, first_slot, n,
+  (unsigned long long)ps5_vo_pixel_format(format), data[0]);
+ return rc;
+}
+static int d_unregister_set(void *ctx, unsigned set) {
+ struct ps5_backend *b = ctx;
+ const int rc = sceVideoOutUnregisterBuffers(b->video, (int)set);
+ ps5log("VideoOut guest UnregisterBuffers rc=%#x set=%u", rc, set);
+ return rc;
+}
+static uint32_t guest_bit(int index) {
+ return index >= BUFFER_COUNT ? 1u << (index - BUFFER_COUNT) : 0;
+}
+/* The guest entries on screen, flipping or queued. */
+static uint32_t d_in_use(struct ps5_backend *b) {
+ return guest_bit((int)ps5_display_displayed(b->disp)) | guest_bit(ps5_display_queued_index(b->disp)) |
+  (ps5_display_hw_pending(b->disp) ? guest_bit((int)ps5_display_hw_index(b->disp)) : 0);
+}
+static void d_collect(struct ps5_backend *b) {
+ if (ps5_direct_collect(&b->direct, d_in_use(b))) ps5_display_wake(b->disp);
+}
+static void d_guest_add(void *arg) {
+ const struct ps5_guest_ref *ref = arg;
+ struct ps5_backend *b = ref->backend;
+ if (ps5_display_video_down(b->disp)) ps5_direct_defer(&b->direct, ref->i);
+ else ps5_direct_add(&b->direct, ref->i, d_in_use(b));
+}
+static void d_guest_remove(void *arg) {
+ const struct ps5_guest_ref *ref = arg;
+ ps5_direct_remove(&ref->backend->direct, ref->i);
+ d_collect(ref->backend);
 }
 static const struct ps5_video_ops video_ops = {
  .foreground = recover_foreground, .probe = recover_probe, .open = recover_open, .close = recover_close,
@@ -745,6 +897,7 @@ static void d_committed(void *ctx, unsigned index, uint32_t commit_seq, bool def
  b->late_commit_ns = committed;
  b->late_render_ns = 0;
  b->late_present_ns = ps5_display_last_guest_present_ns(b->disp);
+ if (index >= BUFFER_COUNT) ps5_direct_touch(&b->direct, (int)index - BUFFER_COUNT);
 }
 static void d_submitted(void *ctx, unsigned index, uint32_t commit_seq, bool idle) {
  struct ps5_backend *b = ctx;
@@ -752,6 +905,7 @@ static void d_submitted(void *ctx, unsigned index, uint32_t commit_seq, bool idl
  flip_submitted(b, idle);
  if (!idle) return;
  const unsigned displayed = ps5_display_displayed(b->disp);
+ if (displayed >= BUFFER_COUNT) return;     /* a guest image: the flight recorder watches our own buffers */
  const uint64_t hash = flight_hash(b, NULL);
  flight_record(b, FLIGHT_IDLE, mono_ns(), index, hash, true, 0);
  if (b->flight_baseline && !b->flight_reported &&
@@ -838,20 +992,28 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
  (void)idle;
  b->flips = flips;
  const unsigned displayed = index;
- const uint64_t hash = flight_hash(b, b->flight_samples[b->flips % 3]);
- flight_record(b, FLIGHT_FLIP, when_ns, displayed, hash, true, seq);
- flight_check_impulse(b);
- if (!b->flight_baseline || b->flight_baseline_commit != seq ||
-     b->flight_baseline_index != displayed) {
-  b->flight_baseline_hash = hash;
-  b->flight_baseline_commit = seq;
-  b->flight_baseline_index = displayed;
-  b->flight_baseline = true;
-  b->flight_reported = false;
- } else if (!b->flight_reported && hash != b->flight_baseline_hash) {
-  b->flight_reported = true;
-  flight_dump(b, "idle-flip-completed-changed");
+ if (displayed >= BUFFER_COUNT) {
+  /* A guest image is on screen: its pixels are the guest's to change, and the recorder's three-frame history starts again after it. */
+  memset(b->flight_samples, 0, sizeof(b->flight_samples));
+  b->flight_baseline = false;
+  flight_record(b, FLIGHT_FLIP, when_ns, displayed, 0, true, seq);
+ } else {
+  const uint64_t hash = flight_hash(b, b->flight_samples[b->flips % 3]);
+  flight_record(b, FLIGHT_FLIP, when_ns, displayed, hash, true, seq);
+  flight_check_impulse(b);
+  if (!b->flight_baseline || b->flight_baseline_commit != seq ||
+      b->flight_baseline_index != displayed) {
+   b->flight_baseline_hash = hash;
+   b->flight_baseline_commit = seq;
+   b->flight_baseline_index = displayed;
+   b->flight_baseline = true;
+   b->flight_reported = false;
+  } else if (!b->flight_reported && hash != b->flight_baseline_hash) {
+   b->flight_reported = true;
+   flight_dump(b, "idle-flip-completed-changed");
+  }
  }
+ d_collect(b);                                       /* what this flip took off the screen may be released */
  if (b->flips == 1) { b->first_flip.tv_sec = (time_t)(when_ns / 1000000000ull); b->first_flip.tv_nsec = (long)(when_ns % 1000000000ull); }
  const uint64_t flip_gap_ns = b->profile_prev_flip_ns && when_ns >= b->profile_prev_flip_ns ?
   when_ns - b->profile_prev_flip_ns : 0;
@@ -939,9 +1101,15 @@ static void d_thread_init(void *ctx) {
 static void capture_ready_d(void *arg) { ps5_capture_serve(arg); }
 
 /* ---- the wlroots thread's side of the flips ---------------------------------------------------------------------------------------------- */
+static void report_done(struct ps5_backend *b, uint32_t commit_seq) {
+ if (commit_seq == b->done_seq) b->done_outstanding = false;
+ if (b->render_done) b->render_done(b->render_done_data, commit_seq);
+}
+static void render_take(struct ps5_backend *b);
 /* A commit's flip completed on VideoOut (the display thread decided and submitted it): report the presentation, then ask for the next frame. */
 static void w_flip_done(struct ps5_backend *b, const struct ps5_display_event *ev) {
  if (!b->pending) return;
+ render_take(b);      /* this commit's render result was written before its flip was released */
  b->pending = false;
  struct timespec when = { .tv_sec = (time_t)(ev->when_ns / 1000000000ull), .tv_nsec = (long)(ev->when_ns % 1000000000ull) };
  PDISP_FLIP_COMPLETE(&when, b->commit_seq);
@@ -958,6 +1126,8 @@ static void w_flip_done(struct ps5_backend *b, const struct ps5_display_event *e
  .presented = true, .when = guest_when, .seq = ev->flips, .refresh = b->period_ns,
  .flags = WLR_OUTPUT_PRESENT_VSYNC | WLR_OUTPUT_PRESENT_HW_COMPLETION };
  if (b->commit_seq) wlr_output_send_present(&b->output, &event);
+ /* A frame scanned out directly, and one that replaced a guest image on screen, is done now: the previous buffer is off the screen. */
+ if (ps5_done_flip(&b->done_gate, b->commit_seq)) report_done(b, b->commit_seq);
  b->commit_seq = 0;
  PDISP_FRAME_EVENT(PDISP_EV_FLIP_READY);
  VIDEOOUT_FRAME(&b->output, 0);
@@ -988,26 +1158,28 @@ static int display_events_ready(int fd, uint32_t mask, void *data) {
   PDISP_FRAME_EVENT_END();
  }
  if (frame_needed && b->output.enabled && !b->pending) wlr_output_schedule_frame(&b->output);
+ guest_reap(b);
  ps5_safety_marker_leave(marker);
  return 0;
 }
-/* The render of the pending commit completed (or its bounded wait failed). The display thread already flipped it (the worker released the
- * flip itself); this reports the render done: the guest image is free and frame callbacks go out. */
-static int render_ready(int fd, uint32_t mask, void *data) {
- struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_render_ready");
- (void)fd; (void)mask;
- struct ps5_backend *b = data; struct ps5_render_done done;
- while (ps5_render_wait_take(b->render_wait, &done)) {
+/* The render of a commit completed (or its bounded wait failed). The display thread already flipped it (the worker released the
+ * flip itself); this reports the render done: the guest image is free and frame callbacks go out.  When a guest image was on screen at
+ * the commit, that waits for the commit's own flip as well (done_gate). */
+static void render_take(struct ps5_backend *b) {
+ struct ps5_render_done done;
+ while (b->render_wait && ps5_render_wait_take(b->render_wait, &done)) {
   if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping; guest images stay retained until a later render completes", done.commit_seq);
   if (b->flip_deferred && done.commit_seq == b->commit_seq) b->flip_deferred = false;
-  if (done.commit_seq == b->done_seq) b->done_outstanding = false;
+  b->render_unproven = !done.ok;
+  const bool report = ps5_done_render(&b->done_gate, done.commit_seq, done.ok != 0);
   if (!done.ok) {
    /* No completion proof: the render may still sample guest images, so neither their tickets nor the guest's
     * done and frame callbacks may go. One queue completes in order: the next successful wait proves this
     * render too and releases everything older. Schedule that render. */
+   if (done.commit_seq == b->done_seq) b->done_outstanding = false;
    if (b->output.enabled) wlr_output_schedule_frame(&b->output);
-  } else if (b->render_done) {
-   b->render_done(b->render_done_data, done.commit_seq);
+  } else if (report) {
+   report_done(b, done.commit_seq);
   }
 #if PS5WL_PF
   /* Only a sampled pass owns this query point. Collect it even when render
@@ -1025,6 +1197,11 @@ static int render_ready(int fd, uint32_t mask, void *data) {
   }
 #endif
  }
+}
+static int render_ready(int fd, uint32_t mask, void *data) {
+ struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_render_ready");
+ (void)fd; (void)mask;
+ render_take(data);
  ps5_safety_marker_leave(marker);
  return 0;
 }
@@ -1151,6 +1328,9 @@ static void backend_destroy(struct wlr_backend *base) {
  ps5_input_destroy(b->input);
  wlr_buffer_unlock(b->current_buffer);
  wlr_buffer_unlock(b->pending_buffer);
+ /* The closed handle dropped every registration. */
+ for (int i = 0; i < (int)PS5_VO_GUESTS; i++)
+  if (ps5_direct_state(&b->direct, i) != PS5_GUEST_FREE) wlr_buffer_unlock(b->direct.guest[i].key);
  wlr_output_finish(&b->output);
  wlr_backend_finish(base);
  if (b->mapping) {
@@ -1174,15 +1354,19 @@ static const struct wlr_backend_impl backend_impl = { .start = backend_start, .d
  * thread of its own encodes the copy, so the PNG's second of work never holds up a flip. */
 static void scanout_snapshot(void *data, void *dst) {
  struct ps5_backend *b = data;
- const volatile uint64_t *src = (const volatile uint64_t *)b->buffers[ps5_display_displayed(b->disp)].data;
+ const unsigned shown = ps5_display_displayed(b->disp);
+ /* A guest image has our buffers' tiling and at least their size (ps5_scanout_qualify). */
+ const struct ps5_scanout_image *guest = shown >= BUFFER_COUNT ? &b->direct.guest[shown - BUFFER_COUNT].image : NULL;
+ b->snapshot_bgra = guest && guest->format == PS5_VO_BGRA8;
+ const volatile uint64_t *src = (const volatile uint64_t *)(guest ? guest->data : b->buffers[shown].data);
  uint64_t *out = dst;
  for (size_t i = 0; i < b->mode.buffer_bytes / 8; i++) out[i] = src[i];
 }
 static uint32_t scanout_snapshot_pixel(const void *snapshot, void *data, unsigned x, unsigned y) {
  struct ps5_backend *b = data;
  const uint32_t *pixels = snapshot;
- return ps5_videoout_swap_red_blue(
-  pixels[(y / 128) * (128 * b->mode.width) + (b->xoff[x] ^ b->yoff[y % 128])]);
+ const uint32_t pixel = pixels[(y / 128) * (128 * b->mode.width) + (b->xoff[x] ^ b->yoff[y % 128])];
+ return b->snapshot_bgra ? pixel : ps5_videoout_swap_red_blue(pixel);
 }
 struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  /* Reference: SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5video.c:188-242
@@ -1215,6 +1399,8 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   return NULL;
  }
  atomic_init(&b->stopping, false);
+ ps5_direct_init(&b->direct, &(struct ps5_direct_ops){ .ctx = b, .register_set = d_register_set, .unregister_set = d_unregister_set });
+ for (int i = 0; i < (int)PS5_VO_GUESTS; i++) b->guest_ref[i] = (struct ps5_guest_ref){ b, i };
  b->display = display; b->loop = wl_display_get_event_loop(display);
  PDISP_INIT(b->loop);
  b->video = video;
@@ -1291,7 +1477,7 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  ps5log("SetFlipRate rc=%#x", rc);
  if (rc) goto fail;
  struct ps5_video_attr attr = {0};
- sceVideoOutSetBufferAttribute2(&attr, 0x8000000022000000ULL, 0, mode.width, mode.height, 0, 0, 0);
+ sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(PS5_VO_RGBA8), 0, mode.width, mode.height, 0, 0, 0);
  rc = sceVideoOutRegisterBuffers2(b->video, 0, 0, b->buffers, BUFFER_COUNT, &attr, 0, NULL);
  ps5log("VideoOut RegisterBuffers2 rc=%#x format=0x8000000022000000 %dx%d", rc, mode.width, mode.height);
  if (rc) goto fail;

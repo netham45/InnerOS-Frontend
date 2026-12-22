@@ -79,6 +79,9 @@ uint64_t ps5_display_hw_since_ns(const struct ps5_display *d);     /* 0: no flip
 unsigned ps5_display_hw_index(const struct ps5_display *d);
 uint32_t ps5_display_hw_commit_seq(const struct ps5_display *d);
 bool ps5_display_commit_queued(const struct ps5_display *d);
+int ps5_display_queued_index(const struct ps5_display *d);   /* -1: nothing queued */
+/* Wakes W's event descriptor with nothing to take: it looks at what the hooks published. */
+void ps5_display_wake(struct ps5_display *d);
 unsigned ps5_display_displayed(const struct ps5_display *d);
 uint64_t ps5_display_period_ns(const struct ps5_display *d);
 uint64_t ps5_display_last_flip_ns(const struct ps5_display *d);

@@ -373,6 +373,8 @@ uint64_t ps5_display_hw_since_ns(const struct ps5_display *d) { return d->hw_pen
 unsigned ps5_display_hw_index(const struct ps5_display *d) { return d->hw_index; }
 uint32_t ps5_display_hw_commit_seq(const struct ps5_display *d) { return d->hw_seq; }
 bool ps5_display_commit_queued(const struct ps5_display *d) { return d->q_valid; }
+int ps5_display_queued_index(const struct ps5_display *d) { return d->q_valid ? (int)d->q_index : -1; }
+void ps5_display_wake(struct ps5_display *d) { wake_fd(d->ev_fd); }
 unsigned ps5_display_displayed(const struct ps5_display *d) { return d->displayed; }
 uint64_t ps5_display_period_ns(const struct ps5_display *d) { return d->pacing.period_ns; }
 uint64_t ps5_display_last_flip_ns(const struct ps5_display *d) { return d->pacing.last_flip_ns; }

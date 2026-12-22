@@ -20,7 +20,7 @@ struct ps5_render_wait {
     uint64_t timeout_ns;
     void (*thread_init)(void);
     int fd[2];
-    void (*on_done)(void *ctx, uint32_t commit_seq, bool ok); /* worker thread, before the pipe is written */
+    void (*on_done)(void *ctx, uint32_t commit_seq, bool ok); /* worker thread, after the pipe is written */
     void *on_done_ctx;
 };
 
@@ -55,10 +55,10 @@ static void *worker(void *arg) {
         struct ps5_render_done done = { commit_seq, rw->wait(rw->ctx, point, rw->timeout_ns) ? 1 : 0 };
         ps5_hb_leave(hb);
         PCOMP_END(COMP_RENDER_DONE, pf_wait, commit_seq, point, done.ok);
-        /* The flip is released from here, on this thread, so nothing sits between "render complete" and VideoOut: the pipe below only tells the dispatch
-         * thread to report the render done (guest image, frame callbacks). */
-        if (rw->on_done) rw->on_done(rw->on_done_ctx, commit_seq, done.ok != 0);
+        /* The pipe tells the dispatch thread to report the render done (guest image, frame callbacks); the flip is released from on_done, on this thread, so
+         * nothing sits between "render complete" and VideoOut. The pipe is written first: whoever handles that flip's completion finds the result in it. */
         write_result(rw->fd[1], &done);
+        if (rw->on_done) rw->on_done(rw->on_done_ctx, commit_seq, done.ok != 0);
         pthread_mutex_lock(&rw->lock);
     }
     pthread_mutex_unlock(&rw->lock);

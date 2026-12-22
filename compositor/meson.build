@@ -80,7 +80,7 @@ if meson.is_cross_build()
     command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   sources += [zc_server_header, zc_protocol_code]
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
-    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c', 'src/backend/ps5/guest_lane.c',
+    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/direct_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c', 'src/backend/ps5/guest_lane.c',
     'src/backend/ps5/sysevent.c', 'src/backend/ps5/video_recover.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c', 'src/backend/ps5/display_thread.c', 'src/backend/ps5/import_service.c', 'src/backend/ps5/dmabuf_ready.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
@@ -235,16 +235,6 @@ if not meson.is_cross_build()
   shared_library('renderer-lost-vk', 'tests/renderer-lost-vk.c',
     dependencies: [dependency('vulkan').partial_dependency(compile_args: true), cc.find_library('dl')], build_by_default: false)
 endif
-if meson.is_cross_build() and get_option('videoout_zc_probe')
-  # Separate console diagnostic, never linked into ps5wl or its session image.
-  executable('videoout-zc-probe.elf',
-    ['tests/videoout-zc-probe.c', '../common/ps5log/ps5log.c'],
-    include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
-    dependencies: [dependency('threads'), wlroots, wayland_server,
-      cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
-      cc.find_library('SceSystemService')],
-    build_by_default: false)
-endif
 if meson.is_cross_build()
   foreach stage : [1, 2]
     executable('ps5wl-scanout-e' + stage.to_string(),
@@ -305,7 +295,7 @@ if meson.is_cross_build()
   # importer device; the same Mesa/gpud DSO set and exports as the session ELF.
   executable('ps5wl-zink-export',
     ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
-      'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c',
+      'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/direct_scanout.c',
       'src/backend/ps5/guest_clock.c', zc_server_header,
       zc_protocol_code, vulkan_trampolines] + pf_sources,
     include_directories: includes + [
@@ -377,6 +367,9 @@ if not meson.is_cross_build()
   display_thread_test = executable('display-thread-test', ['tests/display-thread-host.c', 'src/backend/ps5/display_thread.c', 'src/thread_hb.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
   test('ps5-display-thread', display_thread_test, timeout: 60, is_parallel: false)   # timing test
+  direct_scanout_test = executable('direct-scanout-test', ['tests/direct-scanout-host.c', 'src/backend/ps5/direct_scanout.c'],
+    include_directories: include_directories('src/backend/ps5'))
+  test('ps5-direct-scanout', direct_scanout_test, timeout: 30)
   import_service_test = executable('import-service-test', ['tests/import-service-host.c', 'src/backend/ps5/import_service.c', 'src/thread_hb.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
   test('ps5-import-service', import_service_test, timeout: 30)

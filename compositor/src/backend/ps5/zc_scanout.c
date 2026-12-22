@@ -26,6 +26,7 @@
 #include "display_pipe.h"
 #include "import_service.h"
 #include "guest_clock.h"
+#include "direct_scanout.h"
 
 /* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
  * Never trust it to name physical memory until gpud acquires a live ticket. */
@@ -71,14 +72,23 @@ static atomic_uint_fast64_t zc_created, zc_destroyed, zc_failed, zc_unmap_failed
 static atomic_uint zc_graveyard;
 /* The import service (import_service.h): gpud's scanout lock, the direct-memory map and unmap run there, never on the wlroots thread. NULL: inline. */
 static struct ps5_import_svc *zc_release_svc;
+/* Frames of a guest image (or wl_shm guest frames) by the path they took: scanned out directly, or composited and why. */
+static atomic_uint_fast64_t zc_paths[PS5_PATH_COUNT];
 int ps5_zc_scanout_line(char *buf, size_t n) {
     const uint64_t created = atomic_load_explicit(&zc_created, memory_order_relaxed);
     const uint64_t destroyed = atomic_load_explicit(&zc_destroyed, memory_order_relaxed);
-    return snprintf(buf, n, "zc live/created/destroyed/fail/graveyard=%llu/%llu/%llu/%llu/%u unmap_fail=%llu",
+    int at = snprintf(buf, n, "zc live/created/destroyed/fail/graveyard=%llu/%llu/%llu/%llu/%u unmap_fail=%llu frames",
         (unsigned long long)(created > destroyed ? created - destroyed : 0), (unsigned long long)created,
         (unsigned long long)destroyed, (unsigned long long)atomic_load_explicit(&zc_failed, memory_order_relaxed),
         atomic_load_explicit(&zc_graveyard, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&zc_unmap_failed, memory_order_relaxed));
+    for (unsigned i = 0; i < PS5_PATH_COUNT && at >= 0 && (size_t)at < n; i++) {
+        const uint64_t frames = atomic_load_explicit(&zc_paths[i], memory_order_relaxed);
+        if (frames)
+            at += snprintf(buf + at, n - (size_t)at, " %s=%llu", ps5_scanout_path_name((enum ps5_scanout_path)i),
+                (unsigned long long)frames);
+    }
+    return at;
 }
 struct zc_clock_client {
     struct wl_list link;
@@ -112,6 +122,7 @@ struct ps5_zc_scanout {
     bool render_inflight;     /* a commit was made whose render has not been reported complete (ps5_zc_scanout_render_complete) */
     struct zc_grave *graveyard;
     struct wl_event_source *stall_timer;
+    struct ps5_path_log paths;
 #if PS5WL_ZC_TRACE
     struct zc_trace trace;
 #endif
@@ -130,6 +141,8 @@ struct ps5_zc_buffer {
     uint64_t handle;
     bool dumb; /* host.data is gpud's window over guest RAM: gpud owns its mapping */
     bool blob; /* gpud-pinned Venus SHM window, sampled as a linear Vulkan image */
+    uint32_t result_seq; /* the commit the backend last answered a scanout test for, and its answer (ps5_scanout_path) */
+    unsigned result;
 };
 
 struct ps5_zc_image {
@@ -213,6 +226,25 @@ static const struct wlr_buffer_impl zc_buffer_impl = {
     .destroy = zc_buffer_destroy,
     .get_host_memory = zc_buffer_get_host_memory,
 };
+
+bool ps5_zc_buffer_scanout(struct wlr_buffer *base, struct ps5_scanout_image *out) {
+    if (base->impl != &zc_buffer_impl) return false;
+    const struct ps5_zc_buffer *buffer = zc_buffer_from(base);
+    *out = (struct ps5_scanout_image){
+        .data = buffer->host.data, .bytes = buffer->host.size,
+        .width = (uint32_t)base->width, .height = (uint32_t)base->height,
+        .format = buffer->host.format == DRM_FORMAT_XBGR8888 ? PS5_VO_RGBA8 : PS5_VO_BGRA8,
+        .linear = buffer->dumb || buffer->blob || buffer->host.vk_tiling != VK_IMAGE_TILING_OPTIMAL,
+    };
+    return true;
+}
+
+void ps5_zc_buffer_scanout_result(struct wlr_buffer *base, uint32_t commit_seq, unsigned path) {
+    if (base->impl != &zc_buffer_impl) return;
+    struct ps5_zc_buffer *buffer = zc_buffer_from(base);
+    buffer->result_seq = commit_seq;
+    buffer->result = path;
+}
 
 struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
         size_t words, uint32_t width, uint32_t height, int *error) {
@@ -311,8 +343,9 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     uint32_t alignment = desc[DESC_ALIGNMENT];
     void *mapped = NULL;
     PCOMP_START(pf_map);
-    rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0,
-        (intptr_t)physical, alignment);
+    /* VideoOut is given this address itself (direct scanout): map it as its own buffers are, where the memory allows it. */
+    rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0, (intptr_t)physical,
+        physical % PS5_VO_ALIGNMENT == 0 && alignment < PS5_VO_ALIGNMENT ? PS5_VO_ALIGNMENT : alignment);
     PCOMP_END(COMP_ZC_MAP, pf_map, handle, extent, (uint32_t)(rc ? rc : !mapped ? ENOMEM : 0));
     if (rc || !mapped) {
         *error = rc ? EIO : ENOMEM;
@@ -709,12 +742,37 @@ static void bind_scanout(struct wl_client *client, void *data,
     wl_resource_set_implementation(resource, &scanout_impl, clock, clock_client_destroy);
 }
 
-/* A frame of a guest image is READ by the render pass of the commit that shows it. The PS5's host-memory render pass is
- * submitted without a CPU wait (wlroots patch 0005) and completes on the backend's render worker; the backend then flips and
- * calls ps5_zc_scanout_render_complete, which answers `done`: only then may the guest rewrite the image. The image is free at
- * the render's completion, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest
- * that waits for done at ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the
- * backend. This listener only records which frames the commit composed. */
+/* Which path this commit's guest frame took, counted, and logged when it changes. */
+static void note_path(struct ps5_zc_scanout *owner, const struct wlr_output_state *state, uint32_t commit_seq) {
+    const struct ps5_zc_image *image = owner->active;
+    enum ps5_scanout_path path;
+    if (image && image->buffer && !image->failed) {
+        const struct ps5_zc_buffer *buffer = zc_buffer_from(image->buffer);
+        bool cursor = false;
+        struct wlr_output_cursor *c;
+        wl_list_for_each(c, &owner->output->cursors, link)
+            cursor |= c->enabled && c->visible && c != owner->output->hardware_cursor;
+        if (state->buffer == image->buffer) path = PS5_PATH_DIRECT;
+        else if (cursor) path = PS5_PATH_CURSOR;
+        else if (buffer->result_seq == commit_seq && buffer->result != PS5_PATH_DIRECT) path = (enum ps5_scanout_path)buffer->result;
+        else path = PS5_PATH_OVERLAY;       /* the scene did not even offer the image: something else is on screen with it */
+    } else if (owner->guest_scene && owner->guest_scene->node.enabled) {
+        path = PS5_PATH_NOT_IMAGE;
+    } else {
+        return;
+    }
+    atomic_fetch_add_explicit(&zc_paths[path], 1, memory_order_relaxed);
+    unsigned suppressed = 0;
+    if (!ps5_path_note(&owner->paths, path, zc_now_ns(), &suppressed)) return;
+    ps5log("scanout path=%s%s commit=%u suppressed=%u", path == PS5_PATH_DIRECT ? "direct" : "composited reason=",
+        path == PS5_PATH_DIRECT ? "" : ps5_scanout_path_name(path), commit_seq, suppressed);
+}
+
+/* A frame of a guest image is READ by the commit that shows it. Composited: by its render pass, which the PS5's host-memory renderer submits without a CPU wait (wlroots
+ * patch 0005) and the backend's render worker completes. Scanned out directly: by the display, from the flip until the next one. The backend decides when the commit's
+ * frame is done (direct_scanout.h, ps5_done_*) and calls ps5_zc_scanout_render_complete, which answers `done`: only then may the guest rewrite the image. A composited
+ * frame is free at its render's completion, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest that waits for done at
+ * ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the backend. This listener only records which frames the commit took. */
 static void output_commit(struct wl_listener *listener, void *event_data) {
     PS5_SAFETY_MARK_CALLBACK("zc_output_commit");
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_commit);
@@ -722,6 +780,7 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
     if (event->output != owner->output || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) return;
     const uint32_t commit_seq = owner->output->commit_seq;
     PDISP_ZC_COMMIT_BEGIN(commit_seq);
+    note_path(owner, event->state, commit_seq);
     owner->render_inflight = true;
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
@@ -832,6 +891,7 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     wl_list_init(&owner->output_destroy.link);
     wl_list_init(&owner->guest_scene_destroy.link);
     owner->guest_scene_destroy.notify = guest_scene_destroy;
+    ps5_path_init(&owner->paths);
     owner->new_output.notify = new_output;
     owner->output_commit.notify = output_commit;
     owner->output_destroy.notify = output_destroy;

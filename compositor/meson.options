@@ -4,8 +4,6 @@ option('console_test_seconds', type: 'integer', value: 0, min: 0, max: 900,
   description: 'Terminate PS5 hardware validation after this many seconds (0 disables; 900 allows a cold Ubuntu desktop boot)')
 option('videoout_only', type: 'boolean', value: false,
   description: 'Isolate VideoOut scanout/flips without compositor clients or input')
-option('videoout_zc_probe', type: 'boolean', value: false,
-  description: 'Expose the separate VideoOut zero-copy probe target for explicit builds (default off)')
 option('power', type: 'boolean', value: true,
   description: 'Enable PS5 compositor PowerTick, remaining-seconds queries and idle timer')
 option('power_trace', type: 'boolean', value: true,

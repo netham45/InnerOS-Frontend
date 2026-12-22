@@ -51,9 +51,20 @@ follows it, so the guest paces its frames to the console's refresh. The guest
 clock's origin is measured on this process's `CLOCK_MONOTONIC` from
 `LKL_CTL_STATE` once a second: the core's clock is seconds away from it on the
 PS5 and the guest clock drifts from both. The optional `flip_timing` log records the
-submission offsets and whether flips reached the next vblank. Vulkan scenes
-disable direct scanout: a full-output SHM surface still passes through GPU
-composition.
+submission offsets and whether flips reached the next vblank.
+
+## Direct scanout
+
+A zero-copy guest image that fills the screen is registered with VideoOut and
+flipped itself, with no composite (`direct_scanout.h`). The image must be a
+tiled GPU image of the display mode's size, its memory 2 MiB aligned and at
+least as large as the compositor's own scanouts. Everything else is
+composited: a visible cursor, a prompt or other window over the guest, a
+linear (dumb or Venus blob) image, a `wl_shm` surface. A frame that is
+scanned out, or that replaces one, is reported done to the guest when its
+flip completes. The log names the path whenever it changes
+(`scanout path=direct`, `scanout path=composited reason=...`), and the flip
+line counts frames per path.
 
 The Vulkan entry-point trampolines and embedded gpud use one process-lifetime
 RADV handle. Renderer and imported images are destroyed before VideoOut is
