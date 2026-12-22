@@ -1096,3 +1096,17 @@ core lowering the target at the guest's floor.  A buffer therefore waits as long
 `VK_EXT_memory_budget` promises from the balloon no more than the guest can back now (never under 1 GiB of the capacity left); heap sizes are unchanged.  The free-memory walk is best
 first and finishes (it spent its 64 queries down one side of the pool).  Winsys files and neutral headers only: the RADV cache id does not change.  Host tests:
 `tests/radv-balloon-place.c`, `radv-balloon-wait-lock.c`, `radv-direct-memory.c`.  Untested on the console.
+
+## Each byte in one heap, no promise a guest cannot keep, flexible memory before any wait (patch 0196)
+
+The device-local and GTT-like heaps are disjoint: the direct pool is split between them (GTT at least a quarter) and the balloon's capacity two to one; their budgets split the same way.
+`VK_EXT_memory_budget` promises from the balloon only what the guest can back now (the 1 GiB minimum of 0193 is gone).  A buffer the direct pool cannot place takes what the balloon holds
+ready, then the flexible spill, and only then waits for the balloon: stall bound 4 s, maximum 10 s.  Winsys headers and files only: the RADV cache id does not change.  Untested on the console.
+
+## Small buffers share slabs, and the balloon lends by the 2 MiB block (patch 0197)
+
+Every direct allocation and mapping costs the console kernel memory, and each buffer had its own.  Buffers of up to 4 MiB now come out of slabs (`winsys/ps5/radv_ps5_suballoc.h`): 32 MiB of the direct pool,
+or 8 MiB of lent blocks when the pool is short; window buffers have their own slabs; a buffer that must be one physical range (an export candidate) only shares a direct one.  Balloon loans are taken and
+mapped a 2 MiB block at a time (`ps5_balloon_take_blocks`, gpu-server/core/ps5_balloon_heap.h).  Exportable (shared-memory), replayable and spilled buffers are as before.  Winsys files and neutral headers
+only: the RADV cache id does not change.  Host tests: `tests/radv-suballoc.c` (4000 buffers, 3.9 GiB, in 154 kernel allocations; contents, frees, both windows), `gpu-server/tests/ps5-balloon-heap.c`.
+Untested on the console.

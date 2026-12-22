@@ -1,0 +1,433 @@
+ps5/radv: small buffers out of shared slabs; balloon loans a 2 MiB block at a time
+
+Every direct allocation and mapping costs the console's kernel memory, and every
+buffer had its own; a balloon-backed buffer had one per 16 KiB group.
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -355,6 +355,8 @@
+          free(bo);
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
++   } else if (!replayable && radv_ps5_memory_alloc_sub(size, alignment, window32, export_candidate || (flags & RADEON_FLAG_PS5_CONTIGUOUS), &bo->memory)) {
++      /* out of a slab: an exportable one out of a contiguous slab */
+    } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+                          : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, balloon, &bo->memory)) {
+       mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -19,6 +19,9 @@
+ #include "radv_ps5_direct_ranges.h"
+ #include "radv_ps5_dummy_slack.h"
+ #include "radv_ps5_placement.h"
++#include "radv_ps5_suballoc.h"
++
++static void radv_ps5_memory_free_sub(struct radv_ps5_memory *memory);
+ 
+ #include <assert.h>
+ #include <dlfcn.h>
+@@ -718,6 +721,10 @@
+ bool
+ radv_ps5_balloon_retire(struct radv_ps5_memory *memory)
+ {
++   if (memory->slab) {
++      radv_ps5_memory_free_sub(memory);
++      return true;
++   }
+    if (!memory->balloon)
+       return true;
+    uint64_t taken_before = 0, taken_after = 0;
+@@ -940,7 +947,7 @@
+       .physical = -1, .granule = granule, .granules = granules,
+       .balloon = groups, .balloon_count = count, .balloon_reserved_from = mapped_bytes,
+       .balloon_window = window32, .balloon_run = run};
+-   uint32_t taken = 0;
++   uint32_t taken = 0, entries = count;
+    int rc;
+    if (run) {
+       rc = ps5_balloon_take_run(&radv_ps5_balloon_ops, groups, (uint32_t)groups_needed, out->cpu);
+@@ -950,18 +957,20 @@
+       if (rc && !taken && rc != -EINVAL && rc != -ENXIO && rc != -ENOSYS && rc != EINVAL && rc != ENXIO && rc != ENOSYS)
+          __atomic_fetch_add(&radv_ps5_balloon_starved, mapped_bytes, __ATOMIC_RELAXED);
+    } else {
+-      rc = ps5_balloon_take_many(&radv_ps5_balloon_ops, groups, count, out->cpu, &taken);
++      /* 2 MiB runs where the balloon has them: one SDK mapping and one kernel record per block, not per 16 KiB group. */
++      rc = ps5_balloon_take_blocks(&radv_ps5_balloon_ops, groups, count, out->cpu, &entries, &taken);
++      out->balloon_count = entries;
+       if (rc && taken < count)      /* no complete group ready: the demand the policy raises the reserve for */
+          __atomic_fetch_add(&radv_ps5_balloon_starved, (uint64_t)(count - taken) * PS5_BALLOON_GROUP_BYTES, __ATOMIC_RELAXED);
+    }
+    p_atomic_add(&radv_ps5_balloon_bytes, (int64_t)taken * (int64_t)PS5_BALLOON_GROUP_BYTES);
+    radv_ps5_wait_unlock(NULL);
+    if (!rc)
+-      rc = ps5_balloon_map_many(&radv_ps5_balloon_ops, groups, count);
++      rc = ps5_balloon_map_many(&radv_ps5_balloon_ops, groups, entries);
+    if (rc) {
+       /* The mapped groups are a prefix: everything after it is still the reservation (the region path gives that tail back to the kernel when it retires). */
+       uint64_t mapped_to = 0;
+-      for (uint32_t i = 0; i < count && groups[i].mapped; i++)
++      for (uint32_t i = 0; i < entries && groups[i].mapped; i++)
+          mapped_to += ps5_balloon_extent_bytes(&groups[i]);
+       out->balloon_reserved_from = mapped_to;
+       if (!radv_ps5_balloon_retire(out)) {
+@@ -1734,8 +1743,10 @@
+    return radv_ps5_memory_alloc_spill(c->bytes, c->alignment, c->window32, c->out);
+ }
+ 
+-bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon, struct radv_ps5_memory *out)
++/* `fallbacks` false: one direct-memory allocation or nothing (a slab). */
++static bool
++radv_ps5_memory_place(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon, bool fallbacks,
++                      struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+@@ -1750,6 +1761,8 @@
+    const int32_t allocated = sceKernelAllocateDirectMemory(0, pool, bytes, alignment,
+                                                            RADV_PS5_DIRECT_TYPE, &physical);
+    radv_ps5_slow_call("alloc", bytes, alloc_started);
++   if (allocated != 0 && !fallbacks)
++      return false;
+    if (allocated != 0) {
+       struct radv_ps5_direct_piece largest;
+       const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
+@@ -1844,6 +1857,46 @@
+ }
+ 
+ bool
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon, struct radv_ps5_memory *out)
++{
++   return radv_ps5_memory_place(bytes, alignment, window32, scatter, balloon, true, out);
++}
++
++/* A slab: 32 MiB of the direct pool (one allocation, one mapping); with the pool short, 8 MiB of what the guest's balloon holds ready (one mapping per 2 MiB block), unless
++ * it must be one physical range.  Never the flexible spill and never a wait: without a slab the buffer takes its own way through the fallbacks. */
++#define RADV_PS5_SUB_BALLOON_SLAB_BYTES (UINT64_C(8) << 20)
++static bool
++radv_ps5_slab_backing(bool window32, bool contiguous, struct radv_ps5_memory *slab)
++{
++   if (radv_ps5_memory_place(RADV_PS5_SUB_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, false, RADV_PS5_BALLOON_NONE, false, slab))
++      return true;
++   *slab = (struct radv_ps5_memory){.physical = -1};
++   return !contiguous && radv_ps5_balloon_alloc(RADV_PS5_SUB_BALLOON_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, false, false, slab);
++}
++
++/* False: a balloon slab whose unmap or PUT was refused; it is retried with the orphans. */
++static bool
++radv_ps5_slab_release(struct radv_ps5_memory *slab)
++{
++   if (!slab->balloon) {
++      radv_ps5_memory_free(slab);
++      return true;
++   }
++   if (radv_ps5_balloon_retire(slab))
++      return true;
++   struct radv_ps5_balloon_orphan *orphan = malloc(sizeof(*orphan));
++   if (orphan) {
++      orphan->memory = *slab;
++      simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
++      orphan->next = radv_ps5_balloon_orphans;
++      radv_ps5_balloon_orphans = orphan;
++      simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   }
++   fprintf(stderr, "radv/ps5: retaining a balloon slab whose release was refused\n");
++   return false;
++}
++
++bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+    return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, RADV_PS5_BALLOON_NONE, out);
+@@ -2099,6 +2152,10 @@
+ {
+    if (!memory->cpu)
+       return;
++   if (memory->slab) {
++      radv_ps5_memory_free_sub(memory);
++      return;
++   }
+    if (memory->balloon) {
+       static bool warned;
+       if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+@@ -2872,6 +2929,10 @@
+ {
+    if (!memory->cpu)
+       return;
++   if (memory->slab) {
++      radv_ps5_memory_free_sub(memory);
++      return;
++   }
+    if (memory->shared) {
+       radv_ps5_shm_release(memory);
+       return;
+@@ -2963,7 +3024,84 @@
+    (void)reserve;
+ }
+ 
++static bool
++radv_ps5_slab_backing(bool window32, UNUSED bool contiguous, struct radv_ps5_memory *slab)
++{
++   return radv_ps5_memory_alloc(RADV_PS5_SUB_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, slab);
++}
++
++static bool
++radv_ps5_slab_release(struct radv_ps5_memory *slab)
++{
++   radv_ps5_memory_free(slab);
++   return true;
++}
++
+ #endif
++
++/* ---- small buffers out of shared slabs (radv_ps5_suballoc.h) ---- */
++
++static struct radv_ps5_suballoc radv_ps5_sub_pool;
++static simple_mtx_t radv_ps5_sub_lock = SIMPLE_MTX_INITIALIZER;
++
++static void *
++radv_ps5_slab_new(UNUSED void *ctx, bool window32, bool contiguous, struct radv_ps5_slab_info *info)
++{
++   struct radv_ps5_memory *slab = calloc(1, sizeof(*slab));
++   if (!slab)
++      return NULL;
++   if (!radv_ps5_slab_backing(window32, contiguous, slab)) {
++      free(slab);
++      return NULL;
++   }
++   info->bytes = slab->bytes;
++   info->contiguous = !slab->balloon;
++   return slab;
++}
++
++static void
++radv_ps5_slab_drop(UNUSED void *ctx, void *backing)
++{
++   radv_ps5_slab_release(backing);
++   free(backing);
++}
++
++static const struct radv_ps5_suballoc_ops radv_ps5_sub_ops = {.slab_new = radv_ps5_slab_new, .slab_drop = radv_ps5_slab_drop};
++
++bool
++radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, bool contiguous, struct radv_ps5_memory *out)
++{
++   bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
++   alignment = MAX2(alignment, RADV_PS5_PAGE_BYTES);
++   uint64_t offset = 0;
++   simple_mtx_lock(&radv_ps5_sub_lock);
++   struct radv_ps5_slab *slab = radv_ps5_suballoc_take(&radv_ps5_sub_pool, &radv_ps5_sub_ops, bytes, alignment, window32, contiguous, &offset);
++   simple_mtx_unlock(&radv_ps5_sub_lock);
++   if (!slab)
++      return false;
++   const struct radv_ps5_memory *backing = slab->backing;
++   *out = (struct radv_ps5_memory){
++      .cpu = backing->cpu + offset,
++      .bytes = bytes,
++      .physical = backing->physical < 0 ? -1 : backing->physical + (int64_t)offset,
++      .balloon = backing->balloon,
++      .balloon_count = backing->balloon_count,
++      .balloon_offset = offset,
++      .balloon_window = backing->balloon_window,
++      .slab = slab,
++   };
++   return true;
++}
++
++static void
++radv_ps5_memory_free_sub(struct radv_ps5_memory *memory)
++{
++   simple_mtx_lock(&radv_ps5_sub_lock);
++   const struct radv_ps5_memory *backing = memory->slab->backing;
++   radv_ps5_suballoc_give(&radv_ps5_sub_pool, &radv_ps5_sub_ops, memory->slab, (uint64_t)(memory->cpu - backing->cpu), memory->bytes);
++   simple_mtx_unlock(&radv_ps5_sub_lock);
++   *memory = (struct radv_ps5_memory){.physical = -1};
++}
+ 
+ bool
+ radv_ps5_platform_init(void)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -84,6 +84,10 @@
+    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
+    bool balloon_run;    /* RADV_PS5_BALLOON_RUN: balloon[0] is ONE run of consecutive groups, a single contiguous direct-memory range the core can register (ps5wl_radv_direct_export) */
+    bool balloon_window; /* the groups are mapped into the 32-bit window's arena (a window32 BO), not the device-memory region */
++   /* Part of a shared slab (radv_ps5_suballoc.h): cpu and physical point at this buffer's pages; balloon / balloon_count name the slab's loan, in which the buffer
++    * starts at balloon_offset.  Nothing of it is unmapped or released on its own. */
++   struct radv_ps5_slab *slab;
++   uint64_t balloon_offset;
+    /* The creator's priority class (radv_ps5_pri_class) and the device's counters it is counted in, while the buffer counts (radv_ps5_buffer_create); NULL: not counted. */
+    struct radv_ps5_pri_acct *pri_acct;
+    uint8_t pri_class;
+@@ -134,6 +138,8 @@
+ #define RADV_PS5_BALLOON_RUN 2u
+ bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon,
+                               struct radv_ps5_memory *out);
++/* A small buffer out of a shared slab.  False: not a candidate, or no slab can be had; allocate it on its own.  `contiguous`: it must be one physical range. */
++bool radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, bool contiguous, struct radv_ps5_memory *out);
+ __attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+ /* Called by the marker-gated deferred-free reaper only. False retains the BO
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -461,7 +461,7 @@
+       if (bo->piece_count)
+          ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
+       else if (bo->balloon_count)
+-         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, off, len, prt_map_balloon_range, &map);
++         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, bo->balloon_offset + off, len, prt_map_balloon_range, &map);
+       else
+          ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
+               prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suballoc.h b/src/amd/vulkan/winsys/ps5/radv_ps5_suballoc.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suballoc.h
+@@ -0,0 +1,143 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_SUBALLOC_H
++#define RADV_PS5_SUBALLOC_H
++
++/* Small buffers out of shared slabs.  Every direct-memory allocation and mapping costs the console's kernel memory of its own (a dmem record, a map entry, a VM object), and a
++ * buffer alone in its own 2 MiB granule adds a mapping of the dummy block behind it: a game with thousands of textures of a few hundred KiB took thousands of each
++ * (SotTR: 1340 -> 3929 buffer objects just before the kernel's pool ran out).  A slab is one allocation and one mapping (one per 2 MiB block when the guest's balloon backs it),
++ * however many buffers it holds.  The caller serialises the calls. */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++#define RADV_PS5_SUB_PAGE_BYTES UINT64_C(0x4000)          /* the direct-memory page: every offset is a multiple */
++#define RADV_PS5_SUB_SLAB_BYTES (UINT64_C(32) << 20)      /* the largest slab */
++#define RADV_PS5_SUB_MAX_BYTES (UINT64_C(4) << 20)        /* larger buffers keep their own allocation */
++#define RADV_PS5_SUB_MAX_ALIGN (UINT64_C(2) << 20)        /* a slab's own alignment */
++#define RADV_PS5_SUB_PAGES ((uint32_t)(RADV_PS5_SUB_SLAB_BYTES / RADV_PS5_SUB_PAGE_BYTES))
++
++struct radv_ps5_slab {
++   struct radv_ps5_slab *next;
++   void *backing;                                         /* what slab_new returned */
++   uint32_t pages, used_pages;
++   bool window32;                                         /* its buffers are in the 32-bit window */
++   bool contiguous;                                       /* one physical range: a buffer in it can be exported */
++   uint64_t used[RADV_PS5_SUB_PAGES / 64];
++};
++
++struct radv_ps5_suballoc {
++   struct radv_ps5_slab *slabs;
++};
++
++struct radv_ps5_slab_info {
++   uint64_t bytes;                                        /* a multiple of the page, at least RADV_PS5_SUB_MAX_BYTES and at most RADV_PS5_SUB_SLAB_BYTES */
++   bool contiguous;
++};
++
++struct radv_ps5_suballoc_ops {
++   void *ctx;
++   /* A backing aligned to RADV_PS5_SUB_MAX_ALIGN, in the 32-bit window when asked, contiguous when `contiguous`; NULL: none to be had. */
++   void *(*slab_new)(void *ctx, bool window32, bool contiguous, struct radv_ps5_slab_info *info);
++   void (*slab_drop)(void *ctx, void *backing);
++};
++
++static inline bool
++radv_ps5_slab_used(const struct radv_ps5_slab *s, uint32_t page)
++{
++   return (s->used[page / 64] >> (page % 64)) & 1;
++}
++
++static inline void
++radv_ps5_slab_mark(struct radv_ps5_slab *s, uint32_t first, uint32_t count, bool used)
++{
++   for (uint32_t i = first; i < first + count; i++) {
++      if (used)
++         s->used[i / 64] |= UINT64_C(1) << (i % 64);
++      else
++         s->used[i / 64] &= ~(UINT64_C(1) << (i % 64));
++   }
++   s->used_pages = used ? s->used_pages + count : s->used_pages - count;
++}
++
++/* The first free run of `count` pages starting on a multiple of `step`; s->pages if there is none. */
++static inline uint32_t
++radv_ps5_slab_find(const struct radv_ps5_slab *s, uint32_t count, uint32_t step)
++{
++   for (uint32_t at = 0; at + count <= s->pages;) {
++      uint32_t n = 0;
++      while (n < count && !radv_ps5_slab_used(s, at + n))
++         n++;
++      if (n == count)
++         return at;
++      at = (at + n + 1 + step - 1) / step * step;
++   }
++   return s->pages;
++}
++
++/* `bytes` (at most RADV_PS5_SUB_MAX_BYTES, `alignment` a power of two at most RADV_PS5_SUB_MAX_ALIGN) from a slab, a new one if none has room.  NULL: the caller
++ * allocates on its own.  `contiguous`: the buffer must be one physical range. */
++static inline struct radv_ps5_slab *
++radv_ps5_suballoc_take(struct radv_ps5_suballoc *pool, const struct radv_ps5_suballoc_ops *ops, uint64_t bytes, uint64_t alignment, bool window32, bool contiguous,
++                       uint64_t *offset)
++{
++   if (bytes == 0 || bytes > RADV_PS5_SUB_MAX_BYTES || alignment > RADV_PS5_SUB_MAX_ALIGN)
++      return NULL;
++   const uint32_t count = (uint32_t)((bytes + RADV_PS5_SUB_PAGE_BYTES - 1) / RADV_PS5_SUB_PAGE_BYTES);
++   const uint32_t step = alignment > RADV_PS5_SUB_PAGE_BYTES ? (uint32_t)(alignment / RADV_PS5_SUB_PAGE_BYTES) : 1;
++   struct radv_ps5_slab *s;
++   uint32_t at = 0;
++
++   for (s = pool->slabs; s; s = s->next) {
++      if (s->window32 == window32 && (s->contiguous || !contiguous) && s->used_pages + count <= s->pages &&
++          (at = radv_ps5_slab_find(s, count, step)) != s->pages)
++         break;
++   }
++   if (!s) {
++      s = (struct radv_ps5_slab *)calloc(1, sizeof(*s));
++      if (!s)
++         return NULL;
++      struct radv_ps5_slab_info info = {0};
++      s->backing = ops->slab_new(ops->ctx, window32, contiguous, &info);
++      if (!s->backing) {
++         free(s);
++         return NULL;
++      }
++      s->pages = (uint32_t)(info.bytes / RADV_PS5_SUB_PAGE_BYTES);
++      s->window32 = window32;
++      s->contiguous = info.contiguous;
++      s->next = pool->slabs;
++      pool->slabs = s;
++      at = 0;
++   }
++   radv_ps5_slab_mark(s, at, count, true);
++   *offset = at * RADV_PS5_SUB_PAGE_BYTES;
++   return s;
++}
++
++/* Gives a buffer's pages back.  An empty slab is released, unless it is contiguous (the console's own memory) and the only empty one of its window: a game that frees and
++ * allocates at a slab's edge must not map and unmap each time.  A balloon-backed slab is the guest's memory and goes back at once. */
++static inline void
++radv_ps5_suballoc_give(struct radv_ps5_suballoc *pool, const struct radv_ps5_suballoc_ops *ops, struct radv_ps5_slab *slab, uint64_t offset, uint64_t bytes)
++{
++   radv_ps5_slab_mark(slab, (uint32_t)(offset / RADV_PS5_SUB_PAGE_BYTES), (uint32_t)((bytes + RADV_PS5_SUB_PAGE_BYTES - 1) / RADV_PS5_SUB_PAGE_BYTES), false);
++   if (slab->used_pages)
++      return;
++   if (slab->contiguous) {
++      bool other_empty = false;
++      for (const struct radv_ps5_slab *s = pool->slabs; s; s = s->next)
++         other_empty |= s != slab && s->used_pages == 0 && s->contiguous && s->window32 == slab->window32;
++      if (!other_empty)
++         return;
++   }
++   for (struct radv_ps5_slab **at = &pool->slabs; *at; at = &(*at)->next) {
++      if (*at == slab) {
++         *at = slab->next;
++         break;
++      }
++   }
++   ops->slab_drop(ops->ctx, slab->backing);
++   free(slab);
++}
++
++#endif

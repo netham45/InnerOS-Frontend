@@ -149,6 +149,65 @@ static void test_run(void)
     assert(ps5_balloon_take_run(&ops, &g, 40, area) == -EINVAL);
 }
 
+/* A buffer taken 2 MiB at a time: one entry, one SDK map and one return per block; the rest, and everything once the balloon has no run, group by group. */
+struct blockmodel { unsigned runs_left, run_takes, gets, maps, puts, put_runs; uint64_t mapped; };
+static int block_take_run(void *opaque, struct ps5_balloon_group *g, uint32_t groups)
+{
+    struct blockmodel *m = opaque;
+    assert(groups == PS5_BALLOON_BLOCK_GROUPS && g->run_groups == groups);
+    if (!m->runs_left) return -EBUSY;
+    m->runs_left--;
+    const uint64_t at = ++m->run_takes;
+    g->guest_off = at << 30; g->epoch = at; g->sdk_offset = at << 30; g->pa = at << 30;
+    return 0;
+}
+static int block_take(void *opaque, struct ps5_balloon_group *g)
+{
+    struct blockmodel *m = opaque;
+    const uint64_t at = ++m->gets;
+    *g = (struct ps5_balloon_group){.guest_off = at * G, .epoch = at, .sdk_offset = at * 3 * G, .pa = at * G};
+    return 0;
+}
+static int block_map(void *opaque, void *va, uint64_t bytes, uint64_t sdk) { struct blockmodel *m = opaque; (void)va; (void)sdk; m->maps++; m->mapped += bytes; return 0; }
+static int block_unmap(void *opaque, void *va, uint64_t bytes) { struct blockmodel *m = opaque; (void)va; m->mapped -= bytes; return 0; }
+static int block_put(void *opaque, uint64_t off, uint64_t epoch) { struct blockmodel *m = opaque; (void)off; (void)epoch; m->puts++; return 0; }
+static int block_put_run(void *opaque, uint64_t off, uint32_t groups, uint64_t epoch)
+{
+    struct blockmodel *m = opaque;
+    (void)off; (void)epoch; assert(groups == PS5_BALLOON_BLOCK_GROUPS);
+    m->put_runs++;
+    return 0;
+}
+
+static void test_blocks(void)
+{
+    static uint8_t area[1];                            /* addresses only */
+    static struct ps5_balloon_group groups[1024];
+    struct blockmodel m = {.runs_left = 100};
+    struct ps5_balloon_ops ops = {.take = block_take, .map = block_map, .unmap = block_unmap, .put = block_put, .opaque = &m,
+                                  .take_run = block_take_run, .put_run = block_put_run};
+    uint32_t entries, taken;
+
+    /* 8 MiB and 5 groups: four block entries and five single groups. */
+    memset(groups, 0, sizeof(groups));
+    assert(ps5_balloon_take_blocks(&ops, groups, 517, area, &entries, &taken) == 0 && entries == 9 && taken == 517 && m.run_takes == 4 && m.gets == 5);
+    assert(groups[1].va == area + 128 * G && groups[4].va == area + 512 * G);
+    assert(ps5_balloon_map_many(&ops, groups, entries) == 0 && m.maps == 9 && m.mapped == 517 * G);
+    assert(ps5_balloon_retire_many(&ops, groups, entries, true) == 0 && m.mapped == 0 && m.put_runs == 4 && m.puts == 5);
+
+    /* One run left: the rest comes group by group, and is all returned. */
+    m = (struct blockmodel){.runs_left = 1};
+    memset(groups, 0, sizeof(groups));
+    assert(ps5_balloon_take_blocks(&ops, groups, 384, area, &entries, &taken) == 0 && entries == 257 && taken == 384 && m.gets == 256);
+    assert(ps5_balloon_map_many(&ops, groups, entries) == 0 && ps5_balloon_retire_many(&ops, groups, entries, true) == 0 && m.put_runs == 1 && m.puts == 256);
+
+    /* A core without runs. */
+    ops.take_run = 0;
+    m = (struct blockmodel){0};
+    memset(groups, 0, sizeof(groups));
+    assert(ps5_balloon_take_blocks(&ops, groups, 130, area, &entries, &taken) == 0 && entries == 130 && m.gets == 130);
+}
+
 int main(void)
 {
     static uint8_t area[N * G];
@@ -157,6 +216,7 @@ int main(void)
     uint32_t taken = 0;
 
     g_base = area;
+    test_blocks();
     assert(ps5_balloon_group_count(G + 4096) == 2 && ps5_balloon_group_count(G) == 1 && ps5_balloon_group_count(32u << 20) == 2048);
 
     /* A buffer of 12 groups: taken one by one, mapped in runs (0-3, 4-5, 6, 7-10, 11), unmapped in one call, returned one by one. */
