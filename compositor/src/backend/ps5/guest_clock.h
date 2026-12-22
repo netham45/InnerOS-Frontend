@@ -21,6 +21,9 @@ uint64_t ps5_guest_clock_origin(void);
  * own origin is on the core's clock, seconds apart from ours on the PS5, and the guest clock drifts from both: repeat about once a second.
  * false (nothing changed) when there is no guest reading or the bracket is too wide. */
 bool ps5_guest_clock_sync(uint64_t host_before_ns, uint64_t guest_ns, uint64_t host_after_ns);
+/* The guest's CLOCK_MONOTONIC at this host instant, or 0 unless ps5_guest_clock_sync measured the origin on our clock (the core's
+ * own origin, the only one an older core gives, is seconds off). */
+uint64_t ps5_guest_clock_measured_ns(uint64_t host_ns);
 uint64_t ps5_guest_clock_from_host_ns(uint64_t host_ns);
 void ps5_guest_clock_from_host_timespec(struct timespec *host_stamp);
 /* The guest-clock instant of the guest vblank that stands for the console refresh at host_ns, or 0 while the origin is unknown: a stamp

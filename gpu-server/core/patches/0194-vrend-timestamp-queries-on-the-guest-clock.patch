@@ -1,0 +1,97 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: report guest timestamp queries on the guest's clock
+
+A virtio-gpu guest's Mesa answers glGetInteger64v(GL_TIMESTAMP) from its own CLOCK_MONOTONIC, but glQueryCounter(GL_TIMESTAMP) is answered by the host GPU, whose clock counts from the console's start: on the PS5 it ran 68 to 207 s ahead of the guest's. KWin takes its frames' rendering time as the difference, so every frame "took" minutes: it composited a full refresh ahead (triple buffering) and dropped two refreshes whenever that pipeline ran dry. With virgl_renderer_set_guest_clock() a timestamp query result is moved onto the guest's clock; without a clock it is passed through.
+---
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -642,6 +642,11 @@ void virgl_renderer_force_ctx_0(void)
+       vrend_renderer_force_ctx_0();
+ }
+ 
++void virgl_renderer_set_guest_clock(uint64_t (*now_ns)(void))
++{
++   vrend_renderer_set_guest_clock(now_ns);
++}
++
+ void *virgl_renderer_context_gl_handle(uint32_t ctx_id)
+ {
+    struct virgl_context *ctx = state.vrend_initialized ? virgl_context_lookup(ctx_id) : NULL;
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -350,6 +350,8 @@ VIRGL_EXPORT void virgl_renderer_force_c
+  * so and unbinds it (vrend_winsys_make_context_current(NULL)) before another thread may use it. */
+ VIRGL_EXPORT void *virgl_renderer_context_gl_handle(uint32_t ctx_id);
+ VIRGL_EXPORT bool virgl_renderer_bind_gl_handle(void *handle);
++/* ps5wl: the guest's CLOCK_MONOTONIC (0: unknown), for timestamp query results; call before virgl_renderer_init. */
++VIRGL_EXPORT void virgl_renderer_set_guest_clock(uint64_t (*now_ns)(void));
+ /* ps5wl: a host GL context for a thread that serves embedder work and has no guest context (a retire worker, a poll, a connection's teardown), borrowed from the pool of surfaceless contexts:
+  * prepare takes one (call it without the embedder's lock: the pool may have to create an EGL context), bind makes it current and drops vrend's notion of a current guest context (call it
+  * without the lock too), release gives it back.  virgl_renderer_force_ctx_0
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -14297,7 +14297,35 @@ void vrend_renderer_check_fences(void)
+    }
+ }
+ 
+-static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *result)
++/* The guest's CLOCK_MONOTONIC in ns, or 0 when the embedder cannot tell; set before the renderer starts. */
++static uint64_t (*vrend_guest_now_ns)(void);
++
++void vrend_renderer_set_guest_clock(uint64_t (*now_ns)(void))
++{
++   vrend_guest_now_ns = now_ns;
++}
++
++/* A virtio-gpu guest answers glGetInteger64v(GL_TIMESTAMP) from its own CLOCK_MONOTONIC, but a timestamp query is answered here by the
++ * host GPU's clock, which counts from the console's start: KWin subtracts one from the other and took every frame's rendering to last
++ * minutes.  Move a timestamp result onto the guest's clock. */
++static uint64_t vrend_guest_timestamp(uint64_t gpu_result)
++{
++   const uint64_t guest = vrend_guest_now_ns ? vrend_guest_now_ns() : 0;
++   if (!guest)
++      return gpu_result;
++
++   GLint64 gpu_now = 0;
++   glGetInteger64v(GL_TIMESTAMP, &gpu_now);
++   static bool said;
++   if (!said) {
++      said = true;
++      virgl_info("vrend: guest timestamp queries: host GPU clock is %+lld ms from the guest's; results moved to the guest clock\n",
++                 (long long)((gpu_now - (int64_t)guest) / 1000000));
++   }
++   return gpu_result - (uint64_t)gpu_now + guest;
++}
++
++static bool vrend_get_one_query_result(GLuint query_id, bool use_64, bool timestamp, uint64_t *result)
+ {
+    GLuint ready;
+    GLuint passed;
+@@ -14308,7 +14336,7 @@ static bool vrend_get_one_query_result(G
+ 
+    if (ready && use_64) {
+       glGetQueryObjectui64v(query_id, GL_QUERY_RESULT_ARB, &pass64);
+-      *result = pass64;
++      *result = timestamp ? vrend_guest_timestamp(pass64) : pass64;
+    } else if (ready) {
+       glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_ARB, &passed);
+       *result = passed;
+@@ -14355,7 +14383,7 @@ static bool vrend_check_query(struct vre
+ 
+    state.result_size = vrend_is_timer_query(query->gltype) ? 8 : 4;
+    ret = vrend_get_one_query_result(query->id, state.result_size == 8,
+-         &state.result);
++         query->gltype == GL_TIMESTAMP, &state.result);
+    if (ret == false)
+       return false;
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -531,6 +531,7 @@ void vrend_renderer_fill_caps(uint32_t s
+                               union virgl_caps *caps);
+ 
+ GLint64 vrend_renderer_get_timestamp(void);
++void vrend_renderer_set_guest_clock(uint64_t (*now_ns)(void));
+ 
+ void vrend_build_format_list_common(void);
+ void vrend_build_format_list_gl(void);

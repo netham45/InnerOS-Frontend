@@ -122,6 +122,9 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
 /* Call before backend initialization. NULL config or NULL/zero members select defaults (max_ctx 64 on the PS5, 32 elsewhere).
  * VTEST_SOCKET_NAME overrides the compiled vtest path, not an explicit path. Starts the stock virglrenderer render server on a
  * thread of this process (Venus) and the vtest listener. Returns 0 or negative errno; no process creation. */
+/* The guest's CLOCK_MONOTONIC in ns (0: unknown).  Guest GL timestamp query results are reported on it, as the guest reads
+ * glGetInteger64v(GL_TIMESTAMP) from that clock.  Call before ps5wl_gpud_start. */
+void ps5wl_gpud_set_guest_clock(uint64_t (*now_ns)(void));
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
 /* PS5 hardware-GL sessions call this before guest BOOT. Initialize the real
  * Zink/vrend renderer and require both virgl capsets; never boot a stock guest

@@ -2,9 +2,16 @@
 #include <stdatomic.h>
 
 static atomic_uint_fast64_t guest_origin_ns;
+static atomic_uint_fast64_t measured_origin_ns;
 
 void ps5_guest_clock_set_origin(uint64_t origin_ns) {
 	atomic_store_explicit(&guest_origin_ns, origin_ns, memory_order_release);
+	atomic_store_explicit(&measured_origin_ns, 0, memory_order_release);
+}
+
+uint64_t ps5_guest_clock_measured_ns(uint64_t host_ns) {
+	const uint64_t origin_ns = atomic_load_explicit(&measured_origin_ns, memory_order_acquire);
+	return origin_ns && host_ns > origin_ns ? host_ns - origin_ns : 0;
 }
 
 uint64_t ps5_guest_clock_origin(void) {
@@ -14,7 +21,9 @@ uint64_t ps5_guest_clock_origin(void) {
 bool ps5_guest_clock_sync(uint64_t host_before_ns, uint64_t guest_ns, uint64_t host_after_ns) {
 	if (!guest_ns || host_after_ns - host_before_ns > PS5_GUEST_CLOCK_SAMPLE_MAX_NS)
 		return false;
-	ps5_guest_clock_set_origin(host_before_ns + (host_after_ns - host_before_ns) / 2 - guest_ns);
+	const uint64_t origin_ns = host_before_ns + (host_after_ns - host_before_ns) / 2 - guest_ns;
+	atomic_store_explicit(&guest_origin_ns, origin_ns, memory_order_release);
+	atomic_store_explicit(&measured_origin_ns, origin_ns, memory_order_release);
 	return true;
 }
 

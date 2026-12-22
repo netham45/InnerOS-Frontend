@@ -102,6 +102,16 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #define PS5WL_MARK_CALLBACK(name) ((void)0)
 #endif
 
+#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+/* The guest clock for gpud: guest GL timestamp queries are answered on it. */
+static uint64_t gpud_guest_now_ns(void)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return ps5_guest_clock_measured_ns((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec);
+}
+#endif
+
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_DMEMPOOL_QUERY_BO)
 extern int ps5wl_core_ctl(unsigned op, void *args);
 
@@ -3148,6 +3158,7 @@ static int compositor_main(int argc, char *argv[]) {
 #if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_BALLOON_GET)
 	gpu_config.balloon_ctl = balloon_core_ctl;
 #endif
+	ps5wl_gpud_set_guest_clock(gpud_guest_now_ns);
 	if (*ps5wl_runtime.socket_dir) {
 		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);
 		snprintf(render_path, sizeof(render_path), "%s/ps5wl-gpu-lkl", runtime_dir);

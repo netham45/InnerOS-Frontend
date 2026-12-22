@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -62,11 +63,24 @@ static void *idle_probe(void *path)
         close(c);
     }
 }
+/* GPUD_HOST_TEST_GUEST_CLOCK_BEHIND_NS: a guest whose CLOCK_MONOTONIC is that far behind ours, as the PS5 guest's is behind the GPU's. */
+static uint64_t guest_behind_ns;
+static uint64_t test_guest_now_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec - guest_behind_ns;
+}
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 4) { fprintf(stderr, "usage: gpud-host VTEST_PATH RENDER_PATH [--ps5-limits|--require-virgl]\n"); return 2; }
     signal(SIGTERM, handler); signal(SIGINT, handler);
     struct ps5wl_gpud_config config = {.vtest_path = argv[1], .render_path = argv[2]};
+    const char *behind = getenv("GPUD_HOST_TEST_GUEST_CLOCK_BEHIND_NS");
+    if (behind) {
+        guest_behind_ns = strtoull(behind, NULL, 10);
+        ps5wl_gpud_set_guest_clock(test_guest_now_ns);
+    }
     bool check_virgl = argc == 4 && !strcmp(argv[3], "--require-virgl");
     if (argc == 4 && !check_virgl) {
         if (strcmp(argv[3], "--ps5-limits")) return 2;

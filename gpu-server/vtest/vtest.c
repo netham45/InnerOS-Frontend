@@ -1663,6 +1663,15 @@ static bool virgl_exposed(void)
 #endif
 }
 #endif
+void ps5wl_gpud_set_guest_clock(uint64_t (*now_ns)(void))
+{
+#ifdef PS5WL_GPUD
+    virgl_renderer_set_guest_clock(now_ns);
+#else
+    (void)now_ns;
+#endif
+}
+
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
 {
     if (!out) return -EINVAL;
@@ -1719,7 +1728,7 @@ static void gpud_virgl_log(enum virgl_log_level_flags level, const char *message
     (void)user;
     /* The Venus renderer's own periodic counters and device lines ("vkr: venus pipelines ...", "vkr: venus pipeline-caches ...", the guest's device extensions: gpu-server patch 0169)
      * are INFO: they were dropped here, so the log never carried them.  Only that prefix is forwarded; the rest of INFO stays quiet. */
-    if (level == VIRGL_LOG_LEVEL_INFO && !strncmp(message, "vkr: venus ", 11))
+    if (level == VIRGL_LOG_LEVEL_INFO && (!strncmp(message, "vkr: venus ", 11) || !strncmp(message, "vrend: guest timestamp", 22)))
         ps5log("gpud %s", message);
     /* The collector gets ps5log, not the process's stderr (that is forwarded only by --log-fwd builds): the Venus linear alias's refusals (patch 0175/0176, already rate limited) say why a guest window was skipped. */
     if (level == VIRGL_LOG_LEVEL_ERROR && !strncmp(message, "venus linear alias refused", 26))
