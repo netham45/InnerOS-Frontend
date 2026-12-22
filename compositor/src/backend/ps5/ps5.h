@@ -73,6 +73,10 @@ int scePadInit(void);
 /* libSceMbus, which scePadInit initialises.  1 = this process may use the controllers a PS5 title is otherwise refused (a DualShock 4):
  * the system then neither disables their port for it nor posts the "cannot use" message.  Per process; the system applies it at once. */
 int sceMbusSetHidPermittedUsableMode(int mode);
+/* 1 adds this process to the pad driver's short list of privileged readers, 0 takes it off; the system also takes it off when the process
+ * exits.  A privileged reader's samples are not blanked while a system overlay holds the input, so it is on only around the calls for a
+ * pad that needs it.  The kernel refuses a process without the credential capability (ours is loaded with all of them). */
+int scePadSetProcessPrivilege(int on);
 int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);

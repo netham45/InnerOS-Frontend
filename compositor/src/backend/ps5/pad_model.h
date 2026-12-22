@@ -20,6 +20,11 @@ static inline struct ps5wl_pad_ids ps5wl_pad_info_ids(const uint8_t info[PS5WL_P
 	return (struct ps5wl_pad_ids){ (uint16_t)(info[16] | info[17] << 8), (uint16_t)(info[18] | info[19] << 8) };
 }
 
+static inline int ps5wl_pad_is_ds4(struct ps5wl_pad_ids ids)
+{
+	return ids.vendor == 0x054c && (ids.product == 0x05c4 || ids.product == 0x09cc || ids.product == 0x0ba0);
+}
+
 /* NULL: unknown. */
 static inline const char *ps5wl_pad_model_name(struct ps5wl_pad_ids ids)
 {

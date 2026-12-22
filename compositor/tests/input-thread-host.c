@@ -110,6 +110,7 @@ int sceMouseInit(void) { return 0; }
 int sceMouseOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 4; }
 int sceMouseClose(int h) { (void)h; return 0; }
 int scePadInit(void) { return 0; }
+int scePadSetProcessPrivilege(int on) { (void)on; return 0; }
 int sceMbusSetHidPermittedUsableMode(int mode) { (void)mode; return 0; }
 int scePadOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 5; }
 int scePadClose(int h) { (void)h; return 0; }
