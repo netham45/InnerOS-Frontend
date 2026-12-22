@@ -1433,6 +1433,13 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   const int edid_rc = sceVideoOutGetHdmiRawEdid_(edid, sizeof(edid));
   const bool known = !edid_rc && ps5wl_display_description(edid, sizeof(edid), description, sizeof(description));
   ps5log("VideoOut EDID rc=%#x identity=%s", edid_rc, known ? description : "(unknown: guest shows InnerOS)");
+  /* The screen answered and no name came out of it: keep what it answered, to see why. */
+  if (!edid_rc && !known)
+   for (unsigned at = 0; at < 256; at += 64) {
+    char hex[2 * 64 + 1];
+    for (unsigned i = 0; i < 64; ++i) snprintf(hex + 2 * i, 3, "%02x", edid[at + i]);
+    ps5log("VideoOut EDID bytes %03x: %s", at, hex);
+   }
  }
  wlr_output_set_description(&b->output, description);
 #if PS5WL_POWER
