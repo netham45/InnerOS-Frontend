@@ -351,8 +351,8 @@ static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned
  return name;
 }
 
-/* A controller the library knows about but does not report as connected (a refused model, such as a DualShock 4 in a PS5 title) is
- * never published to the guest: say so once per device, looking about every 4 s. */
+/* A controller the library knows about but does not report as connected (a model this app is refused) is never published to the
+ * guest: say so once per device, looking about every 4 s. */
 static void report_unconnected_pad(struct sdk_pad *p, unsigned slot) {
  int device = -1;
  if (p->idle_polls++ % 1024 || scePadGetDeviceId(p->fd, &device) || device == -1 || device == p->idle_device) return;
@@ -1023,7 +1023,10 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
 #endif
  ps5log("sceUserServiceInitialize rc=%#x", sceUserServiceInitialize(NULL));
  int rc = sceUserServiceGetForegroundUser(&in->user);
- ps5log("input foreground user=%#x rc=%#x keyboard_init=%#x pad_init=%#x", in->user, rc, sceKeyboardInit(), scePadInit());
+ const int pad_init = scePadInit();
+ ps5log("input foreground user=%#x rc=%#x keyboard_init=%#x pad_init=%#x", in->user, rc, sceKeyboardInit(), pad_init);
+ /* Before any pad is opened.  libSceMbus is only usable once scePadInit has initialised it. */
+ if (pad_init >= 0) ps5log("DualShock 4 allowed for this app rc=%#x", sceMbusSetHidPermittedUsableMode(1));
  if (rc != 0) in->user = -1;
  in->startup_user_valid = valid_user(in->user);
  Dl_info mouse_module = {0};

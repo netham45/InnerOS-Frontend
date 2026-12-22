@@ -209,6 +209,11 @@ if meson.is_cross_build()
     link_args: ['-nostdlib', '-nodefaultlibs', '-nostartfiles',
       '-Wl,-soname,libSceMouse.sprx'], install: false)
   deps += declare_dependency(link_with: mouse_import)
+  mbus_import = shared_library('SceMbus', 'src/backend/ps5/mbus-stub.c',
+    c_args: ['-ffreestanding', '-fno-builtin'],
+    link_args: ['-nostdlib', '-nodefaultlibs', '-nostartfiles',
+      '-Wl,-soname,libSceMbus.sprx'], install: false)
+  deps += declare_dependency(link_with: mbus_import)
   foreach lib : ['SceVideoOut', 'SceSystemService', 'SceUserService', 'SceKeyboard', 'ScePad', 'SceAudioOut']
     deps += cc.find_library(lib)
   endforeach

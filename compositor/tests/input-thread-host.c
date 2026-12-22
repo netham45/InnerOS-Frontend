@@ -110,6 +110,7 @@ int sceMouseInit(void) { return 0; }
 int sceMouseOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 4; }
 int sceMouseClose(int h) { (void)h; return 0; }
 int scePadInit(void) { return 0; }
+int sceMbusSetHidPermittedUsableMode(int mode) { (void)mode; return 0; }
 int scePadOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 5; }
 int scePadClose(int h) { (void)h; return 0; }
 int scePadReadState(int h, struct ps5_pad_data *pad) { (void)h; memset(pad, 0, sizeof(*pad)); pad->connected = 1; pad->lx = pad->ly = pad->rx = pad->ry = 128; return 0; }

@@ -64,6 +64,7 @@ int sceMouseOpen(int user, int b, int c, void *d) {
 }
 int sceMouseClose(int h) { (void)h; mouse_closes++; return 0; }
 int scePadInit(void) { return 0; }
+int sceMbusSetHidPermittedUsableMode(int mode) { assert(mode == 1); return 0; }
 static bool pad_open[10];
 static unsigned lights[10], vibration_modes[10];
 static struct ps5_pad_color pad_color[10];

@@ -70,6 +70,9 @@ struct ps5_pad_data {
  uint8_t ext[16], count, unknown[15];
 };
 int scePadInit(void);
+/* libSceMbus, which scePadInit initialises.  1 = this process may use the controllers a PS5 title is otherwise refused (a DualShock 4):
+ * the system then neither disables their port for it nor posts the "cannot use" message.  Per process; the system applies it at once. */
+int sceMbusSetHidPermittedUsableMode(int mode);
 int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);
