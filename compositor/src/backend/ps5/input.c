@@ -59,13 +59,6 @@ struct sdk_pad {
  const char *name;
  unsigned idle_polls;             /* polls without a connected pad */
  int idle_device;                 /* the device id last logged while not connected */
- int idle_rc;                     /* and what asking for it returned */
- bool privileged;                 /* this pad reports only to a privileged reader */
- unsigned probe_polls;            /* polls without a connected pad, for the privileged look */
- int probe_rc, probe_read_rc;     /* what the last privileged look returned, logged on change */
- bool probe_connected;
- uint32_t data_seen;              /* the last sample logged of a privileged pad */
- unsigned data_logs;
  struct ps5_pad_vibration vibration;
  /* A DualShock 4 on Bluetooth: Sony's pad driver keeps its motors at zero for a PS5 app, so its rumble goes through the core
   * (hooks.pad_ds4_rumble), which writes it to the Bluetooth stack itself.  0 = scePadSetVibration. */
@@ -119,7 +112,6 @@ struct ps5_input {
  struct wlr_keyboard keyboard, pad_keyboard;
  struct wlr_pointer mouse, pad_pointer;
  int keyboard_fd, mouse_fd, user;
- int listed_users[PS5WL_PAD_COUNT];  /* the login list as last logged (reader-owned) */
  struct sdk_pad sdk_pad[PS5WL_PAD_COUNT];
  uint32_t own_app_id;
  bool foreground;       /* the loop's view */
@@ -330,8 +322,6 @@ static void sdk_pad_close(struct sdk_pad *p) {
   sdk_rumble(p, (struct ps5_pad_vibration){0});
   scePadClose(p->fd);
   p->fd = -1;
-  p->privileged = false;
-  p->probe_polls = 0;
   p->ds4_addr = 0;
   p->ds4_rc = 0;
  }
@@ -415,40 +405,9 @@ static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned
  * guest: say so once per device, looking about every 4 s. */
 static void report_unconnected_pad(struct sdk_pad *p, unsigned slot) {
  int device = -1;
- if (p->idle_polls++ % 1024) return;
- const int rc = scePadGetDeviceId(p->fd, &device);
- if (device == p->idle_device && rc == p->idle_rc && p->idle_polls != 1) return;
+ if (p->idle_polls++ % 1024 || scePadGetDeviceId(p->fd, &device) || device == -1 || device == p->idle_device) return;
  p->idle_device = device;
- p->idle_rc = rc;
- ps5log("pad not connected player=%u user=%#x id_rc=%#x device=%#x", slot + 1, p->user, rc, device);
- if (!rc && device != -1) (void)identify_pad(p, slot, 0, NULL);
-}
-
-/* A DualShock 4 a PS5 title is refused does not report as connected: about every 2 s look at an unconnected pad as a privileged reader,
- * and if a DualShock 4 answers, keep reading it that way.  A pad that does not is left alone, so the DualSense path is as before. */
-static void probe_privileged(struct sdk_pad *p, unsigned slot, struct ps5_pad_data *state) {
- if (p->probe_polls++ % 512) return;
- const int priv_rc = scePadSetProcessPrivilege(1);
- struct ps5_pad_data seen = {0};
- const int read_rc = scePadReadState(p->fd, &seen);
- const bool connected = !read_rc && seen.connected;
- if (priv_rc != p->probe_rc || read_rc != p->probe_read_rc || connected != p->probe_connected || p->probe_polls == 1) {
-  ps5log("pad privileged look player=%u user=%#x privilege_rc=%#x read_rc=%#x connected=%u", slot + 1, p->user, priv_rc, read_rc, connected);
-  p->probe_rc = priv_rc;
-  p->probe_read_rc = read_rc;
-  p->probe_connected = connected;
- }
- if (connected) {
-  uint8_t info[PS5WL_PAD_INFO_BYTES] = {0};
-  int device = -1;
-  if (!scePadGetDeviceId(p->fd, &device) && !scePadGetDeviceInfo(device, info) && ps5wl_pad_is_ds4(ps5wl_pad_info_ids(info))) {
-   p->privileged = true;
-   p->data_logs = 0;
-   *state = seen;
-   return;                        /* the caller turns the privilege off after its own calls */
-  }
- }
- (void)scePadSetProcessPrivilege(0);
+ (void)identify_pad(p, slot, 0, NULL);
 }
 
 static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
@@ -457,31 +416,7 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
   { 0, 64, 255, 255 }, { 255, 0, 0, 255 }, { 0, 255, 32, 255 }, { 255, 0, 160, 255 },
  };
  if (p->fd >= 0) {
-  /* The plain path as soon as it works: the core's class change and the permit can enable the port after the privileged look. */
-  if (p->privileged && ++p->probe_polls % 512 == 0) {
-   struct ps5_pad_data plain = {0};
-   if (!scePadReadState(p->fd, &plain) && plain.connected) {
-    p->privileged = false;
-    ps5log("pad player=%u user=%#x reports without privilege now", slot + 1, p->user);
-   }
-  }
-  if (p->privileged) (void)scePadSetProcessPrivilege(1);
   int rc = scePadReadState(p->fd, &out->state);
-  if (p->privileged && (rc || !out->state.connected)) {
-   p->privileged = false;          /* gone: the next pad on this handle starts without it */
-   (void)scePadSetProcessPrivilege(0);
-  } else if (!p->privileged && !rc && !out->state.connected) {
-   probe_privileged(p, slot, &out->state);
-  }
-  if (p->privileged) {
-   const uint32_t data = out->state.buttons ^ (uint32_t)(out->state.lx >> 4) << 24 ^ (uint32_t)(out->state.ly >> 4) << 20;
-   if (data != p->data_seen && p->data_logs < 16) {
-    p->data_seen = data;
-    p->data_logs++;
-    ps5log("pad privileged data player=%u buttons=%#x left=%u,%u l2=%u r2=%u", slot + 1, out->state.buttons,
-     out->state.lx, out->state.ly, out->state.l2, out->state.r2);
-   }
-  }
   if (rc) {
    ps5log("scePadReadState player=%u user=%#x rc=%#x", slot + 1, p->user, rc);
    sdk_pad_close(p);              /* discovery reopens invalid handles */
@@ -507,7 +442,6 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
  out->name = p->name;
  sdk_rumble(p, (p->epoch & 1) && p->epoch == feedback->epoch
   ? feedback->vibration : (struct ps5_pad_vibration){0});
- if (p->privileged) (void)scePadSetProcessPrivilege(0);
 }
 
 /* ---- the guest lane's sink: the compositor's thread-safe ctl calls (ps5_input_hooks.lane_*), timed ---- */
@@ -726,10 +660,6 @@ static void sample_devices(struct ps5_input *in, struct raw_sample *snap) {
  if (snap->foreground && poll % 125 == 0) {
   int users[PS5WL_PAD_COUNT] = { -1, -1, -1, -1 };
   int *logged_in = sceUserServiceGetLoginUserIdList(users) == 0 ? users : NULL;
-  if (logged_in && memcmp(users, in->listed_users, sizeof(users))) {
-   memcpy(in->listed_users, users, sizeof(users));
-   ps5log("login users %#x %#x %#x %#x", users[0], users[1], users[2], users[3]);
-  }
   if (poll % 1250 == 0 || in->devices_dirty) {
    in->devices_dirty = false;
    open_devices(in, logged_in);

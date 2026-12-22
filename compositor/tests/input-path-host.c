@@ -66,9 +66,6 @@ int sceMouseOpen(int user, int b, int c, void *d) {
 int sceMouseClose(int h) { (void)h; mouse_closes++; return 0; }
 int scePadInit(void) { return 0; }
 int sceMbusSetHidPermittedUsableMode(int mode) { assert(mode == 1); return 0; }
-static bool privileged, ds4_refused;    /* user 2's DualShock 4 answers a privileged reader only */
-static unsigned privileged_reads;
-int scePadSetProcessPrivilege(int on) { privileged = on != 0; return 0; }
 static bool pad_open[10];
 static unsigned lights[10], vibration_modes[10];
 static struct ps5_pad_color pad_color[10];
@@ -145,9 +142,7 @@ int scePadReadState(int h, struct ps5_pad_data *pad) {
 	assert(pad_open[user]);
 	struct step *s = cur();
 	if (!s) return 0;
-	assert(!privileged || user != 1);       /* a connected DualSense is never read privileged */
-	if (user == 2 && privileged) privileged_reads++;
-	if (user != 1) { *pad = s->extra[user == 9 ? 0 : user - 2]; if (user == 2 && ds4_refused && !privileged) pad->connected = 0; return 0; }
+	if (user != 1) { *pad = s->extra[user == 9 ? 0 : user - 2]; return 0; }
 	if (!s->pad_present) { memset(pad, 0, sizeof(*pad)); pad->connected = 1; pad->lx = pad->ly = pad->rx = pad->ry = 128; return 0; }
 	*pad = s->pad;
 	return 0;
@@ -700,26 +695,6 @@ int main(void) {
 	for (unsigned i = 0; i < 8; i++) *add_step() = attached;
 	run_script();
 	assert(ds4_running(0, 0));
-	attaches[1] = 2; detaches[1] = 1;
-	lights[2] = 2; vibration_modes[2] = 2;
-
-	/* The system refuses the title the DualShock 4: it stops reporting, then answers the privileged look and is used as before. */
-	ds4_refused = true;
-	reset_script();
-	for (unsigned i = 0; i < 1100; i++) *add_step() = attached;
-	run_script();
-	assert(published[1] && privileged_reads > 100 && !privileged);
-	assert(guest_event(PS5WL_PAD_GAMEPAD_2, 1, 0x130, 1));
-	/* The port opens (the core's class change and the permit): the plain path takes over again. */
-	ds4_refused = false;
-	reset_script();
-	for (unsigned i = 0; i < 600; i++) *add_step() = attached;
-	run_script();
-	privileged_reads = 0;
-	reset_script();
-	for (unsigned i = 0; i < 100; i++) *add_step() = attached;
-	run_script();
-	assert(published[1] && privileged_reads == 0);
 	attaches[1] = 2; detaches[1] = 1;
 	lights[2] = 2; vibration_modes[2] = 2;
 
