@@ -50,6 +50,23 @@ find_page(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct r
    return true;
 }
 
+/* 200 one-page holes, 1 MiB apart, around one 3000 MiB hole in the middle of them. */
+static bool
+find_shredded(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
+{
+   (void)data;
+   *piece = (struct radv_ps5_direct_piece){0};
+   for (unsigned i = 0; i <= 200; ++i) {
+      const uint64_t base = i == 200 ? 1024 * MIB : (i < 100 ? i * MIB : 4024 * MIB + (i - 100) * MIB / 2);
+      const uint64_t bytes = i == 200 ? 3000 * MIB : RADV_PS5_PAGE_BYTES;
+      const uint64_t a = base > start ? base : start;
+      const uint64_t b = radv_ps5_heap_min(base + bytes, end);
+      if (a < b && b - a >= alignment && b - a > piece->bytes)
+         *piece = (struct radv_ps5_direct_piece){(int64_t)a, b - a};
+   }
+   return piece->bytes != 0;
+}
+
 struct maps {
    struct radv_ps5_direct_piece piece[3];
    unsigned count, fail_at;
@@ -102,7 +119,10 @@ main(void)
    total = radv_ps5_direct_free_total(0, find_hole, NULL, &complete);
    assert(complete && !total);
    total = radv_ps5_direct_free_total(1000 * MIB, find_page, NULL, &complete);
-   assert(!complete && total > 0 && total <= RADV_PS5_MAX_DIRECT_PIECES * RADV_PS5_PAGE_BYTES);
+   assert(!complete && total > 0 && total <= RADV_PS5_WALK_QUERIES * RADV_PS5_PAGE_BYTES);
+   /* A shredded pool with its big extents above the shreds: more pieces on each side than the old walk had queries.  The walk finishes and is exact. */
+   total = radv_ps5_direct_free_total(4096 * MIB, find_shredded, NULL, &complete);
+   assert(complete && total == 200 * RADV_PS5_PAGE_BYTES + 3000 * MIB);
 
    /* gpud routes a host-visible Venus allocation to a direct BO only when one extent can hold it: a BO the pool cannot place spills or balloons, and
     * neither can be exported as a direct blob. */
@@ -199,17 +219,21 @@ main(void)
       assert(sized.local == 3000 * MIB + cap && sized.gtt == 0);   /* unified: the only heap */
       sized = radv_ps5_heap_sizes_balloon(split_size, cap);
       /* headroom: the capacity not on loan, whatever the balloon holds now (the guest supplies the pages when a buffer asks), never negative */
-      assert(radv_ps5_balloon_headroom(cap, 0) == cap);                                          /* an empty balloon still promises the guest's RAM */
-      assert(radv_ps5_balloon_headroom(cap, 272 * MIB) == cap - 272 * MIB);
-      assert(radv_ps5_balloon_headroom(cap, cap) == 0 && radv_ps5_balloon_headroom(cap, cap + MIB) == 0 && radv_ps5_balloon_headroom(0, 0) == 0);
+      assert(radv_ps5_balloon_headroom_of(cap, 0, UINT64_MAX) == cap);                           /* a core that does not say: the capacity, as before */
+      assert(radv_ps5_balloon_headroom_of(cap, 272 * MIB, UINT64_MAX) == cap - 272 * MIB);
+      assert(radv_ps5_balloon_headroom_of(cap, cap, UINT64_MAX) == 0 && radv_ps5_balloon_headroom_of(cap, cap + MIB, UINT64_MAX) == 0 &&
+             radv_ps5_balloon_headroom_of(0, 0, UINT64_MAX) == 0);
+      assert(radv_ps5_balloon_headroom_of(cap, 0, 3000 * MIB) == 3000 * MIB);                    /* what the guest can back, not what it has RAM for */
+      assert(radv_ps5_balloon_headroom_of(cap, 0, 360 * MIB) == RADV_PS5_BALLOON_MIN_PROMISE);   /* never less than the promise a starting title needs */
+      assert(radv_ps5_balloon_headroom_of(cap, cap - 100 * MIB, 0) == 100 * MIB);                /* ... within the capacity */
       /* the budget: the pool's headroom as before, the balloon's on top in the GTT-like heap */
       const struct radv_ps5_heap_bytes u = {.local = 1000 * MIB, .gtt = 200 * MIB};
       const struct radv_ps5_heap_bytes plain = radv_ps5_heap_budgets(sized, u, 600 * MIB, 0);
       const struct radv_ps5_heap_bytes with = radv_ps5_heap_budgets(sized, u, 600 * MIB, 512 * MIB);
       assert(with.local == plain.local + 512 * MIB && with.gtt == plain.gtt + 512 * MIB);
       /* no double count: a 128 MiB buffer is lent (usage up 128 MiB in the GTT heap, headroom down 128 MiB): the budget does not move */
-      const uint64_t before = radv_ps5_balloon_headroom(cap, 0);
-      const uint64_t after = radv_ps5_balloon_headroom(cap, 128 * MIB);
+      const uint64_t before = radv_ps5_balloon_headroom_of(cap, 0, UINT64_MAX);
+      const uint64_t after = radv_ps5_balloon_headroom_of(cap, 128 * MIB, UINT64_MAX);
       assert(before - after == 128 * MIB);
       const struct radv_ps5_heap_bytes b0 = radv_ps5_heap_budgets(sized, u, 600 * MIB, before);
       const struct radv_ps5_heap_bytes b1 = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, u.gtt + 128 * MIB}, 600 * MIB, after);

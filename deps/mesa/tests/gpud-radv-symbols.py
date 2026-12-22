@@ -31,7 +31,7 @@ if missing:
     print('NOT EXPORTED by vulkan_ps5.sym:', ' '.join(missing))
     sys.exit(1)
 for needed in ('ps5wl_radv_balloon_set_ctl', 'ps5wl_radv_balloon_lent_bytes', 'ps5wl_radv_balloon_reap', 'ps5wl_radv_balloon_reap_orphans',
-               'ps5wl_radv_balloon_take_starved', 'ps5wl_radv_direct_free_total'):
+               'ps5wl_radv_balloon_take_starved', 'ps5wl_radv_balloon_waiting_bytes', 'ps5wl_radv_direct_free_total'):
     if needed not in used:
         print('the balloon policy no longer resolves', needed)
         sys.exit(1)

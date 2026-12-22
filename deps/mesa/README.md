@@ -1088,3 +1088,11 @@ does not change.  Not known: why the signal of the 13.7 s wait never came (the s
 Host test `tests/radv-sync-wait-lock.py` (`radv-sync-wait-lock.c`): the real `radv_ps5_sync_wait_many` cut out of the patched source, gpud's real fair lock and release logic: a signal that is
 submitted under the renderer lock (A times out when the lock is kept, completes when it is let go), B and C complete 2124 sections during a 1.2 s wait, the lock is back with A, a short
 wait never lets go, a refused release keeps the old behaviour, the hooks run with the sync lock not held; 6 mutants killed.  Untested on the console.
+
+## A buffer asks the guest's balloon for what it needs, and waits while the guest keeps giving (patch 0193)
+
+The balloon's target is now the loans, plus what waiting buffers need (`ps5wl_radv_balloon_waiting_bytes`, read by gpud), plus 64 MiB; the guest driver swaps to make room instead of the
+core lowering the target at the guest's floor.  A buffer therefore waits as long as the guest inflates (stall bound 20 s, backstop 120 s), and one buffer takes its groups at a time.
+`VK_EXT_memory_budget` promises from the balloon no more than the guest can back now (never under 1 GiB of the capacity left); heap sizes are unchanged.  The free-memory walk is best
+first and finishes (it spent its 64 queries down one side of the pool).  Winsys files and neutral headers only: the RADV cache id does not change.  Host tests:
+`tests/radv-balloon-place.c`, `radv-balloon-wait-lock.c`, `radv-direct-memory.c`.  Untested on the console.

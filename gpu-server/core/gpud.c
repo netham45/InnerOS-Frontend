@@ -184,6 +184,7 @@ static void (*balloon_reap_orphans)(void);
 static void (*balloon_reap_queue)(void);
 static int (*balloon_ctl_fn)(unsigned, void *);
 static uint64_t (*balloon_take_starved)(void);
+static uint64_t (*balloon_waiting_bytes)(void);
 static uint64_t (*balloon_starved_pending)(void);   /* optional: Mesa 0132; NULL leaves the policy on its 250 ms tick */
 static uint64_t (*direct_free_total)(int *);
 static pthread_t balloon_policy_thread;
@@ -1186,10 +1187,9 @@ static void gpud_start_cleanup_pause(void)
     nanosleep(&pause, NULL);
 }
 
-/* ---- the guest balloon's standing reserve (gpu-server/core/ps5_balloon_policy.h) ----------------------------------------------------------------------------
- * One thread, one job: from the direct pool's free bytes, the live Venus contexts and the allocations the balloon could not serve, decide how big the guest's
- * balloon should be and TARGET it.  Buffer allocations never wait for the guest (RADV falls through to the flexible spill when no group is ready); the core's
- * worker is the other thread: it lowers the target under guest pressure.  The loop ends in ps5wl_gpud_stop, before the contexts drain. */
+/* ---- the guest balloon (gpu-server/core/ps5_balloon_policy.h) -----------------------------------------------------------------------------------------------
+ * One thread, one job: from the groups on loan and what buffer allocations are waiting for, decide how big the guest's balloon should be and TARGET it.  The
+ * core's worker is the other thread: it lowers the target under guest pressure.  The loop ends in ps5wl_gpud_stop, before the contexts drain. */
 static int balloon_io_query(void *ctx, uint64_t *target, uint64_t *actual)
 {
     (void)ctx;
@@ -1221,28 +1221,9 @@ static void balloon_nap_sleep(void *ctx, unsigned ms)
     nanosleep(&pause, NULL);
 }
 
-/* The core's QUERY does not depend on the free-memory walk, and the walk may give up (a pool in more than its 64 pieces): its total is then a lower bound, which
- * the policy reads as a tight pool, not as "no data". */
-static uint64_t balloon_io_free(void *ctx, bool *exact)
-{
-    (void)ctx;
-    int complete = 0;
-    const uint64_t bytes = direct_free_total(&complete);
-    *exact = complete != 0;
-    return bytes;
-}
-
 static uint64_t balloon_io_lent(void *ctx) { (void)ctx; return balloon_lent_bytes(); }
+static uint64_t balloon_io_waiting(void *ctx) { (void)ctx; return balloon_waiting_bytes(); }
 static uint64_t balloon_io_starved(void *ctx) { (void)ctx; return balloon_take_starved(); }
-
-static unsigned balloon_io_contexts(void *ctx)
-{
-    (void)ctx;
-    pthread_mutex_lock(&registry_lock);
-    const unsigned contexts = context_count;
-    pthread_mutex_unlock(&registry_lock);
-    return contexts;
-}
 
 static uint64_t balloon_io_now(void *ctx)
 {
@@ -1258,11 +1239,14 @@ static void balloon_io_note(void *ctx, const char *what, int rc, uint64_t a, uin
     if (what[0] == 'q')
         gpud_note("balloon policy: core QUERY rc=%d (target %" PRIu64 " actual %" PRIu64 " pages)%s", rc, in->target_pages, in->actual_pages,
                   rc ? "; no balloon yet, retrying every tick" : "");
-    else
+    else {
+        int complete = 0;
+        const uint64_t free_direct = direct_free_total ? direct_free_total(&complete) : 0;    /* for the log only: the policy does not read it */
         gpud_note("balloon policy: target %" PRIu64 " -> %" PRIu64 " pages (kept %" PRIu64 ", rc=%d) actual=%" PRIu64 " lent=%" PRIu64
-                  " MiB free_direct=%" PRIu64 " MiB%s contexts=%u starved=%" PRIu64 " KiB",
-                  in->target_pages, a, b, rc, in->actual_pages, in->lent_bytes >> 20, in->direct_free_bytes >> 20,
-                  in->free_exact ? "" : "+ (walk truncated)", in->contexts, in->starved_bytes >> 10);
+                  " MiB waiting=%" PRIu64 " KiB free_direct=%" PRIu64 " MiB%s",
+                  in->target_pages, a, b, rc, in->actual_pages, in->lent_bytes >> 20, in->waiting_bytes >> 10, free_direct >> 20,
+                  complete ? "" : "+ (walk truncated)");
+    }
 }
 
 static void *balloon_policy_main(void *unused)
@@ -1270,8 +1254,8 @@ static void *balloon_policy_main(void *unused)
     (void)unused;
     static const struct ps5_balloon_io io = {
         .ctx = &balloon_gpud,
-        .query = balloon_io_query, .set_target = balloon_io_set_target, .free_bytes = balloon_io_free, .lent_bytes = balloon_io_lent,
-        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = ps5_balloon_gpud_starved_mode,
+        .query = balloon_io_query, .set_target = balloon_io_set_target, .lent_bytes = balloon_io_lent, .waiting_bytes = balloon_io_waiting,
+        .starved_bytes = balloon_io_starved, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = ps5_balloon_gpud_starved_mode,
     };
     static const struct ps5_balloon_nap nap = {.stopped = balloon_nap_stopped, .pending = balloon_nap_pending, .sleep_ms = balloon_nap_sleep};
     struct ps5_balloon_policy policy = {0};
@@ -1289,9 +1273,9 @@ static void balloon_policy_start(void)
     if (balloon_policy_running || !balloon_ctl_fn)      /* no core ctl: no guest session, no balloon */
         return;
     balloon_gpud.ctl = balloon_ctl_fn;
-    if (!direct_free_total || !balloon_lent_bytes || !balloon_take_starved) {
-        gpud_note("balloon policy not started: direct_free_total %s, lent_bytes %s, take_starved %s (a libvulkan without Mesa 0108?)",
-                  direct_free_total ? "yes" : "NO", balloon_lent_bytes ? "yes" : "NO", balloon_take_starved ? "yes" : "NO");
+    if (!balloon_lent_bytes || !balloon_take_starved || !balloon_waiting_bytes) {
+        gpud_note("balloon policy not started: lent_bytes %s, take_starved %s, waiting_bytes %s (a libvulkan without Mesa 0193?)",
+                  balloon_lent_bytes ? "yes" : "NO", balloon_take_starved ? "yes" : "NO", balloon_waiting_bytes ? "yes" : "NO");
         return;
     }
     atomic_store(&balloon_policy_stop, false);
@@ -1364,6 +1348,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     balloon_ctl_fn = config->balloon_ctl;
     balloon_take_starved = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_take_starved") : NULL;
     balloon_starved_pending = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_starved_pending") : NULL;
+    balloon_waiting_bytes = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_waiting_bytes") : NULL;
     direct_free_total = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_direct_free_total") : NULL;
     if (direct_available) {
         direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");

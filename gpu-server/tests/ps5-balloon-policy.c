@@ -6,12 +6,13 @@
 
 #define MIB PS5_BALLOON_MIB
 #define PG(bytes) ((bytes) / PS5_BALLOON_PAGE_BYTES)
+#define RESERVE PG(PS5_BALLOON_RESERVE_BYTES * 17 / 16)
 
-/* The model of the core: the target the policy sets is what it keeps, unless a pressure hold clamps it. */
+/* The model of the core and the guest: the target the policy sets is what it keeps, unless a pressure hold clamps it; the guest inflates to it at once unless `stalled`. */
 struct world {
     struct ps5_balloon_policy p;
     struct ps5_balloon_policy_in in;
-    bool hold;
+    bool hold, stalled;
 };
 
 static bool tick(struct world *w, uint64_t advance_ms)
@@ -19,148 +20,169 @@ static bool tick(struct world *w, uint64_t advance_ms)
     uint64_t want = 0;
 
     w->in.now_ms += advance_ms;
-    if (!ps5_balloon_policy_step(&w->p, &w->in, &want)) {
-        w->in.starved_bytes = 0;
-        return false;
-    }
+    const bool set = ps5_balloon_policy_step(&w->p, &w->in, &want);
     w->in.starved_bytes = 0;
-    if (!(w->hold && want > w->in.target_pages))
-        w->in.target_pages = want, w->in.actual_pages = want;
-    return true;
+    if (set && !(w->hold && want > w->in.target_pages))
+        w->in.target_pages = want;
+    if (!w->stalled || w->in.actual_pages > w->in.target_pages)
+        w->in.actual_pages = w->in.target_pages;
+    return set;
 }
 
+/* The target is the loans, what is waiting and the 64 MiB reserve: a request is asked once, not again on top of the loan it became. */
+static void asks_the_need_and_no_more(void)
+{
+    struct world w = {.in = {.now_ms = 100000}};
 
-/* The poll loop's retry behaviour: the core's QUERY fails (no BIND, no balloon device) until the guest has booted; the poll never gives up. */
+    assert(tick(&w, 250) && w.in.target_pages == RESERVE);
+    assert(!tick(&w, 250));
+    w.in.waiting_bytes = 625 * MIB;                        /* BL4's and SotTR's 625 MiB buffer */
+    w.in.starved_bytes = 625 * MIB;
+    assert(tick(&w, 250) && w.in.target_pages == PG(625 * MIB) + RESERVE);
+    w.in.waiting_bytes = 0;                                /* served: it is a loan now */
+    w.in.lent_bytes = 625 * MIB;
+    assert(!tick(&w, 250) && w.in.target_pages == PG(625 * MIB) + RESERVE);
+    for (int i = 0; i < 100; i++)
+        assert(!tick(&w, 250));
+}
+
+/* What a load frees goes back to the guest after it has been surplus for PS5_BALLOON_RETURN_MS, as much as stayed surplus for all of it. */
+static void returns_what_stays_surplus(void)
+{
+    struct world w = {.in = {.now_ms = 100000, .lent_bytes = 1500 * MIB}};
+
+    assert(tick(&w, 250) && w.in.target_pages == PG(1500 * MIB) + RESERVE);
+    w.in.lent_bytes = 100 * MIB;                           /* the load is over */
+    assert(!tick(&w, 250));
+    assert(!tick(&w, 1000));
+    w.in.lent_bytes = 300 * MIB;                           /* a small buffer comes and goes inside the window: it is not given away */
+    assert(!tick(&w, 1000));
+    w.in.lent_bytes = 100 * MIB;
+    assert(!tick(&w, 1000));
+    assert(tick(&w, PS5_BALLOON_RETURN_MS));
+    assert(w.in.target_pages == PG(300 * MIB) + RESERVE);
+    for (int i = 0; i < 100; i++)
+        tick(&w, 250);
+    assert(w.in.target_pages == PG(100 * MIB) + RESERVE);
+    w.in.lent_bytes = 0;
+    for (int i = 0; i < 100; i++)
+        tick(&w, 250);
+    assert(w.in.target_pages == RESERVE);                  /* never below the standing reserve */
+}
+
+/* A target the guest has not reached and nothing needs any more (the waiter gave up) is lowered at once, not left for the guest to swap toward. */
+static void stops_an_unneeded_inflation(void)
+{
+    struct world w = {.in = {.now_ms = 100000}};
+
+    assert(tick(&w, 250));
+    w.stalled = true;
+    w.in.waiting_bytes = 500 * MIB;
+    assert(tick(&w, 250) && w.in.target_pages == PG(500 * MIB) + RESERVE && w.in.actual_pages == RESERVE);
+    w.in.actual_pages = RESERVE + PG(200 * MIB);           /* it got 200 MiB of the way */
+    w.in.waiting_bytes = 0;
+    assert(tick(&w, 250) && w.in.target_pages == RESERVE + PG(200 * MIB));   /* no more inflating; what is held goes back after the window */
+    w.stalled = false;
+    for (int i = 0; i < 100; i++)
+        tick(&w, 250);
+    assert(w.in.target_pages == RESERVE);
+}
+
+/* The core clamps a raise (guest pressure): the retry window doubles, up to 8x; a waiting allocation does not wait for it. */
+static void backs_off_and_demand_overrides(void)
+{
+    struct world s = {.in = {.now_ms = 100000}, .hold = true};
+    uint64_t asked_at[5];
+    int asks = 0;
+
+    for (int t = 0; t < 400 && asks < 5; t++)
+        if (tick(&s, 1000))
+            asked_at[asks++] = s.in.now_ms;
+    assert(asks == 5);
+    assert(asked_at[1] - asked_at[0] >= 10000 && asked_at[1] - asked_at[0] < 12000);
+    assert(asked_at[2] - asked_at[1] >= 20000 && asked_at[2] - asked_at[1] < 22000);
+    assert(asked_at[3] - asked_at[2] >= 40000 && asked_at[3] - asked_at[2] < 42000);
+    assert(asked_at[4] - asked_at[3] >= 80000 && asked_at[4] - asked_at[3] < 82000);
+    s.hold = false;
+    s.in.waiting_bytes = 64 * MIB;
+    assert(tick(&s, 250) && s.in.target_pages == PG(64 * MIB) + RESERVE);   /* asked at once */
+    assert(s.p.clamp_streak == 0 && s.p.retry_ms == 0);
+}
+
+/* The poll loop's retry behaviour: the core's QUERY fails (no BIND, no balloon device) until the guest has booted; the poll never gives up.  While the GPU is starved the raises carry the STARVED
+ * flag, the same target is sent again every PS5_BALLOON_REASSERT_MS while the guest has not reached it, and giving back is never flagged. */
 struct fake {
-    int fail_ticks, queries, targets, notes_query, notes_target, query_rc;
-    uint64_t now, target, free_bytes, kept_limit;
-    bool exact;
+    int fail_ticks, queries, sets, flagged_sets, notes_query, query_rc;
+    uint64_t now, target, actual, waiting, starve_once, lent;
+    bool flag;
 };
 static int f_query(void *c, uint64_t *t, uint64_t *a)
 {
     struct fake *f = c;
     f->queries++;
-    *t = *a = f->target;
+    *t = f->target;
+    *a = f->actual;
     return f->fail_ticks-- > 0 ? -6 : 0;
 }
 static int f_set(void *c, uint64_t want, uint64_t *kept)
 {
     struct fake *f = c;
-    f->targets++;
-    f->target = *kept = want;
-    return 0;
-}
-static uint64_t f_free(void *c, bool *exact) { struct fake *f = c; *exact = f->exact; return f->free_bytes; }
-static uint64_t f_zero(void *c) { (void)c; return 0; }
-static unsigned f_ctx(void *c) { (void)c; return 1; }
-static uint64_t f_now(void *c) { struct fake *f = c; return f->now += 250; }
-static void f_note(void *c, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
-{
-    struct fake *f = c;
-    (void)a; (void)b; (void)in;
-    if (what[0] == 'q') { f->notes_query++; f->query_rc = rc; } else f->notes_target++;
-}
-
-static void poll_retries(void)
-{
-    struct fake f = {.fail_ticks = 40, .now = 100000, .free_bytes = 4000 * MIB, .exact = true};
-    struct ps5_balloon_io io = {.ctx = &f, .query = f_query, .set_target = f_set, .free_bytes = f_free, .lent_bytes = f_zero,
-                                .starved_bytes = f_zero, .contexts = f_ctx, .now_ms = f_now, .note = f_note};
-    struct ps5_balloon_policy p = {0};
-    int last = 1;
-
-    for (int i = 0; i < 40; i++)
-        ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.queries == 40 && f.targets == 0);            /* 40 ticks before the balloon exists: asked every tick, nothing set */
-    assert(f.notes_query == 1 && f.query_rc == -6);       /* the failure is reported once, not 40 times */
-    ps5_balloon_policy_poll(&p, &io, &last);              /* the guest booted: the next tick works, no restart needed */
-    assert(f.targets == 1 && f.target == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16) && f.query_rc == 0 && f.notes_query == 2);
-    /* a truncated free-memory walk is still acted on */
-    struct fake g = {.now = 100000, .free_bytes = 1500 * MIB, .exact = false};
-    io.ctx = &g;
-    p = (struct ps5_balloon_policy){0};
-    last = 1;
-    ps5_balloon_policy_poll(&p, &io, &last);
-    assert(g.targets == 1 && g.target == PG(PS5_BALLOON_RESERVE_TIGHT * 17 / 16));
-}
-
-/* The GPU is short (an allocation could not get its groups): the TARGETs of the next minute carry the STARVED flag; while the guest has not inflated to the target the same TARGET is sent again every
- * PS5_BALLOON_REASSERT_MS (the core's own starved window is short); after the minute no flag and no repeats. */
-struct sfake {
-    uint64_t now, target, actual, starve_once;
-    unsigned sets, flagged_sets;
-    bool flag;
-};
-static int s_query(void *c, uint64_t *t, uint64_t *a) { struct sfake *f = c; *t = f->target; *a = f->actual; return 0; }
-static int s_set(void *c, uint64_t want, uint64_t *kept)
-{
-    struct sfake *f = c;
     f->sets++;
     f->flagged_sets += f->flag;
     f->target = *kept = want;
     return 0;
 }
-static uint64_t s_free(void *c, bool *exact) { (void)c; *exact = true; return 4000 * MIB; }
-static uint64_t s_starved(void *c) { struct sfake *f = c; const uint64_t v = f->starve_once; f->starve_once = 0; return v; }
-static uint64_t s_now(void *c) { struct sfake *f = c; return f->now += 250; }
-static void s_mode(void *c, bool starved) { struct sfake *f = c; f->flag = starved; }
-static void s_note(void *c, const char *w, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in) { (void)c; (void)w; (void)rc; (void)a; (void)b; (void)in; }
-
-static void poll_starved(void)
+static uint64_t f_lent(void *c) { return ((struct fake *)c)->lent; }
+static uint64_t f_waiting(void *c) { return ((struct fake *)c)->waiting; }
+static uint64_t f_starved(void *c) { struct fake *f = c; const uint64_t v = f->starve_once; f->starve_once = 0; return v; }
+static uint64_t f_now(void *c) { struct fake *f = c; return f->now += 250; }
+static void f_mode(void *c, bool starved) { ((struct fake *)c)->flag = starved; }
+static void f_note(void *c, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
 {
-    struct sfake f = {.now = 100000};
-    struct ps5_balloon_io io = {.ctx = &f, .query = s_query, .set_target = s_set, .free_bytes = s_free, .lent_bytes = f_zero, .starved_bytes = s_starved,
-                                .contexts = f_ctx, .now_ms = s_now, .note = s_note, .starved = s_mode};
+    struct fake *f = c;
+    (void)a; (void)b; (void)in;
+    if (what[0] == 'q') { f->notes_query++; f->query_rc = rc; }
+}
+
+static void poll_loop(void)
+{
+    struct fake f = {.fail_ticks = 40, .now = 100000};
+    const struct ps5_balloon_io io = {.ctx = &f, .query = f_query, .set_target = f_set, .lent_bytes = f_lent, .waiting_bytes = f_waiting,
+                                      .starved_bytes = f_starved, .now_ms = f_now, .note = f_note, .starved = f_mode};
     struct ps5_balloon_policy p = {0};
     int last = 1;
 
-    ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 1 && f.flagged_sets == 0);                    /* the standing reserve: not a starved target */
-    f.actual = f.target;                                           /* the guest inflated it */
-    for (int i = 0; i < 20; i++)
-        ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 1);                                           /* steady: nothing sent, nothing repeated */
-    f.starve_once = 300 * MIB;                                     /* an allocation found the reserve short */
-    ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 2 && f.flagged_sets == 1);                    /* the boosted target goes out flagged */
-    const unsigned sent = f.sets;
-    for (int i = 0; i < 19; i++)                                   /* 4.75 s: the guest holds less than the target, but it is too soon to repeat */
-        ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == sent);
-    ps5_balloon_policy_poll(&p, &io, &last);
-    ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == sent + 1 && f.flagged_sets == 2);             /* 5 s: the same target again, flagged */
-    f.actual = f.target;                                           /* inflated: no more repeats */
     for (int i = 0; i < 40; i++)
         ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == sent + 1);
-    f.actual = 0;                                                  /* the guest gave pages back (its own pressure) after the window */
-    for (int i = 0; i < 280; i++)                                  /* past the 60 s window (70 s) */
+    assert(f.queries == 40 && f.sets == 0);                /* 40 ticks before the balloon exists: asked every tick, nothing set */
+    assert(f.notes_query == 1 && f.query_rc == -6);        /* the failure is reported once, not 40 times */
+    ps5_balloon_policy_poll(&p, &io, &last);               /* the guest booted: the next tick works, no restart needed */
+    assert(f.sets == 1 && f.flagged_sets == 0 && f.target == RESERVE && f.notes_query == 2);
+    f.actual = f.target;
+    f.starve_once = f.waiting = 300 * MIB;                 /* an allocation is waiting */
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 2 && f.flagged_sets == 1 && f.target == PG(300 * MIB) + RESERVE);
+    for (int i = 0; i < 19; i++)                           /* 4.75 s: not reached yet, too soon to repeat */
         ps5_balloon_policy_poll(&p, &io, &last);
-    const unsigned flagged = f.flagged_sets;
-    for (int i = 0; i < 80; i++)
+    assert(f.sets == 2);
+    ps5_balloon_policy_poll(&p, &io, &last);
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 3 && f.flagged_sets == 2);            /* 5 s: the same target again, flagged */
+    f.actual = f.target;
+    f.waiting = 0;
+    f.lent = 300 * MIB;
+    for (int i = 0; i < 280; i++)                          /* 70 s: past the starved window */
         ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.flagged_sets == flagged && !f.flag);                  /* the demand lapsed: nothing is flagged any more */
-}
-
-/* A streak of clamped raises (the guest was under pressure before the GPU needed anything) backs the next ask off by up to 80 s; a starved demand does not wait for it. */
-static void starved_overrides_backoff(void)
-{
-    struct ps5_balloon_policy p = {0};
-    struct ps5_balloon_policy_in in = {.now_ms = 100000, .direct_free_bytes = 100 * MIB, .free_exact = true, .contexts = 1};
-    uint64_t want = 0;
-
-    assert(ps5_balloon_policy_step(&p, &in, &want));              /* the standing reserve is asked for */
-    in.target_pages = 0;                                            /* the core clamped it (guest pressure) */
-    in.now_ms += 250;
-    assert(!ps5_balloon_policy_step(&p, &in, &want));              /* the clamp is read: a retry window opens */
-    in.now_ms += 2000;
-    assert(!ps5_balloon_policy_step(&p, &in, &want));              /* nothing is asked inside it */
-    in.starved_bytes = 64 * MIB;                                    /* a buffer could not be served */
-    in.now_ms += 250;
-    assert(ps5_balloon_policy_step(&p, &in, &want));               /* the demand is asked at once */
-    assert(want > PG(PS5_BALLOON_RESERVE_DRY));
-    assert(p.clamp_streak == 0 && p.retry_ms == 0);
+    assert(f.sets == 3);
+    f.lent = 0;                                            /* freed: given back, not flagged */
+    for (int i = 0; i < 40; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 4 && f.flagged_sets == 2 && f.target == RESERVE);
+    f.starve_once = 1;                                     /* starved again, but what goes out now lowers: no flag */
+    f.actual = f.target = PG(900 * MIB);
+    for (int i = 0; i < 40; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.flagged_sets == 2);
 }
 
 /* gpud's TARGET glue: flagged while starved, retried without the flag on an old core, and the policy thread's nap. */
@@ -233,170 +255,12 @@ static void gpud_glue(void)
 
 int main(void)
 {
-    poll_retries();
-    starved_overrides_backoff();
+    asks_the_need_and_no_more();
+    returns_what_stays_surplus();
+    stops_an_unneeded_inflation();
+    backs_off_and_demand_overrides();
+    poll_loop();
     gpud_glue();
-    poll_starved();
-    struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
-
-    /* No context yet: the standing reserve is held anyway (a game's first buffers come within milliseconds of its context, before a guest can inflate). */
-    assert(tick(&w, 250));
-    assert(w.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-    assert(!tick(&w, 250));
-
-    /* A Venus context appears with plenty of direct memory: the base reserve is what is already held. */
-    w.in.contexts = 1;
-    assert(!tick(&w, 250));
-    assert(w.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-    assert(!tick(&w, 250));                                 /* steady */
-
-    /* Direct memory runs down: the reserve does NOT follow (the user's ruling: the balloon keeps about 64 MiB it does not lend, not 1 GiB when the pool is dry); a buffer that cannot be
-     * served raises it through starvation and the drain forecast below, not through tiers.  The same 64 MiB at every level. */
-    assert(PS5_BALLOON_RESERVE_BASE == 64 * MIB && PS5_BALLOON_RESERVE_LOW == PS5_BALLOON_RESERVE_BASE &&
-           PS5_BALLOON_RESERVE_TIGHT == PS5_BALLOON_RESERVE_BASE && PS5_BALLOON_RESERVE_DRY == PS5_BALLOON_RESERVE_BASE);
-    {
-        const uint64_t levels[] = {1500 * MIB, 800 * MIB, 100 * MIB, 3 * MIB};
-        for (unsigned i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
-            w.p.last_ms = 0, w.p.drain_bps = 0;                  /* a step in free memory, not a drain: isolate the reserve */
-            w.in.direct_free_bytes = levels[i];
-            assert(!tick(&w, 250) && w.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        }
-    }
-
-    /* Buffers borrowed groups: the target is lent + reserve, the reserve is not eaten by the loans. */
-    w.in.lent_bytes = 200 * MIB;
-    assert(tick(&w, 250) && w.in.target_pages == PG(200 * MIB + PS5_BALLOON_RESERVE_DRY * 17 / 16));
-
-    /* The core's guest-pressure hold refuses a raise: the policy backs off instead of asking every tick. */
-    w.hold = true;
-    w.in.lent_bytes = 300 * MIB;
-    assert(tick(&w, 250));                                  /* asked, the core kept the old target */
-    assert(!tick(&w, 250));                                 /* the clamp is seen: no new ask inside the retry window */
-    assert(!tick(&w, 5000));
-    w.hold = false;
-    assert(tick(&w, 6000));                                 /* window over: asks again and is granted */
-    assert(w.in.target_pages == PG(300 * MIB + PS5_BALLOON_RESERVE_DRY * 17 / 16));
-
-    /* A guest under repeated pressure: each clamped raise doubles the wait before the next ask (10 s, 20 s, 40 s, then 80 s), a kept raise resets it. */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}, .hold = true};
-        uint64_t asked_at[5];
-        int asks = 0;
-
-        s.in.target_pages = 0;
-        for (int t = 0; t < 400 && asks < 5; t++) {
-            if (tick(&s, 1000)) asked_at[asks++] = s.in.now_ms;     /* the core refuses every raise (hold) */
-        }
-        assert(asks == 5);
-        assert(asked_at[1] - asked_at[0] >= 10000 && asked_at[1] - asked_at[0] < 12000);
-        assert(asked_at[2] - asked_at[1] >= 20000 && asked_at[2] - asked_at[1] < 22000);
-        assert(asked_at[3] - asked_at[2] >= 40000 && asked_at[3] - asked_at[2] < 42000);
-        assert(asked_at[4] - asked_at[3] >= 80000 && asked_at[4] - asked_at[3] < 82000);
-        s.hold = false;
-        for (int t = 0; t < 200 && s.in.target_pages == 0; t++) tick(&s, 1000);
-        assert(s.in.target_pages != 0);
-        for (int t = 0; t < 5; t++) tick(&s, 1000);
-        assert(s.p.clamp_streak == 0);                            /* kept: the window is back to 10 s */
-    }
-
-    /* Starvation raises the reserve even when direct memory looks fine, for a while. */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}};
-
-        assert(tick(&s, 250) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        s.in.starved_bytes = 1200 * MIB;
-        assert(tick(&s, 250));
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));   /* 256 + 2 * 1200 caps at the maximum */
-        assert(!tick(&s, 30000));                           /* still boosted, nothing to change */
-        assert(!tick(&s, 20000));                           /* ... but lowering waits for calm memory AND the boost to end */
-        assert(s.p.boost_until_ms > s.in.now_ms);
-        /* the boost ends and memory has been calm: the reserve steps down 64 MiB at a time to the base */
-        uint64_t last = s.in.target_pages;
-        int steps = 0;
-
-        for (int i = 0; i < 100; i++) {
-            if (tick(&s, 2000)) {
-                assert(s.in.target_pages < last && last - s.in.target_pages <= PG(PS5_BALLOON_LOWER_STEP));
-                last = s.in.target_pages;
-                steps++;
-            }
-        }
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        assert(steps >= 9);
-    }
-
-    /* Lowering never goes below the loans. */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1, .lent_bytes = 400 * MIB}};
-
-        assert(tick(&s, 250));
-        for (int i = 0; i < 200; i++)
-            tick(&s, 2000);
-        assert(s.in.target_pages >= PG(400 * MIB));
-        assert(s.in.target_pages == PG(400 * MIB + PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        /* the last context goes: the reserve is kept for the idle time, then given back down to the loans */
-        s.in.contexts = 0;
-        assert(!tick(&s, 10000) && s.in.target_pages == PG(400 * MIB + PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        for (int i = 0; i < 100; i++)
-            tick(&s, 2000);
-        assert(s.in.target_pages == PG(400 * MIB + PS5_BALLOON_RESERVE_BASE * 17 / 16));        /* no context for 30 s: down to the standing floor above the loans, not to nothing */
-        s.in.lent_bytes = 0;
-        for (int i = 0; i < 100; i++)
-            tick(&s, 2000);
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-    }
-
-    /* Tight memory with no context: only the standing floor is raised, not the tight tiers for nobody. */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 10 * MIB, .free_exact = true}};
-
-        assert(tick(&s, 250) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        assert(!tick(&s, 250));
-    }
-    /* The free-memory walk gave up (a fragmented pool) with under FREE_LOW free in the part it counted: the bytes are a lower bound, the pool is tight, and memory is never "calm". */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 1500 * MIB, .free_exact = false, .contexts = 1}};
-
-        assert(tick(&s, 250) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_TIGHT * 17 / 16));
-        for (int i = 0; i < 100; i++)
-            assert(!tick(&s, 2000));                        /* no calm, no lowering */
-        assert(s.p.calm_since_ms == 0);
-        s.in.free_exact = true;
-        s.in.direct_free_bytes = 4000 * MIB;
-        for (int i = 0; i < 100; i++)
-            tick(&s, 2000);
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-    }
-    /* A truncated walk whose counted part already holds FREE_LOW or more (the console log: 2716 MiB+ free at the start of a BL4 load, which took 544 MiB of the guest instead of 272): the largest
-     * extents are counted first, so that much is really free; the ordinary tiers apply, memory still is never "calm". */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 2716 * MIB, .free_exact = false, .contexts = 1}};
-
-        assert(tick(&s, 250) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        for (int i = 0; i < 100; i++)
-            assert(!tick(&s, 2000));
-        assert(s.p.calm_since_ms == 0);
-        s.in.direct_free_bytes = PS5_BALLOON_FREE_LOW - MIB;           /* just under: tight again */
-        assert(!tick(&s, 2000) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));   /* the reserve is the same 64 MiB under FREE_LOW: nothing changes */
-    }
-    /* A pool that drains fast gets a reserve for what the next 30 s will take (BL4: ~2 GiB in 90 s), before the tiers say so. */
-    {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 6000 * MIB, .free_exact = true, .contexts = 1}};
-
-        assert(tick(&s, 1000) && s.in.target_pages == PG(PS5_BALLOON_RESERVE_BASE * 17 / 16));
-        for (int i = 0; i < 12; i++) {
-            s.in.direct_free_bytes -= 23 * MIB;                    /* 23 MiB/s, one tick a second */
-            tick(&s, 1000);
-        }
-        assert(s.p.drain_bps > 15 * MIB && s.p.drain_bps < 30 * MIB);
-        assert(s.in.target_pages >= PG(500 * MIB) && s.in.target_pages <= PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));
-        assert(s.in.direct_free_bytes > PS5_BALLOON_FREE_LOW);     /* free memory itself still says "plenty" */
-        /* a truncated walk gives no rate (lower bounds jitter) */
-        s.in.free_exact = false;
-        s.in.direct_free_bytes = 1;
-        tick(&s, 1000);
-        assert(s.p.last_ms == 0);
-    }
     puts("PS5 balloon policy passed");
     return 0;
 }

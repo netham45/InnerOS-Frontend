@@ -85,6 +85,7 @@ static uint64_t a_now(void *c) { (void)c; return now_ms(); }
 static void a_sleep(void *c, unsigned us) { (void)c; usleep(us); }
 static void a_demand(void *c, uint64_t bytes) { (void)bytes; ((struct a_ctx *)c)->demands++; }
 static void a_note(void *c, bool gave_up, uint64_t w, uint64_t h, uint64_t t, uint64_t l) { (void)c; (void)gave_up; (void)w; (void)h; (void)t; (void)l; }
+static void a_settle(void *c, uint64_t bytes) { (void)c; (void)bytes; }
 static void *a_pause(void *c)
 {
    struct a_ctx *a = c;
@@ -159,7 +160,7 @@ static struct outcome run_a(bool hold, bool arm, bool pause, int64_t serve_ms, b
    a.t0 = now_ms();
    const unsigned s0 = atomic_load(&sections);
    const struct radv_ps5_balloon_wait_ops ops = {.ctx = &a, .query = a_query, .runs = a_runs, .lent = a_lent, .now_ms = a_now, .sleep_us = a_sleep, .demand = a_demand,
-                                                 .note = a_note, .pause = pause ? a_pause : NULL, .resume = pause ? a_resume : NULL};
+                                                 .settle = a_settle, .note = a_note, .pause = pause ? a_pause : NULL, .resume = pause ? a_resume : NULL};
    const bool served = radv_ps5_balloon_wait_for(&ops, 16u << 20, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
    const uint64_t t1 = now_ms();
    const unsigned during = atomic_load(&sections) - s0;

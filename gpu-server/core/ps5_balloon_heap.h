@@ -31,7 +31,7 @@ ps5_balloon_group_count(uint64_t bytes)
 #define PS5_BALLOON_F_STARVED 1u
 struct ps5_balloon_ctl {
     uint32_t size, cmd, flags, pad;
-    uint64_t target_pages, guest_off, sdk_offset, pa, epoch, reclaim_off, actual_pages;
+    uint64_t target_pages, guest_off, sdk_offset, pa, epoch, room_pages, actual_pages;
 };
 _Static_assert(sizeof(struct ps5_balloon_ctl) == 72, "balloon ctl ABI");
 
