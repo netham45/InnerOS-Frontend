@@ -1,0 +1,74 @@
+name: Frontend toolchain image
+
+# The build image every frontend run uses is pinned by digest in env/env.lock.json
+# (toolchain_image). This is the only workflow that makes one. apt.llvm.org replaces
+# its packages all the time, so the compiler is kept as a finished image, not rebuilt.
+# A new image is a compiler change: it can reset users' shader caches.
+on:
+  workflow_dispatch:
+    inputs:
+      cache_key:
+        description: Publish the image saved in the CI cache under this key; empty builds a new one from env/
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    env:
+      REPOSITORY: ghcr.io/netham45/inneros-frontend-toolchain
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install rootless Podman tools
+        run: |
+          if ! command -v podman >/dev/null || ! command -v newuidmap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman uidmap
+          fi
+          echo "IMAGE_ARCHIVE=$RUNNER_TEMP/frontend-build.oci" >> "$GITHUB_ENV"
+      - if: inputs.cache_key != ''
+        uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+        with:
+          version: '1.3.0'
+      - if: inputs.cache_key != ''
+        id: cache
+        uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
+        with:
+          mode: restore
+          key: ${{ inputs.cache_key }}
+          paths: ${{ env.IMAGE_ARCHIVE }}
+          cap: 1250000000
+      - if: inputs.cache_key != ''
+        env:
+          HIT: ${{ steps.cache.outputs.hit }}
+        run: |
+          [[ "$HIT" == true ]] || { echo 'no image is cached under that key' >&2; exit 1; }
+          podman load --input "$IMAGE_ARCHIVE"
+      - if: inputs.cache_key == ''
+        uses: ./.github/actions/dependency-sources
+        with:
+          profile: ps5-ci
+      - if: inputs.cache_key == ''
+        run: PS5WL_BUILD_TOOLCHAIN=1 env/run --build
+      - name: Publish the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=$(jq -r .image env/env.lock.json)
+          version=$(podman run --rm "$image" clang --version | head -1)
+          [[ $version =~ clang\ version\ ([0-9.]+) ]]
+          tag="clang-${BASH_REMATCH[1]}-${GITHUB_RUN_ID}"
+          printf '%s' "$GH_TOKEN" | podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          podman push --digestfile "$RUNNER_TEMP/digest" "$image" "docker://$REPOSITORY:$tag"
+          echo "TOOLCHAIN_IMAGE $REPOSITORY@$(cat "$RUNNER_TEMP/digest")"
+          echo "TOOLCHAIN_COMPILER $version"
