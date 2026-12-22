@@ -38,7 +38,8 @@ run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefin
     '-I' + str(ROOT / 'compositor/src/backend/ps5'), '-I' + str(ROOT / 'compositor/src'), '-I' + str(ROOT / 'common/ps5log'),
     '-I' + str(prefix / 'include/wlroots-0.20'),
     '-I' + str(ROOT / 'build/host/sources/wlroots-0.20.2/include'),
-    ROOT / 'compositor/tests/zc-scanout-host.c', ROOT / 'compositor/src/backend/ps5/zc_scanout.c', gen / 'ps5-zc-scanout-protocol.c',
+    ROOT / 'compositor/tests/zc-scanout-host.c', ROOT / 'compositor/src/backend/ps5/zc_scanout.c',
+    ROOT / 'compositor/src/backend/ps5/guest_clock.c', gen / 'ps5-zc-scanout-protocol.c',
     '-o', test, *shlex.split(flags), '-lvulkan',
     '-Wl,--wrap=wlr_output_schedule_frame', '-lm', '-ldl', '-lpthread', '-Wl,--export-dynamic',
     '-Wl,-rpath,' + str(prefix / 'lib'))

@@ -44,9 +44,13 @@ VideoOut periods, the idle watchdog defers the reflip and rechecks after one
 period: an idle flip cannot occupy the hardware slot needed by the next guest
 frame. If the guest stops, the watchdog restores regular hardware flips.
 Zero-copy `done` is sent after the render pass releases its image, not after
-the VideoOut flip. Independently, version 2 of `ps5_zc_scanout` reports every
-actual VideoOut flip timestamp to the core, which forwards the guest-clock
-vblank phase to virtio-gpu. The optional `flip_timing` log records the
+the VideoOut flip. Independently, version 2 of `ps5_zc_scanout` reports the
+VideoOut flip of every new frame to the core as an instant on the guest's clock,
+a fixed lead early (`guest_clock.h`), and the guest's virtio-gpu vblank timer
+follows it, so the guest paces its frames to the console's refresh. The guest
+clock's origin is measured on this process's `CLOCK_MONOTONIC` from
+`LKL_CTL_STATE` once a second: the core's clock is seconds away from it on the
+PS5 and the guest clock drifts from both. The optional `flip_timing` log records the
 submission offsets and whether flips reached the next vblank. Vulkan scenes
 disable direct scanout: a full-output SHM surface still passes through GPU
 composition.

@@ -7,6 +7,24 @@ void ps5_guest_clock_set_origin(uint64_t origin_ns) {
 	atomic_store_explicit(&guest_origin_ns, origin_ns, memory_order_release);
 }
 
+uint64_t ps5_guest_clock_origin(void) {
+	return atomic_load_explicit(&guest_origin_ns, memory_order_acquire);
+}
+
+bool ps5_guest_clock_sync(uint64_t host_before_ns, uint64_t guest_ns, uint64_t host_after_ns) {
+	if (!guest_ns || host_after_ns - host_before_ns > PS5_GUEST_CLOCK_SAMPLE_MAX_NS)
+		return false;
+	ps5_guest_clock_set_origin(host_before_ns + (host_after_ns - host_before_ns) / 2 - guest_ns);
+	return true;
+}
+
+uint64_t ps5_guest_clock_vblank_ns(uint64_t host_ns) {
+	const uint64_t origin_ns = ps5_guest_clock_origin();
+	if (!origin_ns || host_ns <= origin_ns + PS5_GUEST_VBLANK_LEAD_NS)
+		return 0;
+	return host_ns - origin_ns - PS5_GUEST_VBLANK_LEAD_NS;
+}
+
 uint64_t ps5_guest_clock_from_host_ns(uint64_t host_ns) {
 	uint64_t origin_ns = atomic_load_explicit(&guest_origin_ns, memory_order_acquire);
 	if (!origin_ns)

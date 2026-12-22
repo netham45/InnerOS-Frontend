@@ -18,9 +18,11 @@
       <arg name="desc" type="array"/>
     </request>
     <event name="vblank" since="2">
-      <description summary="VideoOut flip-completion timestamp on CLOCK_MONOTONIC">
-        This timestamp measures the actual output vblank, including idle flips,
-        independently of image done (which releases the image after rendering).
+      <description summary="the guest vblank grid, on the guest's CLOCK_MONOTONIC">
+        Sent for each completed flip of a new frame: the instant on the grid the
+        guest paces its frames to, a fixed lead ahead of the VideoOut refresh
+        (guest_clock.h). Independent of image done, which releases the image
+        after rendering.
       </description>
       <arg name="time_lo" type="uint"/>
       <arg name="time_hi" type="uint"/>

@@ -18,5 +18,17 @@ int main(void) {
 	assert(ps5_guest_clock_from_host_ns(origin + 1234567890ull) == 234567890ull);
 	ps5_guest_clock_set_origin(0);
 	assert(ps5_guest_clock_from_host_ns(1000000) == 1000000);
+
+	/* The core's clock is seconds away from ours: only the bracketed guest reading gives the origin, and it follows drift. */
+	const uint64_t host = 9000000000000ull, guest = 250000000000ull;
+	assert(ps5_guest_clock_vblank_ns(host) == 0); /* unmeasured: nothing may be published */
+	assert(!ps5_guest_clock_sync(host, 0, host + 20000));
+	assert(!ps5_guest_clock_sync(host, guest, host + PS5_GUEST_CLOCK_SAMPLE_MAX_NS + 1));
+	assert(ps5_guest_clock_origin() == 0);
+	assert(ps5_guest_clock_sync(host, guest, host + 20000));
+	assert(ps5_guest_clock_from_host_ns(host + 10000) == guest);
+	assert(ps5_guest_clock_vblank_ns(host + 10000) == guest - PS5_GUEST_VBLANK_LEAD_NS);
+	assert(ps5_guest_clock_sync(host + 1000000000ull, guest + 1000018000ull, host + 1000020000ull));
+	assert(ps5_guest_clock_from_host_ns(host + 1000010000ull) == guest + 1000018000ull);
 	return 0;
 }

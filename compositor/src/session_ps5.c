@@ -2610,7 +2610,18 @@ void ps5wl_session_poll_core_state(void) {
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
 	pthread_mutex_lock(&core_state_lock);
+#ifdef LKL_STATE_GUEST_CLOCK
+	/* The guest clock's origin on our CLOCK_MONOTONIC, measured again every tick: it drifts (guest_clock.h). */
+	struct timespec before, after;
+	clock_gettime(CLOCK_MONOTONIC, &before);
 	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &args);
+	clock_gettime(CLOCK_MONOTONIC, &after);
+	if (rc >= 0)
+		ps5_guest_clock_sync((uint64_t)before.tv_sec * 1000000000ull + (uint64_t)before.tv_nsec, args.guest_monotonic_ns,
+				(uint64_t)after.tv_sec * 1000000000ull + (uint64_t)after.tv_nsec);
+#else
+	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &args);
+#endif
 	if (rc < 0) {
 		if (rc != last_rc)
 			wlr_log(WLR_ERROR, "core-state: LKL_CTL_STATE rc=%d", rc);
@@ -3151,10 +3162,15 @@ static int ps5_boot(void *ctx) {
 				return -EPROTO;
 			}
 			if (core.state == LKL_STATE_RUNNING && core.guest_clock_origin_ns) {
+#ifdef LKL_STATE_GUEST_CLOCK
+				/* The core's origin is on its own clock: ours is measured (and kept by the once-a-second state poll). */
+				ps5wl_session_poll_core_state();
+#else
 				ps5_guest_clock_set_origin(core.guest_clock_origin_ns);
+#endif
 				fastpath_snapshot_log(&core);
-				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns (host CLOCK_MONOTONIC)",
-						(unsigned long long)core.guest_clock_origin_ns);
+				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns on this CLOCK_MONOTONIC (core clock origin=%llu ns)",
+						(unsigned long long)ps5_guest_clock_origin(), (unsigned long long)core.guest_clock_origin_ns);
 				return 0;
 			}
 		}

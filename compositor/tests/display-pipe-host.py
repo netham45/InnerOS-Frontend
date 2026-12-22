@@ -94,7 +94,7 @@ run_env = dict(env, PS5WL_NO_EXTERNAL_FD='true', PS5WL_VULKAN_LIBRARY=str(icd),
 def build_zc(name, pdisp, *defs):
     exe = OUT / name
     run('clang', *san, *base, f'-DPS5WL_DISPLAY_PIPE={1 if pdisp else 0}', *defs, *inc,
-        TESTS / 'zc-scanout-host.c', BE / 'zc_scanout.c', *([BE / 'display_pipe.c'] if pdisp else []),
+        TESTS / 'zc-scanout-host.c', BE / 'zc_scanout.c', BE / 'guest_clock.c', *([BE / 'display_pipe.c'] if pdisp else []),
         gen / 'ps5-zc-scanout-protocol.c', SYS / 'vulkan-trampolines.c', '-o', exe, *shlex.split(flags), *link)
     return exe
 

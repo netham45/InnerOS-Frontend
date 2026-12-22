@@ -686,8 +686,9 @@ static void clock_client_destroy(struct wl_resource *resource) {
 
 static void videoout_vblank(void *data, uint64_t host_ns) {
     struct ps5_zc_scanout *owner = data;
-    const uint64_t guest_ns = ps5_guest_clock_from_host_ns(host_ns);
+    const uint64_t guest_ns = ps5_guest_clock_vblank_ns(host_ns);
     struct zc_clock_client *clock;
+    if (!guest_ns) return;
     wl_list_for_each(clock, &owner->clock_clients, link)
         if (wl_resource_get_version(clock->resource) >= 2)
             ps5_zc_scanout_send_vblank(clock->resource, (uint32_t)guest_ns,

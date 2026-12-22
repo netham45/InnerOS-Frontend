@@ -103,6 +103,7 @@ static int pre_halt_probe, pre_halt_census_attempts, pre_halt_lease_calls, pre_h
 static atomic_int core_origin_reads;
 static int core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
 static uint64_t core_origin_ns;
+static uint64_t caller_origin_ns; /* the guest clock's origin on this process's CLOCK_MONOTONIC: not the core's */
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[1024];
 static atomic_int ledger_test_mode, ledger_boot_ready, ledger_host_records, ledger_first_ms;
@@ -1017,6 +1018,12 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		if (power_seen && core_state == LKL_STATE_RUNNING && ++polls >= stop_after_polls) core_state = LKL_STATE_HALTED;   /* the guest's own poweroff */
 		a->state = core_state;
 		a->flags = atomic_load(&pid1_exited) ? LKL_STATE_F_PID1_ORDERLY : 0;
+#ifdef LKL_STATE_GUEST_CLOCK
+		struct timespec mono;
+		clock_gettime(CLOCK_MONOTONIC, &mono);
+		a->guest_monotonic_ns = core_state == LKL_STATE_RUNNING ?
+			(uint64_t)mono.tv_sec * 1000000000ull + (uint64_t)mono.tv_nsec - caller_origin_ns : 0;
+#endif
 		return 0;
 	}
 	case LKL_CTL_HALT: {
@@ -1082,6 +1089,11 @@ static void reset(void) {
 	core_origin_reads = fastpath_lines = disk_fs_logs = disk_fd_logs = 0;
 	core_origin_delay = 1; /* BOOT can return before kernel_init publishes its origin. */
 	core_origin_ns = 4653000000000ull;
+	{
+		struct timespec mono;
+		clock_gettime(CLOCK_MONOTONIC, &mono);
+		caller_origin_ns = (uint64_t)mono.tv_sec * 1000000000ull + (uint64_t)mono.tv_nsec - 5000000ull;
+	}
 	ps5_guest_clock_set_origin(0);
 	profile_tail_calls = profile_graphics_tail_calls = profile_trace_calls = profile_trace_waits = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
@@ -1739,9 +1751,15 @@ int main(void) {
 	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,") "BOOT,BRIDGE_ADD,") == 0, "start order");
 	CHECK(boot_ram_mib_seen == 48, "BOOT asked for the recipe's RAM");
 	CHECK(core_state == LKL_STATE_RUNNING, "guest running");
+#ifdef LKL_STATE_GUEST_CLOCK
+	CHECK(core_origin_reads == 2 &&
+			llabs((long long)(ps5_guest_clock_origin() - caller_origin_ns)) < 1000000,
+			"BOOT waits for the guest clock and measures its origin on this process's clock, not the core's");
+#else
 	CHECK(core_origin_reads == 2 &&
 			ps5_guest_clock_from_host_ns(core_origin_ns + 1234567890ull) == 1234567890ull,
 			"BOOT waits until this guest clock origin is published and converts host timestamps");
+#endif
 	CHECK(fastpath_lines == 2, "BOOT reports raw and identity fastpath flags and counters from core snapshot");
 	CHECK(disk_fs_logs == 1 && disk_fd_logs == 1,
 			"read-only host image fstatfs, F_GETFL and fstat metadata logged before BOOT");

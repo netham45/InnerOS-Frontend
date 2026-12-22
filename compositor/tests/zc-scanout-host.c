@@ -44,6 +44,8 @@
 #include "ps5-zc-scanout-client-protocol.h"
 #include "ps5wl_gpud.h"
 #include "zc_scanout.h"
+#include "guest_clock.h"
+#include "import_service.h"
 #include "display_pipe.h"
 #include "zc_desc.h"
 #include "ps5_dumb_scanout_wire.h"
@@ -85,7 +87,17 @@ int sceKernelMapDirectMemory(void **a, size_t n, int p, int f, intptr_t o, size_
 static void (*vblank_notify)(void *, uint64_t);
 static void *vblank_data;
 static unsigned guest_present_calls;
-uint64_t ps5_guest_clock_from_host_ns(uint64_t host_ns) { return host_ns; }
+/* No import service: zc_scanout.c then runs each import on the loop thread, the same work and done calls. The service's own thread is
+ * import-service-host.c's subject. */
+struct ps5_import_svc *ps5_import_svc_create(void (*thread_init)(void)) { (void)thread_init; return NULL; }
+bool ps5_import_svc_submit(struct ps5_import_svc *svc, void (*work)(void *), void (*done)(void *), void *job) {
+	(void)svc; (void)work; (void)done; (void)job; return false;
+}
+int ps5_import_svc_event_fd(const struct ps5_import_svc *svc) { (void)svc; return -1; }
+unsigned ps5_import_svc_dispatch(struct ps5_import_svc *svc) { (void)svc; return 0; }
+void ps5_import_svc_stop(struct ps5_import_svc *svc) { (void)svc; }
+void ps5_import_svc_destroy(struct ps5_import_svc *svc) { (void)svc; }
+int ps5_safety_thread_stack(unsigned slot) { (void)slot; return 0; }
 void ps5_backend_guest_present(struct wlr_backend *backend) {
 	(void)backend;
 	guest_present_calls++;
@@ -463,10 +475,16 @@ int main(void) {
 	assert(ps5_zc_scanout_get_version(bound) == 2);
 	ps5_zc_scanout_add_listener(bound, &clock_listener, NULL);
 	sync_client(); /* Process the registry bind before delivering a server-initiated event. */
+	/* Before the guest clock is measured a flip time must not reach the guest; after, it arrives on the guest's clock, the lead early. */
 	uint64_t sample_vblank = 0x1000000123456789ull;
 	on_server(emit_vblank, &sample_vblank);
 	sync_client();
-	assert(last_vblank == sample_vblank);
+	assert(last_vblank == 0);
+	ps5_guest_clock_set_origin(0x1000000000000000ull);
+	on_server(emit_vblank, &sample_vblank);
+	sync_client();
+	assert(last_vblank == 0x123456789ull - PS5_GUEST_VBLANK_LEAD_NS);
+	ps5_guest_clock_set_origin(0);
 
 	struct cimage *img[MAX_IMAGES + 2] = {0};
 	uint64_t h[MAX_IMAGES + 2];
