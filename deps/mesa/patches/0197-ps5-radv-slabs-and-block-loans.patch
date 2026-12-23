@@ -1,17 +1,35 @@
 ps5/radv: small buffers out of shared slabs; balloon loans a 2 MiB block at a time
 
 Every direct allocation and mapping costs the console's kernel memory, and every
-buffer had its own; a balloon-backed buffer had one per 16 KiB group.
+buffer had its own; a balloon-backed buffer had one per 16 KiB group.  Only a
+buffer no one outside the device can name shares a slab.
 
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -355,6 +355,8 @@
+@@ -278,6 +278,16 @@
+ }
+ #endif
+ 
++/* Only a buffer nobody outside this device can name shares a slab, as amdgpu suballocates: not one the application may export or another process or device holds (no
++ * NO_INTERPROCESS_SHARING: the display's and the compositor's images, dma-buf style sharing), not one the renderer can export to the guest (export_candidate), not a scanout
++ * image (PS5_CONTIGUOUS), not a replayable address.  Imported and sparse (virtual) buffers never come this way.  Vulkan does not say at allocation whether a buffer's memory will
++ * later be bound into a sparse resource: the bind maps the buffer's own pages wherever they are (radv_ps5_vrange_bind). */
++static inline bool
++radv_ps5_slab_eligible(enum radeon_bo_flag flags, bool export_candidate, bool replayable)
++{
++   return (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !(flags & RADEON_FLAG_PS5_CONTIGUOUS) && !export_candidate && !replayable;
++}
++
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
+@@ -355,6 +365,8 @@
           free(bo);
           return VK_ERROR_OUT_OF_DEVICE_MEMORY;
        }
-+   } else if (!replayable && radv_ps5_memory_alloc_sub(size, alignment, window32, export_candidate || (flags & RADEON_FLAG_PS5_CONTIGUOUS), &bo->memory)) {
-+      /* out of a slab: an exportable one out of a contiguous slab */
++   } else if (radv_ps5_slab_eligible(flags, export_candidate, replayable) && radv_ps5_memory_alloc_sub(size, alignment, window32, &bo->memory)) {
++      /* out of a slab */
     } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
                           : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, balloon, &bo->memory)) {
        mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
@@ -103,16 +121,16 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +   return radv_ps5_memory_place(bytes, alignment, window32, scatter, balloon, true, out);
 +}
 +
-+/* A slab: 32 MiB of the direct pool (one allocation, one mapping); with the pool short, 8 MiB of what the guest's balloon holds ready (one mapping per 2 MiB block), unless
-+ * it must be one physical range.  Never the flexible spill and never a wait: without a slab the buffer takes its own way through the fallbacks. */
++/* A slab: 32 MiB of the direct pool (one allocation, one mapping); with the pool short, 8 MiB of what the guest's balloon holds ready (one mapping per 2 MiB block).
++ * Never the flexible spill and never a wait: without a slab the buffer takes its own way through the fallbacks. */
 +#define RADV_PS5_SUB_BALLOON_SLAB_BYTES (UINT64_C(8) << 20)
 +static bool
-+radv_ps5_slab_backing(bool window32, bool contiguous, struct radv_ps5_memory *slab)
++radv_ps5_slab_backing(bool window32, struct radv_ps5_memory *slab)
 +{
 +   if (radv_ps5_memory_place(RADV_PS5_SUB_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, false, RADV_PS5_BALLOON_NONE, false, slab))
 +      return true;
 +   *slab = (struct radv_ps5_memory){.physical = -1};
-+   return !contiguous && radv_ps5_balloon_alloc(RADV_PS5_SUB_BALLOON_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, false, false, slab);
++   return radv_ps5_balloon_alloc(RADV_PS5_SUB_BALLOON_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, false, false, slab);
 +}
 +
 +/* False: a balloon slab whose unmap or PUT was refused; it is retried with the orphans. */
@@ -152,6 +170,15 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     if (memory->balloon) {
        static bool warned;
        if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+@@ -2843,7 +2900,7 @@
+       return false;
+    }
+    const int fd = memory->shared ? memory->shm_fd : memory->host_fd;
+-   const bool mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset) == at;
++   const bool mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, memory->slab_offset + offset) == at;
+    simple_mtx_unlock(&radv_ps5_host_sparse_lock);
+    return mapped;
+ }
 @@ -2872,6 +2929,10 @@
  {
     if (!memory->cpu)
@@ -163,12 +190,12 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     if (memory->shared) {
        radv_ps5_shm_release(memory);
        return;
-@@ -2963,7 +3024,84 @@
+@@ -2963,7 +3024,88 @@
     (void)reserve;
  }
  
 +static bool
-+radv_ps5_slab_backing(bool window32, UNUSED bool contiguous, struct radv_ps5_memory *slab)
++radv_ps5_slab_backing(bool window32, struct radv_ps5_memory *slab)
 +{
 +   return radv_ps5_memory_alloc(RADV_PS5_SUB_SLAB_BYTES, RADV_PS5_SUB_MAX_ALIGN, window32, slab);
 +}
@@ -188,17 +215,16 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +static simple_mtx_t radv_ps5_sub_lock = SIMPLE_MTX_INITIALIZER;
 +
 +static void *
-+radv_ps5_slab_new(UNUSED void *ctx, bool window32, bool contiguous, struct radv_ps5_slab_info *info)
++radv_ps5_slab_new(UNUSED void *ctx, bool window32, uint64_t *bytes)
 +{
 +   struct radv_ps5_memory *slab = calloc(1, sizeof(*slab));
 +   if (!slab)
 +      return NULL;
-+   if (!radv_ps5_slab_backing(window32, contiguous, slab)) {
++   if (!radv_ps5_slab_backing(window32, slab)) {
 +      free(slab);
 +      return NULL;
 +   }
-+   info->bytes = slab->bytes;
-+   info->contiguous = !slab->balloon;
++   *bytes = slab->bytes;
 +   return slab;
 +}
 +
@@ -212,13 +238,13 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +static const struct radv_ps5_suballoc_ops radv_ps5_sub_ops = {.slab_new = radv_ps5_slab_new, .slab_drop = radv_ps5_slab_drop};
 +
 +bool
-+radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, bool contiguous, struct radv_ps5_memory *out)
++radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
 +{
 +   bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
 +   alignment = MAX2(alignment, RADV_PS5_PAGE_BYTES);
 +   uint64_t offset = 0;
 +   simple_mtx_lock(&radv_ps5_sub_lock);
-+   struct radv_ps5_slab *slab = radv_ps5_suballoc_take(&radv_ps5_sub_pool, &radv_ps5_sub_ops, bytes, alignment, window32, contiguous, &offset);
++   struct radv_ps5_slab *slab = radv_ps5_suballoc_take(&radv_ps5_sub_pool, &radv_ps5_sub_ops, bytes, alignment, window32, &offset);
 +   simple_mtx_unlock(&radv_ps5_sub_lock);
 +   if (!slab)
 +      return false;
@@ -229,8 +255,13 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +      .physical = backing->physical < 0 ? -1 : backing->physical + (int64_t)offset,
 +      .balloon = backing->balloon,
 +      .balloon_count = backing->balloon_count,
-+      .balloon_offset = offset,
 +      .balloon_window = backing->balloon_window,
++      .slab_offset = offset,
++#if !defined(__PROSPERO__)
++      /* The host model's memory is a file, mapped again by a sparse bind. */
++      .host_backed = backing->host_backed,
++      .host_fd = backing->host_fd,
++#endif
 +      .slab = slab,
 +   };
 +   return true;
@@ -256,9 +287,9 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/wins
     bool balloon_run;    /* RADV_PS5_BALLOON_RUN: balloon[0] is ONE run of consecutive groups, a single contiguous direct-memory range the core can register (ps5wl_radv_direct_export) */
     bool balloon_window; /* the groups are mapped into the 32-bit window's arena (a window32 BO), not the device-memory region */
 +   /* Part of a shared slab (radv_ps5_suballoc.h): cpu and physical point at this buffer's pages; balloon / balloon_count name the slab's loan, in which the buffer
-+    * starts at balloon_offset.  Nothing of it is unmapped or released on its own. */
++    * starts at slab_offset.  Nothing of it is unmapped or released on its own. */
 +   struct radv_ps5_slab *slab;
-+   uint64_t balloon_offset;
++   uint64_t slab_offset;
     /* The creator's priority class (radv_ps5_pri_class) and the device's counters it is counted in, while the buffer counts (radv_ps5_buffer_create); NULL: not counted. */
     struct radv_ps5_pri_acct *pri_acct;
     uint8_t pri_class;
@@ -266,8 +297,8 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/wins
  #define RADV_PS5_BALLOON_RUN 2u
  bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon,
                                struct radv_ps5_memory *out);
-+/* A small buffer out of a shared slab.  False: not a candidate, or no slab can be had; allocate it on its own.  `contiguous`: it must be one physical range. */
-+bool radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, bool contiguous, struct radv_ps5_memory *out);
++/* A small buffer out of a shared slab.  False: too large, or no slab can be had; allocate it on its own. */
++bool radv_ps5_memory_alloc_sub(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out);
  __attribute__((visibility("default")))
  void radv_ps5_memory_free(struct radv_ps5_memory *memory);
  /* Called by the marker-gated deferred-free reaper only. False retains the BO
@@ -279,7 +310,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps
           ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
        else if (bo->balloon_count)
 -         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, off, len, prt_map_balloon_range, &map);
-+         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, bo->balloon_offset + off, len, prt_map_balloon_range, &map);
++         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, bo->slab_offset + off, len, prt_map_balloon_range, &map);
        else
           ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
                prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
@@ -287,7 +318,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suballoc.h b/src/amd/vulkan/wins
 new file mode 100644
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suballoc.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,136 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PS5_SUBALLOC_H
 +#define RADV_PS5_SUBALLOC_H
@@ -312,7 +343,6 @@ new file mode 100644
 +   void *backing;                                         /* what slab_new returned */
 +   uint32_t pages, used_pages;
 +   bool window32;                                         /* its buffers are in the 32-bit window */
-+   bool contiguous;                                       /* one physical range: a buffer in it can be exported */
 +   uint64_t used[RADV_PS5_SUB_PAGES / 64];
 +};
 +
@@ -320,15 +350,11 @@ new file mode 100644
 +   struct radv_ps5_slab *slabs;
 +};
 +
-+struct radv_ps5_slab_info {
-+   uint64_t bytes;                                        /* a multiple of the page, at least RADV_PS5_SUB_MAX_BYTES and at most RADV_PS5_SUB_SLAB_BYTES */
-+   bool contiguous;
-+};
-+
 +struct radv_ps5_suballoc_ops {
 +   void *ctx;
-+   /* A backing aligned to RADV_PS5_SUB_MAX_ALIGN, in the 32-bit window when asked, contiguous when `contiguous`; NULL: none to be had. */
-+   void *(*slab_new)(void *ctx, bool window32, bool contiguous, struct radv_ps5_slab_info *info);
++   /* A backing aligned to RADV_PS5_SUB_MAX_ALIGN, in the 32-bit window when asked; *bytes its size, a multiple of the page, at least RADV_PS5_SUB_MAX_BYTES and at most
++    * RADV_PS5_SUB_SLAB_BYTES.  NULL: none to be had. */
++   void *(*slab_new)(void *ctx, bool window32, uint64_t *bytes);
 +   void (*slab_drop)(void *ctx, void *backing);
 +};
 +
@@ -366,10 +392,9 @@ new file mode 100644
 +}
 +
 +/* `bytes` (at most RADV_PS5_SUB_MAX_BYTES, `alignment` a power of two at most RADV_PS5_SUB_MAX_ALIGN) from a slab, a new one if none has room.  NULL: the caller
-+ * allocates on its own.  `contiguous`: the buffer must be one physical range. */
++ * allocates on its own. */
 +static inline struct radv_ps5_slab *
-+radv_ps5_suballoc_take(struct radv_ps5_suballoc *pool, const struct radv_ps5_suballoc_ops *ops, uint64_t bytes, uint64_t alignment, bool window32, bool contiguous,
-+                       uint64_t *offset)
++radv_ps5_suballoc_take(struct radv_ps5_suballoc *pool, const struct radv_ps5_suballoc_ops *ops, uint64_t bytes, uint64_t alignment, bool window32, uint64_t *offset)
 +{
 +   if (bytes == 0 || bytes > RADV_PS5_SUB_MAX_BYTES || alignment > RADV_PS5_SUB_MAX_ALIGN)
 +      return NULL;
@@ -379,7 +404,7 @@ new file mode 100644
 +   uint32_t at = 0;
 +
 +   for (s = pool->slabs; s; s = s->next) {
-+      if (s->window32 == window32 && (s->contiguous || !contiguous) && s->used_pages + count <= s->pages &&
++      if (s->window32 == window32 && s->used_pages + count <= s->pages &&
 +          (at = radv_ps5_slab_find(s, count, step)) != s->pages)
 +         break;
 +   }
@@ -387,15 +412,14 @@ new file mode 100644
 +      s = (struct radv_ps5_slab *)calloc(1, sizeof(*s));
 +      if (!s)
 +         return NULL;
-+      struct radv_ps5_slab_info info = {0};
-+      s->backing = ops->slab_new(ops->ctx, window32, contiguous, &info);
++      uint64_t slab_bytes = 0;
++      s->backing = ops->slab_new(ops->ctx, window32, &slab_bytes);
 +      if (!s->backing) {
 +         free(s);
 +         return NULL;
 +      }
-+      s->pages = (uint32_t)(info.bytes / RADV_PS5_SUB_PAGE_BYTES);
++      s->pages = (uint32_t)(slab_bytes / RADV_PS5_SUB_PAGE_BYTES);
 +      s->window32 = window32;
-+      s->contiguous = info.contiguous;
 +      s->next = pool->slabs;
 +      pool->slabs = s;
 +      at = 0;
@@ -405,18 +429,18 @@ new file mode 100644
 +   return s;
 +}
 +
-+/* Gives a buffer's pages back.  An empty slab is released, unless it is contiguous (the console's own memory) and the only empty one of its window: a game that frees and
-+ * allocates at a slab's edge must not map and unmap each time.  A balloon-backed slab is the guest's memory and goes back at once. */
++/* Gives a buffer's pages back.  An empty slab is released, unless it is a whole one of the direct pool's (RADV_PS5_SUB_SLAB_BYTES) and the only empty one of its window: a game
++ * that frees and allocates at a slab's edge must not map and unmap each time.  A smaller, balloon-backed slab is the guest's memory and goes back at once. */
 +static inline void
 +radv_ps5_suballoc_give(struct radv_ps5_suballoc *pool, const struct radv_ps5_suballoc_ops *ops, struct radv_ps5_slab *slab, uint64_t offset, uint64_t bytes)
 +{
 +   radv_ps5_slab_mark(slab, (uint32_t)(offset / RADV_PS5_SUB_PAGE_BYTES), (uint32_t)((bytes + RADV_PS5_SUB_PAGE_BYTES - 1) / RADV_PS5_SUB_PAGE_BYTES), false);
 +   if (slab->used_pages)
 +      return;
-+   if (slab->contiguous) {
++   if (slab->pages == RADV_PS5_SUB_PAGES) {
 +      bool other_empty = false;
 +      for (const struct radv_ps5_slab *s = pool->slabs; s; s = s->next)
-+         other_empty |= s != slab && s->used_pages == 0 && s->contiguous && s->window32 == slab->window32;
++         other_empty |= s != slab && s->used_pages == 0 && s->pages == RADV_PS5_SUB_PAGES && s->window32 == slab->window32;
 +      if (!other_empty)
 +         return;
 +   }

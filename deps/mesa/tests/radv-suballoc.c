@@ -17,17 +17,16 @@ struct world {
 };
 
 static void *
-slab_new(void *ctx, bool window32, bool contiguous, struct radv_ps5_slab_info *info)
+slab_new(void *ctx, bool window32, uint64_t *bytes)
 {
    struct world *w = ctx;
    (void)window32;
-   if (w->live_slabs == w->limit || (w->balloon && contiguous))
+   if (w->live_slabs == w->limit)
       return NULL;
    w->live_slabs++;
    w->slabs_made++;
-   info->bytes = w->balloon ? 8 * MIB : RADV_PS5_SUB_SLAB_BYTES;
-   info->contiguous = !w->balloon;
-   return aligned_alloc(RADV_PS5_SUB_MAX_ALIGN, info->bytes);
+   *bytes = w->balloon ? 8 * MIB : RADV_PS5_SUB_SLAB_BYTES;
+   return aligned_alloc(RADV_PS5_SUB_MAX_ALIGN, *bytes);
 }
 
 static void
@@ -87,7 +86,7 @@ main(void)
          if (!b->slab) {
             const unsigned k = rnd(8);
             b->bytes = (sizes[k] + RADV_PS5_SUB_PAGE_BYTES - 1) / RADV_PS5_SUB_PAGE_BYTES * RADV_PS5_SUB_PAGE_BYTES;
-            b->slab = radv_ps5_suballoc_take(&pool, &ops, b->bytes, aligns[k], false, rnd(2), &b->offset);
+            b->slab = radv_ps5_suballoc_take(&pool, &ops, b->bytes, aligns[k], false, &b->offset);
             assert(b->slab && b->offset % aligns[k] == 0 && b->offset + b->bytes <= RADV_PS5_SUB_SLAB_BYTES);
             b->at = (uint8_t *)b->slab->backing + b->offset;
             b->tag = (uint8_t)(i * 7 + round);
@@ -109,24 +108,22 @@ main(void)
 
    /* Too large, too aligned, or no slab to be had: the caller allocates on its own. */
    uint64_t offset;
-   assert(!radv_ps5_suballoc_take(&pool, &ops, RADV_PS5_SUB_MAX_BYTES + 1, RADV_PS5_SUB_PAGE_BYTES, false, false, &offset));
-   assert(!radv_ps5_suballoc_take(&pool, &ops, MIB, 4 * MIB, false, false, &offset));
+   assert(!radv_ps5_suballoc_take(&pool, &ops, RADV_PS5_SUB_MAX_BYTES + 1, RADV_PS5_SUB_PAGE_BYTES, false, &offset));
+   assert(!radv_ps5_suballoc_take(&pool, &ops, MIB, 4 * MIB, false, &offset));
    w.limit = w.live_slabs;
    unsigned fitted = 0;
-   while (radv_ps5_suballoc_take(&pool, &ops, 4 * MIB, RADV_PS5_SUB_PAGE_BYTES, false, false, &offset))
+   while (radv_ps5_suballoc_take(&pool, &ops, 4 * MIB, RADV_PS5_SUB_PAGE_BYTES, false, &offset))
       fitted++;
    assert(fitted == RADV_PS5_SUB_SLAB_BYTES / (4 * MIB));
 
-   /* Balloon-backed slabs: never used by a buffer that must be one physical range, and given back as soon as they are empty.  A window buffer never shares a slab with one
-    * outside the window. */
+   /* Balloon-backed slabs are given back as soon as they are empty.  A window buffer never shares a slab with one outside the window. */
    struct world bw = {.limit = ~0u, .balloon = true};
    const struct radv_ps5_suballoc_ops bops = {.ctx = &bw, .slab_new = slab_new, .slab_drop = slab_drop};
    struct radv_ps5_suballoc bpool = {0};
    uint64_t o1, o2;
-   struct radv_ps5_slab *a = radv_ps5_suballoc_take(&bpool, &bops, MIB, RADV_PS5_SUB_PAGE_BYTES, false, false, &o1);
-   assert(a && a->pages == 8 * MIB / RADV_PS5_SUB_PAGE_BYTES && !a->contiguous);
-   assert(!radv_ps5_suballoc_take(&bpool, &bops, MIB, RADV_PS5_SUB_PAGE_BYTES, false, true, &o2));
-   struct radv_ps5_slab *win = radv_ps5_suballoc_take(&bpool, &bops, MIB, RADV_PS5_SUB_PAGE_BYTES, true, false, &o2);
+   struct radv_ps5_slab *a = radv_ps5_suballoc_take(&bpool, &bops, MIB, RADV_PS5_SUB_PAGE_BYTES, false, &o1);
+   assert(a && a->pages == 8 * MIB / RADV_PS5_SUB_PAGE_BYTES);
+   struct radv_ps5_slab *win = radv_ps5_suballoc_take(&bpool, &bops, MIB, RADV_PS5_SUB_PAGE_BYTES, true, &o2);
    assert(win && win != a && bw.live_slabs == 2);
    radv_ps5_suballoc_give(&bpool, &bops, win, o2, MIB);
    radv_ps5_suballoc_give(&bpool, &bops, a, o1, MIB);

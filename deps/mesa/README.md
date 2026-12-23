@@ -1106,7 +1106,8 @@ ready, then the flexible spill, and only then waits for the balloon: stall bound
 ## Small buffers share slabs, and the balloon lends by the 2 MiB block (patch 0197)
 
 Every direct allocation and mapping costs the console kernel memory, and each buffer had its own.  Buffers of up to 4 MiB now come out of slabs (`winsys/ps5/radv_ps5_suballoc.h`): 32 MiB of the direct pool,
-or 8 MiB of lent blocks when the pool is short; window buffers have their own slabs; a buffer that must be one physical range (an export candidate) only shares a direct one.  Balloon loans are taken and
+or 8 MiB of lent blocks when the pool is short; window buffers have their own slabs.  Only a buffer no one outside the device can name shares a slab: never an exportable or imported one (the display's and the
+compositor's images), a renderer export candidate, a scanout image or a replayable one; a sparse bind of a slabbed buffer maps that buffer's own pages (`tests/radv-slab-rules.c`).  Balloon loans are taken and
 mapped a 2 MiB block at a time (`ps5_balloon_take_blocks`, gpu-server/core/ps5_balloon_heap.h).  Exportable (shared-memory), replayable and spilled buffers are as before.  Winsys files and neutral headers
 only: the RADV cache id does not change.  Host tests: `tests/radv-suballoc.c` (4000 buffers, 3.9 GiB, in 154 kernel allocations; contents, frees, both windows), `gpu-server/tests/ps5-balloon-heap.c`.
 Untested on the console.
