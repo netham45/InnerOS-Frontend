@@ -1,0 +1,23 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a descriptor pool reset prefetches far enough ahead
+
+Unpublishing a pool's sets prefetched the next set's wrapper one iteration ahead, too near to hide the miss, and not the table slot it clears.  In PC samples of Shadow of the Tomb Raider's ring the reset's table removal and wrapper loads were 6 % of the thread.  Now the wrapper is asked for 8 ahead and its slot 4 ahead.  Host microbenchmark with both lines flushed, 4,500 sets: 25-27 -> 17 ns a set.
+
+---
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -69,9 +69,12 @@
+ 
+    struct vkr_descriptor_set **sets = pool->sets;
+    VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
++   /* Far enough ahead to cover a miss: a removal takes a few ns when its lines are there.  The wrapper first, then the table slot its ID names. */
+    for (uint32_t i = 0; i < count; i++) {
+-      if (i + 1 < count)
+-         __builtin_prefetch(sets[i + 1], 0, 1);
++      if (i + 8 < count)
++         __builtin_prefetch(sets[i + 8], 0, 1);
++      if (i + 4 < count)
++         vkr_object_table_prefetch(&ctx->set_table, sets[i + 4]->base.id);
+       vkr_object_table_remove_published(&ctx->set_table, &sets[i]->base);
+    }
+    VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
