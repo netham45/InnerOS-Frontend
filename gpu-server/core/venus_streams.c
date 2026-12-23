@@ -66,6 +66,14 @@ static uint64_t now_ns(void)
 
 static bool seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
+/* tests/venus-streams-publish.c delays threads here, on either side of the head handshake and of the wake-ups. */
+#ifdef VENUS_STREAMS_TEST_JITTER
+void venus_streams_test_jitter(void);
+#define JITTER() venus_streams_test_jitter()
+#else
+#define JITTER() ((void)0)
+#endif
+
 /* The caller holds the lock. */
 static void wait_done(struct venus_streams *q)
 {
@@ -90,6 +98,7 @@ bool venus_streams_cancelled(const struct venus_streams *q)
 static void publish_locked(struct venus_streams *q)
 {
     uint32_t limit = atomic_load(&q->ring_head);
+    JITTER();
     if (q->head_seq < q->tail_seq) {
         const uint32_t start = slot(q, q->head_seq)->start;
         if (!seq_ge(start, limit)) limit = start;
@@ -132,6 +141,7 @@ static void finish_locked(struct venus_streams *q, struct sjob *j)
     o->inflight--;
     /* Sequentially consistent, before publish_locked reads ring_head: venus_streams_publish relies on it. */
     atomic_fetch_sub(&q->inflight, 1);
+    JITTER();
     while (q->head_seq < q->tail_seq && slot(q, q->head_seq)->done) {
         q->bytes_inflight -= slot(q, q->head_seq)->bytes;
         q->head_seq++;
@@ -389,10 +399,12 @@ void venus_streams_publish(struct venus_streams *q, uint32_t head)
     if (!seq_ge(head, atomic_load_explicit(&q->ring_head, memory_order_relaxed)))
         return;
     atomic_store(&q->ring_head, head);
+    JITTER();
     /* With a job in flight the head cannot pass that job's start, which is behind this one: there is nothing to publish, and the worker
      * that finishes the job reads ring_head after it lowers inflight (both sequentially consistent), so it sees this value. */
     if (atomic_load(&q->inflight))
         return;
+    JITTER();
     pthread_mutex_lock(&q->lock);
     publish_locked(q);
     pthread_mutex_unlock(&q->lock);

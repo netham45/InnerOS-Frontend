@@ -219,6 +219,10 @@ if not meson.is_cross_build()
   venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-streams', venus_streams, timeout: 600) # ~160 s under MALLOC_PERTURB_ (a 40 MiB arena per fixture)
+  # The stream scheduler alone with threads delayed around its lock-free head publication (run under -Db_sanitize=thread too).
+  test('venus-streams-publish', executable('venus-streams-publish-test', 'tests/venus-streams-publish.c', 'core/venus_streams.c', 'core/venus_place.c',
+    c_args: ['-DVENUS_STREAMS_TEST_JITTER'], dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']),
+    args: ['1', '100000'])
   if host_machine.system() == 'linux'
     # The PS5 variant of the renderer (the submit gate and the other PS5WL_PS5 code of the vkr sources) built for the Linux host: real contexts torn down in bursts
     # (tests/venus-context-teardown.c; run under ThreadSanitizer for 0159/0162).  Skipped (exit 77) when libvulkan cannot be loaded.
