@@ -2884,7 +2884,7 @@ static const struct ps5wl_dmem_ops donate_ops = {
 static struct ps5wl_donation donation;
 
 #if !defined(PS5WL_DONATION_WINDOWED)
-static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
+static int ps5_donate_adaptive(unsigned target_mib) {
 	const int64_t starts[] = { PS5WL_DONOR_HIGH_START, 0 };
 	if (ps5wl_runtime.derive_ram) {
 		target_mib = ps5wl_guest_ram_gib((uint64_t)sceKernelGetDirectMemorySize(), ps5wl_runtime.vram_mib) * 1024;
@@ -2934,15 +2934,18 @@ static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
 	wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
 	return -ENOMEM;
 
-retained:
-	if (donation.total <= (uint64_t)(slack_mib + 16) << 20) {
-		wlr_log(WLR_ERROR, "session: donated RAM cannot leave %u MiB BOOT reserve; releasing all extents",
-				slack_mib);
+retained:;
+	/* The boot recipe says how much of the donation BOOT hands the guest (the rest holds the core's page tables, task stacks and frame table), and refuses one too small for them. */
+	uint64_t guest_bytes = 0;
+	rc = ps5wl_session_guest_ram_bytes((unsigned)(donation.total >> 20), &guest_bytes);
+	if (rc) {
+		wlr_log(WLR_ERROR, "session: the boot recipe refuses a %llu MiB donation (rc=%d); releasing all extents",
+				(unsigned long long)(donation.total >> 20), rc);
 		(void)ps5wl_donation_release(&donate_ops, &donation);
-		return -ENOMEM;
+		return rc;
 	}
-	wlr_log(WLR_INFO, "session: adaptive donor retained %u contiguous whole GiB; BOOT %llu MiB with %u MiB hosted PT reserve",
-			donation.n, (unsigned long long)(donation.total >> 20) - slack_mib, slack_mib);
+	wlr_log(WLR_INFO, "session: adaptive donor retained %u contiguous whole GiB; BOOT %llu MiB, %llu MiB kept for the core",
+			donation.n, (unsigned long long)(guest_bytes >> 20), (unsigned long long)((donation.total - guest_bytes) >> 20));
 	return 0;
 }
 #endif
@@ -2957,7 +2960,6 @@ static void ps5_set_radv_ram_donation(uint64_t bytes) {
 static int ps5_donate_ram(void *ctx) {
 	(void)ctx;
 	const unsigned target = ps5wl_runtime.donate_mib;
-	const unsigned slack = ps5wl_runtime.boot_slack_mib;
 	int rc;
 	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
 			target, (unsigned)PS5WL_DONATE_EXTENT_MIB,
@@ -2974,7 +2976,7 @@ static int ps5_donate_ram(void *ctx) {
 #else
 			ps5wl_runtime.adaptive ? "mapped extents; adaptive whole GiB" : "mapped extents");
 	if (ps5wl_runtime.adaptive)
-		rc = ps5_donate_adaptive(target, slack);
+		rc = ps5_donate_adaptive(target);
 	else {
 		donation_search_start = PS5WL_DONOR_HIGH_START;
 		rc = donation_search_start < sceKernelGetDirectMemorySize() ?
@@ -3008,10 +3010,12 @@ static int ps5_donate_ram(void *ctx) {
 		int64_t pool = sceKernelGetDirectMemorySize();
 		int free_rc = sceKernelAvailableDirectMemorySize(0, pool, 16384,
 				&free_start, &largest_free);
+		uint64_t guest_bytes = 0; /* 0: the boot recipe refuses this donation, and BOOT will say so */
+		(void)ps5wl_session_guest_ram_bytes(ps5wl_donated_mib, &guest_bytes);
 		wlr_log(WLR_INFO, "session: post-donation direct largest-free rc=0x%x start=0x%llx bytes=%zu MiB=%zu donor_mib=%llu boot_mib=%llu",
 				free_rc, (unsigned long long)free_start, largest_free,
 				largest_free >> 20, (unsigned long long)(donation.total >> 20),
-				(unsigned long long)(donation.total >> 20) - slack);
+				(unsigned long long)(guest_bytes >> 20));
 	}
 	return rc;
 }

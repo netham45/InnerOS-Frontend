@@ -1066,6 +1066,16 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 
 static bool done_called, done_clean;
 static void done(void *data, bool clean) { (void)data; done_called = true; done_clean = clean; }
+#ifdef PS5WL_DONATE_MIB
+/* What the linked boot recipe (LKL_TREE) hands the guest of a `donated_mib` donation: the sizes follow the core release, not this test. */
+int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes);
+static __attribute__((unused)) unsigned recipe_mib(unsigned donated_mib) {
+	uint64_t bytes = 0;
+	CHECK(ps5wl_session_guest_ram_bytes(donated_mib, &bytes) == 0 && bytes < ((uint64_t)donated_mib << 20),
+		"the boot recipe accepts the donation");
+	return (unsigned)(bytes >> 20);
+}
+#endif
 
 static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; fake_fw_table = 0xffff800000012340ULL; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
@@ -1254,11 +1264,13 @@ int main(void) {
 	reset();
 	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_radv_vram_mib() == 6144,
 		"default RADV override remains 6144");
+	for (unsigned gib = PS5WL_GUEST_RAM_MIN_GIB; gib <= PS5WL_GUEST_RAM_MAX_GIB; gib++)
+		CHECK(recipe_mib(gib * 1024) >= 1024, "the boot recipe accepts every donation the VRAM setting can derive");
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == 0, "default desktop starts");
 	/* The guest follows the VRAM setting: a 12 GiB pool less the default 4096 MiB of VRAM and the host reserve is 7 whole GiB (the built-in 5 does not count). */
-	CHECK(donated_bytes == (7168ull << 20) && boot_ram_mib_seen == 6976 &&
-		ps5wl_donated_mib == 7168 && ps5wl_boot_mib == 6976 &&
+	CHECK(donated_bytes == (7168ull << 20) && boot_ram_mib_seen == recipe_mib(7168) &&
+		ps5wl_donated_mib == 7168 && ps5wl_boot_mib == recipe_mib(7168) &&
 		donated_flags == LKL_RAM_F_DMAP && donated_runs == 7, "default desktop BOOT/donation capture");
 	ps5wl_session_destroy(s);
 	unsetenv("PS5WL_GPU_DIR");
@@ -1277,8 +1289,9 @@ int main(void) {
 	atomic_store(&ledger_test_mode, 1);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_diag_start(loop) == 0 && ps5wl_session_start(s) == 0, "runtime desktop starts");
-	CHECK(donated_bytes == (3072ull << 20) && boot_ram_mib_seen == 2944 &&
-		ps5wl_donated_mib == 3072 && ps5wl_boot_mib == 2944 &&
+	const unsigned runtime_boot_mib = recipe_mib(3072);
+	CHECK(donated_bytes == (3072ull << 20) && boot_ram_mib_seen == runtime_boot_mib &&
+		ps5wl_donated_mib == 3072 && ps5wl_boot_mib == runtime_boot_mib &&
 		donated_flags == LKL_RAM_F_DMAP && donated_runs == 3, "runtime BOOT/donation capture");
 	ps5wl_session_log_booted();
 	CHECK(ops->guest_state(ops->ctx) == PS5WL_GUEST_RUNNING, "live PID 1 keeps the guest running");
@@ -1308,7 +1321,7 @@ int main(void) {
 	bridge_add_rc = -EIO;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == -EIO && core_state == LKL_STATE_HALTED &&
-		ps5wl_boot_mib == 2944 && ps5wl_donated_mib == 3072,
+		ps5wl_boot_mib == runtime_boot_mib && ps5wl_donated_mib == 3072,
 		"an accepted BOOT still reports actual memory when the bridge fails and startup rolls back");
 	CHECK(!ps5wl_boot_errno && !ps5wl_boot_error[0], "a BRIDGE failure is not a BOOT failure");
 	ps5wl_session_destroy(s);
@@ -1501,9 +1514,9 @@ int main(void) {
 	CHECK(s != NULL && ps5wl_session_start(s) == 0, "8 GiB adaptive DMAP guest starts");
 	CHECK(donated_bytes == (8192ull << 20) && donated_runs == 8 &&
 			allocated_extents == 8 && mapped_views == 0 &&
-			boot_ram_mib_seen == 8000 && donated_flags == LKL_RAM_F_DMAP &&
+			boot_ram_mib_seen == recipe_mib(8192) && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0 && alloc_calls == 8 &&
-			failed_allocs == 0, "DONATE 8192 MiB, BOOT 8000 MiB; eight mapped whole-GiB extents");
+			failed_allocs == 0, "DONATE 8192 MiB, BOOT the recipe's RAM; eight mapped whole-GiB extents");
 	CHECK(donor_high_selected == 1 && donor_fallback_selected == 0 &&
 			last_donor_search_start == (4ll << 30),
 			"adaptive donor prefers the high direct-memory range");
@@ -1541,16 +1554,16 @@ int main(void) {
 #if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
 	CHECK(donated_bytes == (11264ull << 20) && donated_runs == 11 &&
 			allocated_extents == 11 && mapped_views == 0 &&
-			boot_ram_mib_seen == 11072 && donated_flags == LKL_RAM_F_DMAP &&
+			boot_ram_mib_seen == recipe_mib(11264) && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0 && alloc_calls == 23 &&
 			failed_allocs == 1 && pre_donate_releases == 11,
-			"failed 12th GiB releases eleven BEFORE retry; DONATE eleven contiguous GiB, BOOT 11072 MiB with 192 MiB reserve");
+			"failed 12th GiB releases eleven BEFORE retry; DONATE eleven contiguous GiB, BOOT the recipe's RAM");
 #else
 	CHECK(donated_bytes == (12288ull << 20) && donated_runs == 12 &&
 			allocated_extents == 12 && mapped_views == 0 &&
-			boot_ram_mib_seen == 12096 && donated_flags == LKL_RAM_F_DMAP &&
+			boot_ram_mib_seen == recipe_mib(12288) && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0,
-			"twelve aligned contiguous GiB donate, BOOT 12096 MiB leaving 192 MiB slack");
+			"twelve aligned contiguous GiB donate, BOOT the recipe's RAM");
 #endif
 #if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
 	CHECK(donor_fallback_selected == 1 && donor_high_selected == 0 &&
@@ -1577,7 +1590,7 @@ int main(void) {
 	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
 	/* Four physically 1 GiB-aligned extents use the core's WB DMAP route.
-	 * The 96 MiB minimum reserve is mandatory, so BOOT gets 4000 MiB. */
+	 * The recipe's reserve is mandatory, so BOOT gets the recipe's RAM. */
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	probe_during_boot = 1;
@@ -1590,8 +1603,8 @@ int main(void) {
 			"event loop drains the kernel ring during blocking BOOT, before journalctl");
 	CHECK(donated_bytes == (4096ull << 20) && donated_runs == 4 &&
 			allocated_extents == 4 && mapped_views == 0 &&
-			boot_ram_mib_seen == 4000 && donated_flags == LKL_RAM_F_DMAP &&
-			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4000 MiB with mandatory 96 MiB reserve");
+			boot_ram_mib_seen == recipe_mib(4096) && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT the recipe's RAM");
 	CHECK(gpu_stats_messages >= 1 && strstr(gpu_stats_line, "capset=128 threads=2") != NULL &&
 			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2 snd_done=1 snd_io_err=1 snd_bad=0") != NULL &&
 			strstr(gpu_stats_line, "snd_pa_req=5 snd_pa_bytes=1920 snd_underflow=2 snd_timeout=1") != NULL,

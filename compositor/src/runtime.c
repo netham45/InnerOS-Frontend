@@ -38,7 +38,8 @@
 	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, .derive_ram = PS5WL_DERIVE_RAM, \
 }
 
-/* What stays outside both the guest and VRAM: page tables, stacks, VideoOut and the GPU server's large-block heap. */
+/* What of the pool is neither VRAM nor the guest's donation: the frontend itself, VideoOut and the GPU server's large-block heap.  11712 MiB pool - 960 = the 10752 MiB the launcher's former
+ * RAM + VRAM slider allowed.  The core's own needs (page tables, task stacks, frame table) come out of the donation: the boot recipe sizes them. */
 #ifndef PS5WL_HOST_RESERVE_MIB
 #define PS5WL_HOST_RESERVE_MIB 960u
 #endif

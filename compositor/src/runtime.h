@@ -24,7 +24,7 @@ struct ps5wl_runtime_config {
 #define PS5WL_GUEST_RAM_MIN_GIB 2u
 #define PS5WL_GUEST_RAM_MAX_GIB 12u
 
-/* The guest's RAM in whole GiB: the direct-memory pool less VRAM and the host reserve. */
+/* The donation for the guest in whole GiB: the direct-memory pool less VRAM and the host reserve.  BOOT hands the guest this less what the boot recipe keeps for the core. */
 unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib);
 
 extern struct ps5wl_runtime_config ps5wl_runtime;
