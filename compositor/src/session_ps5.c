@@ -2887,10 +2887,9 @@ static struct ps5wl_donation donation;
 static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
 	const int64_t starts[] = { PS5WL_DONOR_HIGH_START, 0 };
 	if (ps5wl_runtime.derive_ram) {
-		const unsigned derived = ps5wl_guest_ram_gib((uint64_t)sceKernelGetDirectMemorySize(), ps5wl_runtime.vram_mib, target_mib) * 1024;
-		wlr_log(WLR_INFO, "session: guest RAM derived: pool=%llu MiB vram=%u MiB configured=%u MiB -> %u MiB",
-				(unsigned long long)((uint64_t)sceKernelGetDirectMemorySize() >> 20), ps5wl_runtime.vram_mib, target_mib, derived);
-		target_mib = derived;
+		target_mib = ps5wl_guest_ram_gib((uint64_t)sceKernelGetDirectMemorySize(), ps5wl_runtime.vram_mib) * 1024;
+		wlr_log(WLR_INFO, "session: guest RAM derived: pool=%llu MiB vram=%u MiB -> %u MiB",
+				(unsigned long long)((uint64_t)sceKernelGetDirectMemorySize() >> 20), ps5wl_runtime.vram_mib, target_mib);
 	}
 	unsigned capacity[2] = { target_mib / 1024, target_mib / 1024 };
 	const unsigned requested = target_mib / 1024;

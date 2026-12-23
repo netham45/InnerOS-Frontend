@@ -1,12 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * ps5_balloon_gpud.h - the glue between gpud's policy thread and the core's balloon ctl, as a header so the end-to-end test (lkl-freebsd scripts/core-balloon.py, `lklctl balloon gpu-e2e`) runs
- * the same code gpud does: how a TARGET goes out (the STARVED flag, and the fall-back for a core that does not know it), and how the policy thread waits between polls.
+ * the same code gpud does: how a TARGET goes out and how the policy thread waits between polls.
  */
 #ifndef PS5_BALLOON_GPUD_H
 #define PS5_BALLOON_GPUD_H
 
-#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -15,30 +14,13 @@
 
 struct ps5_balloon_gpud {
     int (*ctl)(unsigned op, void *args);    /* the compositor's bound core ctl channel (0 or an errno; -errno from some bindings) */
-    bool starved;                           /* the next TARGET carries PS5_BALLOON_F_STARVED (the policy sets it before every set_target) */
-    bool flag_refused;                      /* the core answered EINVAL to the flag: targets go out without it, for good */
 };
 
-static inline void
-ps5_balloon_gpud_starved_mode(void *ctx, bool starved)
-{
-    ((struct ps5_balloon_gpud *)ctx)->starved = starved;
-}
-
-/* TARGET, flagged while starved.  A core without the flag answers EINVAL: retried without it, and from then on sent without. */
 static inline int
-ps5_balloon_gpud_set_target(struct ps5_balloon_gpud *g, uint64_t want, uint64_t *kept, bool *flag_refused_now)
+ps5_balloon_gpud_set_target(struct ps5_balloon_gpud *g, uint64_t want, uint64_t *kept)
 {
-    const bool flagged = g->starved && !g->flag_refused;
-    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .flags = flagged ? PS5_BALLOON_F_STARVED : 0, .target_pages = want};
-    int rc = g->ctl(PS5_BALLOON_CTL_OP, &target);
-    if (flag_refused_now) *flag_refused_now = false;
-    if (flagged && (rc == -EINVAL || rc == EINVAL)) {
-        g->flag_refused = true;
-        if (flag_refused_now) *flag_refused_now = true;
-        target = (struct ps5_balloon_ctl){.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
-        rc = g->ctl(PS5_BALLOON_CTL_OP, &target);
-    }
+    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
+    const int rc = g->ctl(PS5_BALLOON_CTL_OP, &target);
     *kept = target.target_pages;
     return rc;
 }

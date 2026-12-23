@@ -27,8 +27,6 @@ ps5_balloon_group_count(uint64_t bytes)
 #define PS5_BALLOON_GET_RUN 5u
 #define PS5_BALLOON_PUT_RUN 6u
 #define PS5_BALLOON_RUNS 7u
-/* TARGET flag (core: LKL_BALLOON_F_STARVED): the GPU's allocations are failing for want of this memory; the core lets the GPU win over the guest's protections for a minute. */
-#define PS5_BALLOON_F_STARVED 1u
 struct ps5_balloon_ctl {
     uint32_t size, cmd, flags, pad;
     uint64_t target_pages, guest_off, sdk_offset, pa, epoch, room_pages, actual_pages;

@@ -1200,16 +1200,12 @@ static int balloon_io_query(void *ctx, uint64_t *target, uint64_t *actual)
     return rc;
 }
 
-/* TARGET glue (the STARVED flag and its fall-back for an old core) and the policy thread's nap: gpu-server/core/ps5_balloon_gpud.h, shared with the end-to-end test. */
+/* TARGET glue and the policy thread's nap: gpu-server/core/ps5_balloon_gpud.h, shared with the end-to-end test. */
 static struct ps5_balloon_gpud balloon_gpud;
 
 static int balloon_io_set_target(void *ctx, uint64_t want, uint64_t *kept)
 {
-    bool refused_now = false;
-    const int rc = ps5_balloon_gpud_set_target(ctx, want, kept, &refused_now);
-    if (refused_now)
-        gpud_note("balloon policy: the core does not know the STARVED flag; targets go out without it");
-    return rc;
+    return ps5_balloon_gpud_set_target(ctx, want, kept);
 }
 
 static bool balloon_nap_stopped(void *ctx) { (void)ctx; return atomic_load(&balloon_policy_stop); }
@@ -1223,7 +1219,7 @@ static void balloon_nap_sleep(void *ctx, unsigned ms)
 
 static uint64_t balloon_io_lent(void *ctx) { (void)ctx; return balloon_lent_bytes(); }
 static uint64_t balloon_io_waiting(void *ctx) { (void)ctx; return balloon_waiting_bytes(); }
-static uint64_t balloon_io_starved(void *ctx) { (void)ctx; return balloon_take_starved(); }
+static uint64_t balloon_io_demand(void *ctx) { (void)ctx; return balloon_take_starved(); }
 
 static uint64_t balloon_io_now(void *ctx)
 {
@@ -1255,7 +1251,7 @@ static void *balloon_policy_main(void *unused)
     static const struct ps5_balloon_io io = {
         .ctx = &balloon_gpud,
         .query = balloon_io_query, .set_target = balloon_io_set_target, .lent_bytes = balloon_io_lent, .waiting_bytes = balloon_io_waiting,
-        .starved_bytes = balloon_io_starved, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = ps5_balloon_gpud_starved_mode,
+        .demand_bytes = balloon_io_demand, .now_ms = balloon_io_now, .note = balloon_io_note,
     };
     static const struct ps5_balloon_nap nap = {.stopped = balloon_nap_stopped, .pending = balloon_nap_pending, .sleep_ms = balloon_nap_sleep};
     struct ps5_balloon_policy policy = {0};

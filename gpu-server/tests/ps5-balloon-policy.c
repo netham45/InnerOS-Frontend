@@ -21,7 +21,7 @@ static bool tick(struct world *w, uint64_t advance_ms)
 
     w->in.now_ms += advance_ms;
     const bool set = ps5_balloon_policy_step(&w->p, &w->in, &want);
-    w->in.starved_bytes = 0;
+    w->in.demand_bytes = 0;
     if (set && !(w->hold && want > w->in.target_pages))
         w->in.target_pages = want;
     if (!w->stalled || w->in.actual_pages > w->in.target_pages)
@@ -37,7 +37,7 @@ static void asks_the_need_and_no_more(void)
     assert(tick(&w, 250) && w.in.target_pages == RESERVE);
     assert(!tick(&w, 250));
     w.in.waiting_bytes = 625 * MIB;                        /* BL4's and SotTR's 625 MiB buffer */
-    w.in.starved_bytes = 625 * MIB;
+    w.in.demand_bytes = 625 * MIB;
     assert(tick(&w, 250) && w.in.target_pages == PG(625 * MIB) + RESERVE);
     w.in.waiting_bytes = 0;                                /* served: it is a loan now */
     w.in.lent_bytes = 625 * MIB;
@@ -88,7 +88,7 @@ static void stops_an_unneeded_inflation(void)
     assert(w.in.target_pages == RESERVE);
 }
 
-/* The core clamps a raise (guest pressure): the retry window doubles, up to 8x; a waiting allocation does not wait for it. */
+/* The core clamps a raise (guest in distress): the retry window doubles, up to 8x; a waiting allocation does not wait for it. */
 static void backs_off_and_demand_overrides(void)
 {
     struct world s = {.in = {.now_ms = 100000}, .hold = true};
@@ -109,12 +109,11 @@ static void backs_off_and_demand_overrides(void)
     assert(s.p.clamp_streak == 0 && s.p.retry_ms == 0);
 }
 
-/* The poll loop's retry behaviour: the core's QUERY fails (no BIND, no balloon device) until the guest has booted; the poll never gives up.  While the GPU is starved the raises carry the STARVED
- * flag, the same target is sent again every PS5_BALLOON_REASSERT_MS while the guest has not reached it, and giving back is never flagged. */
+/* The poll loop's retry behaviour: the core's QUERY fails (no BIND, no balloon device) until the guest has booted; the poll never gives up.  A target the guest has not reached yet is not sent
+ * again: the core keeps what it was asked. */
 struct fake {
-    int fail_ticks, queries, sets, flagged_sets, notes_query, query_rc;
-    uint64_t now, target, actual, waiting, starve_once, lent;
-    bool flag;
+    int fail_ticks, queries, sets, notes_query, query_rc;
+    uint64_t now, target, actual, waiting, demand_once, lent;
 };
 static int f_query(void *c, uint64_t *t, uint64_t *a)
 {
@@ -128,15 +127,13 @@ static int f_set(void *c, uint64_t want, uint64_t *kept)
 {
     struct fake *f = c;
     f->sets++;
-    f->flagged_sets += f->flag;
     f->target = *kept = want;
     return 0;
 }
 static uint64_t f_lent(void *c) { return ((struct fake *)c)->lent; }
 static uint64_t f_waiting(void *c) { return ((struct fake *)c)->waiting; }
-static uint64_t f_starved(void *c) { struct fake *f = c; const uint64_t v = f->starve_once; f->starve_once = 0; return v; }
+static uint64_t f_demand(void *c) { struct fake *f = c; const uint64_t v = f->demand_once; f->demand_once = 0; return v; }
 static uint64_t f_now(void *c) { struct fake *f = c; return f->now += 250; }
-static void f_mode(void *c, bool starved) { ((struct fake *)c)->flag = starved; }
 static void f_note(void *c, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
 {
     struct fake *f = c;
@@ -148,7 +145,7 @@ static void poll_loop(void)
 {
     struct fake f = {.fail_ticks = 40, .now = 100000};
     const struct ps5_balloon_io io = {.ctx = &f, .query = f_query, .set_target = f_set, .lent_bytes = f_lent, .waiting_bytes = f_waiting,
-                                      .starved_bytes = f_starved, .now_ms = f_now, .note = f_note, .starved = f_mode};
+                                      .demand_bytes = f_demand, .now_ms = f_now, .note = f_note};
     struct ps5_balloon_policy p = {0};
     int last = 1;
 
@@ -157,59 +154,27 @@ static void poll_loop(void)
     assert(f.queries == 40 && f.sets == 0);                /* 40 ticks before the balloon exists: asked every tick, nothing set */
     assert(f.notes_query == 1 && f.query_rc == -6);        /* the failure is reported once, not 40 times */
     ps5_balloon_policy_poll(&p, &io, &last);               /* the guest booted: the next tick works, no restart needed */
-    assert(f.sets == 1 && f.flagged_sets == 0 && f.target == RESERVE && f.notes_query == 2);
+    assert(f.sets == 1 && f.target == RESERVE && f.notes_query == 2);
     f.actual = f.target;
-    f.starve_once = f.waiting = 300 * MIB;                 /* an allocation is waiting */
+    f.demand_once = f.waiting = 300 * MIB;                 /* an allocation is waiting */
     ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 2 && f.flagged_sets == 1 && f.target == PG(300 * MIB) + RESERVE);
-    for (int i = 0; i < 19; i++)                           /* 4.75 s: not reached yet, too soon to repeat */
+    assert(f.sets == 2 && f.target == PG(300 * MIB) + RESERVE);
+    for (int i = 0; i < 40; i++)                           /* 10 s: the guest has not got there, nothing new to ask */
         ps5_balloon_policy_poll(&p, &io, &last);
     assert(f.sets == 2);
-    ps5_balloon_policy_poll(&p, &io, &last);
-    ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 3 && f.flagged_sets == 2);            /* 5 s: the same target again, flagged */
     f.actual = f.target;
     f.waiting = 0;
     f.lent = 300 * MIB;
-    for (int i = 0; i < 280; i++)                          /* 70 s: past the starved window */
-        ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 3);
-    f.lent = 0;                                            /* freed: given back, not flagged */
     for (int i = 0; i < 40; i++)
         ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.sets == 4 && f.flagged_sets == 2 && f.target == RESERVE);
-    f.starve_once = 1;                                     /* starved again, but what goes out now lowers: no flag */
-    f.actual = f.target = PG(900 * MIB);
+    assert(f.sets == 2);
+    f.lent = 0;                                            /* freed: given back */
     for (int i = 0; i < 40; i++)
         ps5_balloon_policy_poll(&p, &io, &last);
-    assert(f.flagged_sets == 2);
+    assert(f.sets == 3 && f.target == RESERVE);
 }
 
-/* gpud's TARGET glue: flagged while starved, retried without the flag on an old core, and the policy thread's nap. */
-struct glue_world {
-    bool refuse_flag;
-    int calls, flagged_calls;
-    uint32_t last_flags;
-};
-
-static struct glue_world *glue_current;
-
-static int glue_ctl(unsigned op, void *args)
-{
-    struct ps5_balloon_ctl *c = args;
-    struct glue_world *w = glue_current;
-
-    assert(op == PS5_BALLOON_CTL_OP && c->cmd == PS5_BALLOON_TARGET);
-    w->calls++;
-    w->last_flags = c->flags;
-    if (c->flags & PS5_BALLOON_F_STARVED) {
-        w->flagged_calls++;
-        if (w->refuse_flag)
-            return -EINVAL;
-    }
-    return 0;
-}
-
+/* The policy thread's nap. */
 struct nap_world {
     unsigned slept;
     unsigned pending_after_slices;   /* the counter is nonzero from this many slices on */
@@ -219,20 +184,8 @@ static bool nap_stopped(void *ctx) { (void)ctx; return false; }
 static uint64_t nap_pending(void *ctx) { struct nap_world *n = ctx; return n->slept >= n->pending_after_slices; }
 static void nap_sleep(void *ctx, unsigned ms) { struct nap_world *n = ctx; assert(ms == 10); n->slept++; }
 
-static void gpud_glue(void)
+static void gpud_nap(void)
 {
-    struct glue_world w = {0};
-    struct ps5_balloon_gpud g = {.ctl = glue_ctl};
-    uint64_t kept = 0;
-    bool refused = true;
-
-    glue_current = &w;
-    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 1 && w.last_flags == 0);    /* not starved: no flag */
-    ps5_balloon_gpud_starved_mode(&g, true);
-    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 2 && w.last_flags == PS5_BALLOON_F_STARVED);
-    w.refuse_flag = true;                                           /* a core that does not know the flag */
-    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && refused && w.calls == 4 && w.last_flags == 0 && g.flag_refused);
-    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 5 && w.last_flags == 0);       /* and from then on it is not sent */
     {
         static const int last_rc[] = {0, 1};
         struct nap_world n = {.pending_after_slices = 0};
@@ -260,7 +213,7 @@ int main(void)
     stops_an_unneeded_inflation();
     backs_off_and_demand_overrides();
     poll_loop();
-    gpud_glue();
+    gpud_nap();
     puts("PS5 balloon policy passed");
     return 0;
 }

@@ -1256,7 +1256,7 @@ int main(void) {
 		"default RADV override remains 6144");
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == 0, "default desktop starts");
-	/* The guest follows the VRAM setting: a 12 GiB pool less the default 4096 MiB of VRAM and the host reserve is 7 whole GiB, more than the built-in 5. */
+	/* The guest follows the VRAM setting: a 12 GiB pool less the default 4096 MiB of VRAM and the host reserve is 7 whole GiB (the built-in 5 does not count). */
 	CHECK(donated_bytes == (7168ull << 20) && boot_ram_mib_seen == 6976 &&
 		ps5wl_donated_mib == 7168 && ps5wl_boot_mib == 6976 &&
 		donated_flags == LKL_RAM_F_DMAP && donated_runs == 7, "default desktop BOOT/donation capture");

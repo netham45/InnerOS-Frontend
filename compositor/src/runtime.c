@@ -29,9 +29,13 @@
 #define PS5WL_DONATE_EXTENT_MIB 1024
 #endif
 
+#ifndef PS5WL_DERIVE_RAM
+#define PS5WL_DERIVE_RAM 1
+#endif
+
 #define DEFAULTS { \
 	.donate_mib = PS5WL_DONATE_MIB, .boot_slack_mib = PS5WL_BOOT_RESERVE_MIB, \
-	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, .derive_ram = true, \
+	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, .derive_ram = PS5WL_DERIVE_RAM, \
 }
 
 /* What stays outside both the guest and VRAM: page tables, stacks, VideoOut and the GPU server's large-block heap. */
@@ -39,12 +43,12 @@
 #define PS5WL_HOST_RESERVE_MIB 960u
 #endif
 
-unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib, unsigned configured_mib) {
+unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib) {
 	const uint64_t taken = (uint64_t)(vram_mib + PS5WL_HOST_RESERVE_MIB) << 20;
-	uint64_t left = pool_bytes > taken ? (pool_bytes - taken) >> 30 : 0;
+	const uint64_t left = pool_bytes > taken ? (pool_bytes - taken) >> 30 : 0;
 	if (left > PS5WL_GUEST_RAM_MAX_GIB)
-		left = PS5WL_GUEST_RAM_MAX_GIB;
-	return left > configured_mib / 1024 ? (unsigned)left : configured_mib / 1024;
+		return PS5WL_GUEST_RAM_MAX_GIB;
+	return left < PS5WL_GUEST_RAM_MIN_GIB ? PS5WL_GUEST_RAM_MIN_GIB : (unsigned)left;
 }
 unsigned ps5wl_donated_mib, ps5wl_boot_mib;
 struct ps5wl_runtime_config ps5wl_runtime = DEFAULTS;

@@ -57,11 +57,11 @@ if [ "${PS5WL_SESSION_CASE:-both}" = dmap12 ]; then
     echo "== with 12288 MiB aligned DMAP donation, BOOT 12096 MiB"; "$T/dmap12"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = adaptive ]; then
-    clang $COMMON -DPS5WL_DONATE_MIB=12288 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 $SRC $IN/ps5wl_donate.c -o "$T/adaptive" $LIBS
+    clang $COMMON -DPS5WL_DONATE_MIB=12288 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 -DPS5WL_DERIVE_RAM=0 $SRC $IN/ps5wl_donate.c -o "$T/adaptive" $LIBS
     echo "== adaptive 12 GiB target with only eleven contiguous whole GiB available"; "$T/adaptive"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = adaptive8 ]; then
-    ${CC:-cc} $COMMON -DPS5WL_DONATE_MIB=8192 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 $SRC $IN/ps5wl_donate.c -o "$T/adaptive8" $LIBS
+    ${CC:-cc} $COMMON -DPS5WL_DONATE_MIB=8192 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 -DPS5WL_DERIVE_RAM=0 $SRC $IN/ps5wl_donate.c -o "$T/adaptive8" $LIBS
     echo "== adaptive 8 GiB donation, BOOT 8000 MiB, 192 MiB PT reserve"; "$T/adaptive8"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = runtime ]; then
