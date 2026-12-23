@@ -31,7 +31,20 @@
 
 #define DEFAULTS { \
 	.donate_mib = PS5WL_DONATE_MIB, .boot_slack_mib = PS5WL_BOOT_RESERVE_MIB, \
-	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, \
+	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, .derive_ram = true, \
+}
+
+/* What stays outside both the guest and VRAM: page tables, stacks, VideoOut and the GPU server's large-block heap. */
+#ifndef PS5WL_HOST_RESERVE_MIB
+#define PS5WL_HOST_RESERVE_MIB 960u
+#endif
+
+unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib, unsigned configured_mib) {
+	const uint64_t taken = (uint64_t)(vram_mib + PS5WL_HOST_RESERVE_MIB) << 20;
+	uint64_t left = pool_bytes > taken ? (pool_bytes - taken) >> 30 : 0;
+	if (left > PS5WL_GUEST_RAM_MAX_GIB)
+		left = PS5WL_GUEST_RAM_MAX_GIB;
+	return left > configured_mib / 1024 ? (unsigned)left : configured_mib / 1024;
 }
 unsigned ps5wl_donated_mib, ps5wl_boot_mib;
 struct ps5wl_runtime_config ps5wl_runtime = DEFAULTS;
@@ -85,6 +98,13 @@ static int parse_setting(struct ps5wl_runtime_config *config, const char *key, c
 		int rc = parse_uint(value, 1, &n);
 		if (!rc)
 			config->adaptive = n != 0;
+		return rc;
+	}
+	if (!strcmp(key, "ram.derive")) {
+		unsigned n;
+		int rc = parse_uint(value, 1, &n);
+		if (!rc)
+			config->derive_ram = n != 0;
 		return rc;
 	}
 	if (!strcmp(key, "vram.mib")) {

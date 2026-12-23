@@ -34,7 +34,12 @@ int main(void) {
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
 	assert(ps5wl_runtime.donate_mib == 5120 && ps5wl_runtime.boot_slack_mib == 192);
 	assert(ps5wl_runtime.adaptive && ps5wl_runtime.vram_mib == 4096 && ps5wl_radv_vram_mib() == 6144);
-	assert(!ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
+	/* Guest RAM follows the VRAM setting: the console's 11712 MiB pool, 2 GiB of VRAM and the host reserve leave 8 GiB; a large VRAM setting never takes away what was configured. */
+	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 2048, 3072) == 8);
+	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 7680, 3072) == 3);
+	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 8192, 5120) == 5);
+	assert(ps5wl_guest_ram_gib(0, 2048, 4096) == 4);
+	assert(ps5wl_runtime.derive_ram && !ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
 
 	char file[] = "/tmp/ps5wl-session-XXXXXX";
 	int fd = mkstemp(file);

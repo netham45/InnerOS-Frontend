@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifndef PS5WL_DATA_ROOT
 #define PS5WL_DATA_ROOT "/data/ps5wl"
@@ -13,11 +14,17 @@ struct ps5wl_runtime_config {
 	unsigned donate_mib;
 	unsigned boot_slack_mib;
 	bool adaptive;
+	bool derive_ram; /* adaptive mode: the guest gets everything the VRAM setting and the host reserve leave (ram.derive) */
 	unsigned vram_mib; /* device-local target, not the RADV override */
 	unsigned log_wait_ms;
 	char socket_dir[PATH_MAX]; /* empty when using the platform defaults */
 	char result_path[PATH_MAX];
 };
+
+#define PS5WL_GUEST_RAM_MAX_GIB 12u
+
+/* The guest's RAM in whole GiB: the direct-memory pool less VRAM and the host reserve, never less than what was configured. */
+unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib, unsigned configured_mib);
 
 extern struct ps5wl_runtime_config ps5wl_runtime;
 /* Written by native startup, read only after joining the BOOT worker. */
