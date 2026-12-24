@@ -552,6 +552,9 @@ static void session_start_finished(void *data, int result) {
 	}
 	ps5wl_st_post_event(st, PS5WL_ST_EV_STARTED);
 	ps5wl_session_log_booted();
+	const int ready_rc = ps5wl_runtime_write_ready();
+	if (ready_rc)
+		wlr_log(WLR_ERROR, "could not tell the manager the guest booted (%s): %s", ps5wl_runtime.result_path, strerror(-ready_rc));
 	if (deferred_exit) {
 		wlr_log(WLR_ERROR, "guest session startup deadline reached; halting after BOOT worker returned");
 		ps5wl_st_quit_local(st, true);

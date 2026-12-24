@@ -54,6 +54,9 @@ extern char ps5wl_boot_error[512];
 int ps5wl_runtime_load(char *error, size_t error_size);
 void ps5wl_runtime_wait_for_log(void);
 
+/* The guest has booted: say so in the result file, where the manager waits for it (the log stream may drop lines).
+ * The session's result replaces it at the end.  0 or a negative errno. */
+int ps5wl_runtime_write_ready(void);
 struct ps5wl_session_result;
 int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 		unsigned donated_mib, unsigned boot_mib);

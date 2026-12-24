@@ -91,6 +91,20 @@ int main(void) {
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && !ps5wl_runtime.result_path[0]);
 	striped_config_write(file, 90);
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && strcmp(ps5wl_runtime.result_path, "/data/r.json") == 0);
+	/* The booted guest is announced in the result file, and the session's result replaces that. */
+	char result_path[] = "/tmp/ps5wl-result-XXXXXX", line[64 + PATH_MAX], text[256];
+	fd = mkstemp(result_path);
+	assert(fd >= 0 && close(fd) == 0);
+	snprintf(line, sizeof(line), "result.path=%s\n", result_path);
+	config_write(file, line);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_runtime_write_ready() == 0);
+	FILE *fp = fopen(result_path, "r");
+	assert(fp && fgets(text, sizeof(text), fp) && strcmp(text, "{\"ready\":true}\n") == 0 && fclose(fp) == 0);
+	const struct ps5wl_session_result result = { .reason = "shutdown", .clean = true };
+	assert(ps5wl_runtime_write_result(&result, 1, 2) == 0);
+	fp = fopen(result_path, "r");
+	assert(fp && fgets(text, sizeof(text), fp) && strstr(text, "{\"last_session\":{\"clean\":true") == text && !strstr(text, "ready") && fclose(fp) == 0);
+	assert(unlink(result_path) == 0);
 	config_write(file, "sock.dir=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
 	assert(ps5wl_runtime_load(error, sizeof(error)) == -ENAMETOOLONG);
 	assert(unlink(file) == 0);

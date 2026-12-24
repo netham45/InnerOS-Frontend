@@ -182,12 +182,11 @@ static int write_json_string(FILE *fp, const char *text) {
 	return fputc('"', fp) == EOF ? -1 : 0;
 }
 
-int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
-		unsigned donated_mib, unsigned boot_mib) {
+/* Replace the result file whole: the manager reads either the previous contents or these.  `body` writes them and returns 0 or a negative errno. */
+static int replace_result(int (*body)(FILE *fp, const void *arg), const void *arg) {
 	const char *path = ps5wl_runtime.result_path;
 	if (!*path)
 		return 0;
-	/* The manager can read either the previous result or this complete one. */
 	char temporary[PATH_MAX + sizeof(".XXXXXX")];
 	snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
 	int fd = mkstemp(temporary);
@@ -199,20 +198,7 @@ int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 		rc = -errno;
 		close(fd);
 	} else {
-		int boot_errno = 0;
-		const char *boot_error = "";
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-		boot_errno = ps5wl_boot_errno;
-		if (boot_errno)
-			boot_error = ps5wl_boot_error;
-#endif
-		if (fprintf(fp, "{\"last_session\":{\"clean\":%s,\"halt_errno\":%d,\"reason\":\"%s\","
-				"\"donated_mib\":%u,\"boot_mib\":%u,"
-				"\"boot_errno\":%d,\"boot_error\":",
-				result->clean ? "true" : "false", result->halt_errno, result->reason,
-				donated_mib, boot_mib, boot_errno) < 0 ||
-				write_json_string(fp, boot_error) < 0 || fputs("}}\n", fp) == EOF)
-			rc = -errno;
+		rc = body(fp, arg);
 		if (fclose(fp) < 0 && !rc)
 			rc = -errno;
 		if (!rc && rename(temporary, path) < 0)
@@ -221,4 +207,44 @@ int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 	if (rc)
 		unlink(temporary);
 	return rc;
+}
+
+static int ready_body(FILE *fp, const void *arg) {
+	(void)arg;
+	return fputs("{\"ready\":true}\n", fp) == EOF ? -errno : 0;
+}
+
+int ps5wl_runtime_write_ready(void) {
+	return replace_result(ready_body, NULL);
+}
+
+struct result_values {
+	const struct ps5wl_session_result *result;
+	unsigned donated_mib, boot_mib;
+};
+
+static int result_body(FILE *fp, const void *arg) {
+	const struct result_values *v = arg;
+	const struct ps5wl_session_result *result = v->result;
+	int boot_errno = 0;
+	const char *boot_error = "";
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	boot_errno = ps5wl_boot_errno;
+	if (boot_errno)
+		boot_error = ps5wl_boot_error;
+#endif
+	if (fprintf(fp, "{\"last_session\":{\"clean\":%s,\"halt_errno\":%d,\"reason\":\"%s\","
+			"\"donated_mib\":%u,\"boot_mib\":%u,"
+			"\"boot_errno\":%d,\"boot_error\":",
+			result->clean ? "true" : "false", result->halt_errno, result->reason,
+			v->donated_mib, v->boot_mib, boot_errno) < 0 ||
+			write_json_string(fp, boot_error) < 0 || fputs("}}\n", fp) == EOF)
+		return -errno;
+	return 0;
+}
+
+int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
+		unsigned donated_mib, unsigned boot_mib) {
+	const struct result_values values = { result, donated_mib, boot_mib };
+	return replace_result(result_body, &values);
 }
