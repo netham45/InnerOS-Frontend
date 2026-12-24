@@ -5478,6 +5478,11 @@ static bool virgl_scanout_candidate(const struct virgl_renderer_resource_create_
 }
 #endif
 
+static void virgl_arm_storage(void *map)
+{
+    gpud_guest_storage_begin(gpud_guest_map_va(map), gpud_guest_map_bytes(map));
+}
+
 /* RESOURCE_CREATE_GLOBAL, and CREATE_GLOBAL_STORAGE with `storage`: guest pages Zink binds as the texture's or buffer's memory
  * (ps5wl_storage_take).  On success the resource holds the storage; on failure the caller still does. */
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p, struct gpud_guest_map *storage)
@@ -5533,9 +5538,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p, struct 
     }
 #endif
     struct pipe_resource *pipe;
-    if (storage)
-        gpud_guest_storage_begin(gpud_guest_map_va(storage), gpud_guest_map_bytes(storage));
-    rc = virgl_renderer_prepare_resource(&args, prepare, &pipe);
+    rc = virgl_renderer_prepare_resource(&args, storage ? virgl_arm_storage : NULL, storage, prepare, &pipe);
     const bool storage_taken = storage && gpud_guest_storage_end();
 #ifdef PS5WL_PS5
     scanout_wanted_flag = false;
@@ -5593,6 +5596,12 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p, struct 
     return rc < 0 ? (uint32_t)-rc : (uint32_t)rc;
 }
 
+static void virgl_arm_probe(void *armed)
+{
+    *(bool *)armed = true;
+    gpud_guest_probe_begin();
+}
+
 /* SIZE_3D: the dedicated allocation the driver needs for this shape (bytes 0: it wants none, the guest creates without pages).  The
  * resource is created under a throwaway id with the probe armed (ps5wl_storage_probe) and destroyed again. */
 static uint32_t virgl_size_3d(const uint32_t *p, uint32_t out[3])
@@ -5612,13 +5621,14 @@ static uint32_t virgl_size_3d(const uint32_t *p, uint32_t out[3])
     /* the same scanout hint as the real creation (virgl_create_global): it changes the usage and the layout the driver asks for */
     scanout_wanted_flag = virgl_scanout_candidate(&args);
 #endif
-    gpud_guest_probe_begin();
-    int rc = virgl_renderer_prepare_resource(&args, NULL, &pipe);
-    uint64_t bytes, alignment;
-    gpud_guest_probe_end(&bytes, &alignment);   /* a driver that never asked for storage wants none: bytes 0, whether or not the throwaway resource could be made */
+    bool armed = false;
+    int rc = virgl_renderer_prepare_resource(&args, virgl_arm_probe, &armed, NULL, &pipe);
 #ifdef PS5WL_PS5
     scanout_wanted_flag = false;
 #endif
+    if (!armed) return rc < 0 ? (uint32_t)-rc : (uint32_t)rc;   /* no GL context: the shape was never asked, there is no answer to keep */
+    uint64_t bytes, alignment;
+    gpud_guest_probe_end(&bytes, &alignment);   /* a driver that never asked for storage wants none: bytes 0, whether or not the throwaway resource could be made */
     if (!rc) {
         virgl_begin();
         if (!virgl_renderer_publish_resource(id, pipe))
