@@ -53,6 +53,11 @@ struct gpud_guest_map *gpud_core_guest_blob(uint32_t res);
  * or the unmap failed: the pages must never be reused). */
 enum { GPUD_GUEST_RETIRE_DONE, GPUD_GUEST_RETIRE_PENDING, GPUD_GUEST_RETIRE_REFUSED };
 unsigned gpud_core_retire_blob(uint32_t res);
+/* What became of a mapping its user let go of (the caller observes it): DONE only once every GPU import of the pages let go too and they
+ * are unmapped.  gpud_guest_map_drop's 0 does not say that: a freed import holds the pages until the GPU passed the work before the free. */
+unsigned gpud_core_pages_released(const struct gpud_guest_map *map);
+/* Drops the caller's hold and waits, at most 2 s, until the pages are unmapped: 0, or EIO (they stay mapped: never reuse them). */
+int gpud_core_release_pages(struct gpud_guest_map *map);
 /* CONTEXT_CLOSING: the context's Vulkan devices go now; the connection stays for its UNREFs. */
 void gpud_core_context_closing(uint32_t ctx);
 /* No Venus context is open (GUEST_PAGES_RELEASE). */

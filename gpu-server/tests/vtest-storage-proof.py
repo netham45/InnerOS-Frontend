@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""The OWNER proof of an OpenGL texture on guest pages (CREATE_GLOBAL_STORAGE) comes only after every GPU import of the pages let go.
+
+usage: vtest-storage-proof.py path/to/gpud-host path/to/vulkan-layer-dir layer-name path/to/layer.so
+
+A desktop frees its screen-sized textures and makes new ones at a mode change.  The driver keeps a freed import until the GPU has passed
+everything submitted before the free, by any context (Mesa patch 0199), and gpud keeps the pages mapped and claimed until then.  A proof
+sent earlier gives the guest pages it hands out again at once, and gpud refuses the new texture (EINVAL: the page is still handed over).
+- a texture is freed while another context's copies run: OWNER is DONE only once its pages are unmapped;
+- the same pages are then accepted for a new texture, every time;
+- a connection that closes its context (CLOSE) proves no page early either.
+It needs a Zink that takes guest storage (Mesa patch 0198) and a Vulkan driver, or a layer over lavapipe, that reports host-pointer imports
+to gpud as the PS5's RADV does; exit 77 without them.
+"""
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+spec = importlib.util.spec_from_file_location('guest_pages', Path(__file__).with_name('vtest-guest-pages.py'))
+gp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gp)
+SUBMIT_CMD, ATTACH_GLOBAL, CREATE_GLOBAL, GET_STATUS = 6, 0x101, 0x102, 0x109
+PARAM_RETIRE_PROOF = 0x10A5
+OWNER, CLOSE, DONE, PENDING = 3, 4, 0, 1
+RESOURCE_COPY_REGION = 17
+MIB = 1 << 20
+W, H = 3840, 2160
+TEXTURE = [2, 67, 0xa, W, H, 1, 1, 0, 0, 0]    # PIPE_TEXTURE_2D, R8G8B8A8_UNORM, sampler view | render target
+ROUNDS = 40
+
+
+def main():
+    exe = Path(sys.argv[1]).resolve()
+    tmp = Path(tempfile.mkdtemp(prefix='vtest-storage-proof-', dir=os.environ.get('TMPDIR', '.')))
+    guest = tmp / 'guest-ram'
+    with open(guest, 'wb') as f:
+        f.truncate(2048 * MIB)
+    env = dict(os.environ, GPUD_GUEST_MEM=str(guest), PS5WL_GPUD_TEST_VIRGL='1', VK_ADD_LAYER_PATH=sys.argv[2],
+               VK_INSTANCE_LAYERS=sys.argv[3], PS5WL_VULKAN_LIBRARY=str(Path(sys.argv[4]).resolve()))
+    env.setdefault('EGL_PLATFORM', 'surfaceless')
+    env.setdefault('VK_DRIVER_FILES', '/usr/share/vulkan/icd.d/lvp_icd.json')
+    log = open(tmp / 'log', 'w+')
+    server = subprocess.Popen([str(exe), str(tmp / 'vtest'), str(tmp / 'render')], env=env, stderr=log)
+    try:
+        for _ in range(200):
+            if (tmp / 'vtest').exists():
+                break
+            if server.poll() is not None:
+                raise RuntimeError('gpud-host exited')
+            time.sleep(0.05)
+        pool = gp.Conn(tmp / 'vtest', 'pool')
+        pool.send(gp.SET_LIMITS, [1 << 30, 0, 1 << 30, 0])
+        assert pool.recv(gp.SET_LIMITS, 1) == (0,)
+        for i in range(4):
+            assert gp.run_chunks(pool, gp.POOL_GIVE, [i], gp.chunk_runs(i)) == [(0,)]
+        def context(name):
+            conn = gp.Conn(tmp / 'vtest', name, capset=2)
+            conn.send(gp.GET_PARAM, [PARAM_RETIRE_PROOF])
+            assert conn.recv(gp.GET_PARAM, 2)[0] == 1
+            conn.nonce = 0
+            return conn
+
+        anchor, busy = context('anchor'), context('busy')
+        # A new GL context makes small buffers of its own: ordinary textures first, so that neither the size probe nor a hand-over meets them.
+        for n, conn in enumerate((anchor, busy)):
+            conn.send(CREATE_GLOBAL, [1 + n] + TEXTURE)
+            assert conn.recv(CREATE_GLOBAL, 1) == (0,)
+        size = 0
+        for _ in range(8):
+            pool.send(gp.SIZE_3D, [0] + TEXTURE)
+            status, lo, hi, _ = pool.recv(gp.SIZE_3D, 4)
+            size = max(size, (lo | hi << 32) + 0xffff & ~0xffff)
+        if status or size < W * H * 4:
+            print('SKIP: this GL driver takes no guest storage', status, size)
+            return 77
+
+        def mapped():
+            pool.send(gp.PAGES_RELEASE)
+            _, low, high = pool.recv(gp.PAGES_RELEASE, 3)
+            return low | high << 32
+
+        def create(conn, ident, slot):
+            return gp.run_chunks(conn, gp.CREATE_STORAGE, [ident] + TEXTURE, [(768 * MIB + slot * 64 * MIB, size)])[-1][0]
+
+        def retire(conn, kind, ident, seconds=20):
+            """The final answer, and how long it was pending."""
+            conn.nonce += 1
+            start = time.monotonic()
+            while True:
+                conn.send(gp.RETIRE, [kind, ident, conn.nonce, 0])
+                answer = conn.recv(gp.RETIRE, 5)[0]
+                if answer != PENDING or time.monotonic() - start > seconds:
+                    return answer, time.monotonic() - start
+                time.sleep(0.001)
+
+        for ident, slot in ((11, 0), (12, 1)):
+            assert create(anchor, ident, slot) == 0
+            busy.send(ATTACH_GLOBAL, [ident])
+            assert busy.recv(ATTACH_GLOBAL, 1) == (0,)
+        copy = [RESOURCE_COPY_REGION | 13 << 16, 12, 0, 0, 0, 0, 11, 0, 0, 0, 0, W, H, 1]
+        base = mapped()
+        held = refused = 0
+        slowest = 0.0
+        for n in range(ROUNDS):
+            ident = 100 + n
+            status = create(anchor, ident, 2)
+            refused += status != 0
+            if status:
+                time.sleep(0.2)
+                continue
+            busy.send(SUBMIT_CMD, copy * 8)
+            busy.send(GET_STATUS)
+            assert busy.recv(GET_STATUS, 1) == (0,)
+            answer, seconds = retire(anchor, OWNER, ident)
+            assert answer == DONE, answer
+            slowest = max(slowest, seconds)
+            held += mapped() != base
+        gp.check('a proved texture is unmapped', held == 0, '%d of %d still mapped at DONE, slowest proof %.1f ms' % (held, ROUNDS, slowest * 1e3))
+        gp.check('its pages are accepted for the next texture', refused == 0, '%d of %d creates refused' % (refused, ROUNDS))
+
+        time.sleep(0.2)
+        closing = context('closing')
+        assert create(closing, 900, 3) == 0
+        busy.send(SUBMIT_CMD, copy * 8)
+        busy.send(GET_STATUS)
+        assert busy.recv(GET_STATUS, 1) == (0,)
+        answer, seconds = retire(closing, CLOSE, 0)
+        gp.check('a closed context\'s texture is unmapped at DONE', answer == DONE and mapped() == base, '%d after %.1f ms' % (answer, seconds * 1e3))
+    finally:
+        server.terminate()
+        try:
+            server.wait(10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+        if gp.failures or sys.exc_info()[0]:
+            log.seek(0)
+            print(log.read()[-3000:], file=sys.stderr)
+        shutil.rmtree(tmp)
+    if gp.failures:
+        print('FAILED:', ' '.join(gp.failures))
+        return 1
+    print('vtest-storage-proof: PASS')
+    return 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 5:
+        raise SystemExit(__doc__)
+    sys.exit(main())

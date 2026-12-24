@@ -613,6 +613,8 @@ struct client {
     struct {
         uint64_t nonce, serial, snap;      /* snap: virgl_work_seq when the request arrived (stream order: every earlier span has run) */
         uint32_t kind, id, status;
+        bool released;                     /* the references are dropped: only the pages below are waited for */
+        struct virgl_released_pages *pages;
     } virgl_retire;                    /* one active proof per ordered client stream */
     struct client *virgl_proof_next;
     bool virgl_proof_queued, virgl_proof_running;
@@ -963,6 +965,11 @@ struct virgl_parked_storage {
 };
 static pthread_mutex_t virgl_parked_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct virgl_parked_storage *virgl_parked;
+/* Guest storage a proof let go of (observed): the proof is DONE once all of it is unmapped. */
+struct virgl_released_pages {
+    struct gpud_guest_map *map;
+    struct virgl_released_pages *next;
+};
 #ifdef PS5WL_GPUD_SCANOUT_REG
 #define PS5WL_SCANOUT_DESC_WORDS 23u
 #define PS5WL_SCANOUT_MAX 4096u
@@ -1080,10 +1087,11 @@ static void *scanout_reap_main(void *unused)
                 retained = true;
             }
         } else if (image->dumb) {
-            /* The compositor's VkImage/VkMemory import of the window is gone
-             * (its ticket was the last reference). A failed unmap keeps the
-             * window and its guest-page view pinned: never free/return RAM. */
-            int rc = gpud_guest_map_drop(image->dumb_map);
+            /* The compositor freed its VkImage/VkMemory import of the window
+             * (its ticket was the last reference); the driver keeps it until
+             * the GPU passed the frames that read it. A window that stays
+             * mapped keeps its guest-page view pinned: never free/return RAM. */
+            int rc = gpud_core_release_pages(image->dumb_map);
             if (rc) {
                 ps5log("gpud dumb scanout unmap failed handle=%llu rc=%d; window retained",
                        (unsigned long long)image->handle, rc);
@@ -5650,7 +5658,8 @@ static uint32_t virgl_create_global_storage(struct client *c)
     if (status) return status;
     gpud_guest_map_set_gl(map);
     status = virgl_create_global(c, c->runs_args, map);
-    if (status && gpud_guest_map_drop(map)) status = EIO;
+    /* a failure tells the guest that its pages were not taken: only once the driver's import of a half-made resource let go of them */
+    if (status && gpud_core_release_pages(map)) status = EIO;
     return status;
 }
 
@@ -7073,8 +7082,34 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
         if (virgl_detach_backing(r, true) != 0)
             return VR_PROOF_REFUSED;    /* keep both the renderer ID and backing pinned */
     }
-    /* the work started before the proof request retired: a last reference unmaps the guest storage now */
+    /* The work started before the proof request retired: a last reference lets go of the guest storage now.  The pages are the guest's
+     * again only once the driver's import let go too (virgl_retire_pages).  A Venus blob's pages have a proof of their own (GUEST_BLOB). */
+    struct virgl_released_pages *pages = NULL;
+    if (storage && r->storage && !r->venus_guest) {
+        pages = malloc(sizeof(*pages));
+        if (!pages)
+            return VR_PROOF_PENDING;
+        pages->map = r->storage;
+        gpud_guest_map_observe(pages->map);
+        pages->next = c->virgl_retire.pages;
+        c->virgl_retire.pages = pages;
+    }
     return virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE, true) ? VR_PROOF_REFUSED : VR_PROOF_DONE;
+}
+
+/* The pages the proof's references held: DONE once every one is unmapped.  No lock held: the driver's reap unmaps them here. */
+static uint32_t virgl_retire_pages(struct client *c)
+{
+    while (c->virgl_retire.pages) {
+        struct virgl_released_pages *pages = c->virgl_retire.pages;
+        const unsigned status = gpud_core_pages_released(pages->map);
+        if (status != GPUD_GUEST_RETIRE_DONE)
+            return status == GPUD_GUEST_RETIRE_PENDING ? VR_PROOF_PENDING : VR_PROOF_REFUSED;
+        c->virgl_retire.pages = pages->next;
+        gpud_guest_map_unobserve(pages->map);
+        free(pages);
+    }
+    return VR_PROOF_DONE;
 }
 
 static uint32_t virgl_retire_step(struct client *c)
@@ -7176,7 +7211,7 @@ static void *virgl_proof_main(void *unused)
         pthread_mutex_unlock(&virgl_proof_lock);
 
         uint32_t status = VR_PROOF_PENDING;
-        if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
+        if (!c->virgl_retire.released && !pthread_mutex_trylock(&c->virgl_owner_lock)) {
             (void)virgl_renderer_thread_gl_prepare();     /* a host context from the pool, taken off the lock: a context's destroy binds one (vrend), and with one it can let the lock go for that */
             /* The retire step runs on the connection's own context, bound before the lock and released after it (the owner is idle: it holds nothing while we hold its lock); with none,
              * on this thread's own host context. */
@@ -7192,7 +7227,10 @@ static void *virgl_proof_main(void *unused)
             }
             virgl_renderer_thread_gl_release();
             pthread_mutex_unlock(&c->virgl_owner_lock);
+            c->virgl_retire.released = status == VR_PROOF_DONE;
         }
+        if (c->virgl_retire.released)
+            status = virgl_retire_pages(c);
 
         pthread_mutex_lock(&virgl_proof_lock);
         c->virgl_retire.status = status;
@@ -7289,6 +7327,7 @@ static bool virgl_retire_command(struct client *c, const uint32_t *p, uint32_t n
         c->virgl_retire.serial = 0;
         c->virgl_retire.snap = c->virgl_work_seq;
         c->virgl_retire.status = VR_PROOF_PENDING;
+        c->virgl_retire.released = false;
     }
     if (c->virgl_retire.status == VR_PROOF_PENDING && !c->virgl_proof_queued && !c->virgl_proof_running) {
         c->virgl_proof_next = NULL;
@@ -7358,8 +7397,10 @@ static uint32_t venus_blob_pages(struct client *c, const uint32_t *p, uint32_t n
     const uint32_t id = c->resources < RESOURCE_LIMIT ? gpud_core_new_resource_id() : 0;
     status = id ? (uint32_t)gpud_core_blob_pages(c->ctx, id, size, map, true) : ENOMEM;
     /* our hold goes: from here the render server's resource and the VkDeviceMemory importing it hold the pages */
-    if (gpud_guest_map_drop(map) && status) status = EIO;
-    if (status) {
+    if (!status) {
+        gpud_guest_map_drop(map);
+    } else {
+        if (gpud_core_release_pages(map)) status = EIO;
         free(o);
         return status;
     }
@@ -8687,6 +8728,12 @@ static void *client_main(void *opaque)
     payload_pool_free(&payload_pool);
 #ifdef PS5WL_GPUD
     virgl_proof_disown(c);
+    while (c->virgl_retire.pages) {                 /* a proof nobody reads any more */
+        struct virgl_released_pages *pages = c->virgl_retire.pages;
+        c->virgl_retire.pages = pages->next;
+        gpud_guest_map_unobserve(pages->map);
+        free(pages);
+    }
     size_t backing_live = 0, backing_total = 0;
     /* Exit census reads registry metadata, not EGL state. */
     if (c->virgl_ctx) {

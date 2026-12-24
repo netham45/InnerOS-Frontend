@@ -205,6 +205,31 @@ struct gpud_guest_map *gpud_core_guest_blob(uint32_t res)
     return map;
 }
 
+unsigned gpud_core_pages_released(const struct gpud_guest_map *map)
+{
+    if (gpud_guest_map_state(map) == GPUD_GUEST_MAPPED && reap_retired) reap_retired();
+    switch (gpud_guest_map_state(map)) {
+    case GPUD_GUEST_UNMAPPED: return GPUD_GUEST_RETIRE_DONE;
+    case GPUD_GUEST_UNMAP_FAILED: return GPUD_GUEST_RETIRE_REFUSED;
+    case GPUD_GUEST_MAPPED: break;
+    }
+    return GPUD_GUEST_RETIRE_PENDING;
+}
+
+int gpud_core_release_pages(struct gpud_guest_map *map)
+{
+    const struct timespec nap = {.tv_nsec = 1000000};
+    gpud_guest_map_observe(map);
+    (void)gpud_guest_map_drop(map);
+    unsigned status = gpud_core_pages_released(map);
+    for (unsigned ms = 0; status == GPUD_GUEST_RETIRE_PENDING && ms < 2000; ms++) {
+        nanosleep(&nap, NULL);
+        status = gpud_core_pages_released(map);
+    }
+    gpud_guest_map_unobserve(map);
+    return status == GPUD_GUEST_RETIRE_DONE ? 0 : EIO;
+}
+
 unsigned gpud_core_retire_blob(uint32_t res)
 {
     pthread_mutex_lock(&guest_blob_lock);
@@ -212,11 +237,7 @@ unsigned gpud_core_retire_blob(uint32_t res)
     while ((b = *p) && b->id != res) p = &b->next;
     unsigned status = GPUD_GUEST_RETIRE_REFUSED;
     if (b) {
-        switch (gpud_guest_map_state(b->map)) {
-        case GPUD_GUEST_UNMAPPED: status = GPUD_GUEST_RETIRE_DONE; break;
-        case GPUD_GUEST_UNMAP_FAILED: status = GPUD_GUEST_RETIRE_REFUSED; break;
-        case GPUD_GUEST_MAPPED: status = GPUD_GUEST_RETIRE_PENDING; break;
-        }
+        status = gpud_core_pages_released(b->map);
         if (status == GPUD_GUEST_RETIRE_PENDING) b = NULL;
         else *p = b->next;   /* reported once */
     }
@@ -225,7 +246,6 @@ unsigned gpud_core_retire_blob(uint32_t res)
         gpud_guest_map_unobserve(b->map);
         free(b);
     }
-    if (status == GPUD_GUEST_RETIRE_PENDING && reap_retired) reap_retired();
     return status;
 }
 
@@ -1183,9 +1203,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     void (*radv_set_sink)(ps5pf_rec_fn) = ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
     if (radv_set_sink) radv_set_sink(radv_pf ? ps5pf_rec : NULL);
 #endif
-#ifdef PS5WL_PS5
     reap_retired = ps5wl_vulkan_symbol("ps5wl_radv_reap_retired");
-#endif
     if (!render_server_start()) {
         while (render_server_stop(1000)) {
             gpud_note("venus start failed: render worker still alive; retaining owner and retrying cleanup");

@@ -847,11 +847,15 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   host-pointer BO it creates and its retirement (`ps5wl_host_pointer_imported` / `_retired`), and each holds the mapping in between; a lost
   queue never retires, so its pages are never proved free.  The core proves a Venus blob by id on any connection (RESOURCE_RETIRE kind 6
   GUEST_BLOB; no time limit while its context lives); CONTEXT_CLOSING (0x128) drops a closing context's devices first.  OpenGL storage
-  goes once its native work is proven done.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
+  is proved by OWNER (or CLOSE), a 2D scanout's window by DUMB: like GUEST_BLOB they are DONE only once the pages are unmapped, not when
+  gpud lets go of them.  A create that fails answers only then too.  An earlier answer lets the guest hand the pages out again while they
+  are still claimed, and the next create on them is refused.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).
-- **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`.
+- **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
+  `tests/vtest-storage-proof.py` (by hand: it needs the patched Zink and a Vulkan layer that reports imports as RADV does, the test bed's
+  `testbed/layer` in lkl-freebsd).
 
 ## PS5 in-place virgl backing (no staging)
 
