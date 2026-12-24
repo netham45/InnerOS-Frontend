@@ -2577,12 +2577,18 @@ static void stop_gpu_daemon_locked(void) {
 			gpud_started = false;
 			return;
 		}
-		if (retries++ == 0 || retries % 10 == 0) {
-			ps5log("gpud drain still refused after %u attempt(s): parking compositor with donor RAM owned; no HALT, RAM_RETURN, GPU/VideoOut teardown or native exit", retries);
+		if (retries++ == 0) {
+			ps5log("gpud drain refused; retrying with GPU/VideoOut mappings kept");
 			ps5log_flush_wait(250);
 		}
-		/* Neither a failed drain nor a watchdog deadline is evidence that
-		 * device DMA stopped. Retry slowly, but never hand its pages to Sony. */
+		/* A failed drain is no evidence that device DMA stopped, so nothing is
+		 * released here. The process's exit does it, as for any app that is
+		 * killed: the kernel stops its GPU work before its memory is freed. */
+		if (retries == 10) {
+			ps5log("gpud drain refused %u times: ending the process", retries);
+			ps5log_flush_wait(250);
+			ps5_process_exit(1);
+		}
 		ps5_safety_grace(45000);
 		const struct timespec pause = {.tv_sec = 1};
 		nanosleep(&pause, NULL);
@@ -2834,6 +2840,7 @@ static void st_stop_services(void *data) {
 
 static void st_exit_process(void *data, int status) {
 	(void)data;
+	write_session_result();
 #ifdef PS5WL_PS5
 	ps5log("session thread: ending the process status=%d", status);
 	ps5log_flush_wait(250);

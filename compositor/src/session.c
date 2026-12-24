@@ -2,7 +2,11 @@
  * COMPLETES = ends by itself once the core's HALT returns 0. BOUNDED+LOGGED = ends or escalates
  * after a fixed bound and says so in the log. RETAINED BY DESIGN = refuses (or waits) until HALT 0 on
  * purpose: guest pages are still mapped by gpud or owned by the core, releasing them is memory
- * corruption and process_exit is never a safe recovery. Every retry is logged, never silent.
+ * corruption. Every retry is logged, never silent.
+ *
+ * HALT has one last resort: after 20 s of refusals config.halt_stuck ends the process. The core's
+ * process_exit handler then runs the same HALT until it is complete, before the kernel frees the
+ * guest's memory. gpud's threads are gone by then, so that HALT needs no answer from gpud.
  *
  *  1. ps5_safety_wait_boot_halt (backend/ps5/safety.c, called by ps5_halt and ps5_safety_phase_end):
  *     waits with no bound while boot_abort_state == 1, i.e. while the BOOT watchdog's own HALT loop
@@ -13,13 +17,12 @@
  *     -EBUSY after logging "HALT budget exhausted after n attempts". The core's log ring is drained
  *     (ps5wl_session_halt_drain) before the first attempt, after every failed attempt and when the
  *     budget ends, so the core's own "teardown refused" lines reach the log. BOUNDED+LOGGED per
- *     round; teardown() then retains ownership and the round repeats (3 and 7): RETAINED BY DESIGN
- *     until HALT 0, logged as "HALT refused n=.. after .. s" on the first round, every 10th round,
- *     and once as "HALT STUCK after 120 s".
+ *     round; teardown() then retains ownership and the round repeats (3 and 7) until HALT 0 or, after
+ *     20 s, halt_stuck. Logged as "HALT refused n=.. after .. s" on the first round, every 10th round,
+ *     and once as "HALT STUCK after 20 s".
  *  3. Non-retryable HALT rc (anything but 0, -EBUSY, -ETIMEDOUT): ps5_halt returns it at once.
- *     teardown() treats every rc < 0 as a refusal under PS5WL_PS5 (no RAM_RETURN, DETACH or
- *     process_exit with live guest pages); each refusal logs its rc class. RETAINED BY DESIGN,
- *     same retry and counters as 2.
+ *     teardown() treats every rc < 0 as a refusal under PS5WL_PS5 (no RAM_RETURN or DETACH with live
+ *     guest pages); each refusal logs its rc class. Same retry, counters and last resort as 2.
  *  5. ram_return -EBUSY (ps5_ram_return -> ps5wl_donation_return): the core still owns the RAM, so
  *     the donation stays retained; teardown() logs "RAM_RETURN failed" and finishes with errors
  *     (the session is done, there is no retry because HALT already succeeded). The RAM is reclaimed
@@ -31,11 +34,11 @@
  *     worker may still touch the core. BOUNDED+LOGGED, no retry.
  *  7. ps5wl_session_destroy retry loop (display loop already gone, so no timer): while teardown()
  *     returns -EBUSY it sleeps 1 s and tries again, re-arming the safety grace each time. Same as
- *     finish()'s 1 s re-arm timer in the live loop. RETAINED BY DESIGN until HALT 0 (COMPLETES then).
+ *     finish()'s 1 s re-arm timer in the live loop, with the same last resort (COMPLETES at HALT 0).
  *  8. stop_gpu_daemon (ps5wl.c), after teardown() finished the session: ps5wl_gpud_stop(5000)
- *     answering -EBUSY or a drain error, or a failed Venus pool release, logs its reason and calls
+ *     answering -EBUSY or a drain error is retried every second; after ten attempts it calls
  *     ps5_process_exit(1) so the native app exit reclaims what gpud still maps. BOUNDED+LOGGED
- *     (5 s drain). The core is already HALTed and its RAMMAP windows revoked, so this exit revokes
+ *     (about 60 s). The core is already HALTed and its RAMMAP windows revoked, so this exit revokes
  *     nothing under a running guest.
  */
 #include "session.h"
@@ -50,14 +53,12 @@
 #include <wlr/util/log.h>
 
 #ifdef PS5WL_PS5
-/* A refused RAMMAP quiesce keeps live guest pages mapped in gpud. The
- * compositor must retry HALT rather than forcing process_exit to revoke
- * mappings underneath still-running GPU workers. */
 extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 /* Test seams (weak symbols like ps5_safety_grace; production defines neither): the clock of the refusal
  * counters (default CLOCK_MONOTONIC) and the delay between refused HALT rounds (default 1000 ms). */
 extern uint64_t ps5wl_session_halt_clock_ms(void) __attribute__((weak));
 extern unsigned ps5wl_session_halt_retry_ms(void) __attribute__((weak));
+#define HALT_STUCK_S 20u
 static unsigned halt_retry_ms(void) {
 	return ps5wl_session_halt_retry_ms != NULL ? ps5wl_session_halt_retry_ms() : 1000;
 }
@@ -139,7 +140,8 @@ static uint64_t halt_clock_ms(void) {
 /* One refused HALT round (ps5_halt returned rc < 0: its 12 s budget ended with -EBUSY, or the core
  * answered something other than EBUSY/ETIMEDOUT and ps5_halt gave up at once). Every such rc is a
  * refusal: guest pages stay owned and the next round retries. Log the first round, every 10th, and
- * once when the core has refused for 120 s, so a stuck teardown names itself instead of looping silently. */
+ * once when the core has refused for 20 s, where halt_stuck ends the process: the wait for HALT moves
+ * into the core's process_exit handler, which does not depend on gpud. */
 static void halt_refused(struct ps5wl_session *s, int rc) {
 	const uint64_t now = halt_clock_ms();
 	if (s->halt_refusals++ == 0)
@@ -148,9 +150,14 @@ static void halt_refused(struct ps5wl_session *s, int rc) {
 	if (s->halt_refusals == 1 || s->halt_refusals % 10 == 0)
 		wlr_log(WLR_ERROR, "session: HALT refused n=%u after %u s rc=%d (%s)", s->halt_refusals, seconds, rc,
 			rc == -EBUSY || rc == -ETIMEDOUT ? "retryable: budget exhausted" : "non-retryable rc from the core, still a refusal");
-	if (!s->halt_stuck_logged && seconds >= 120) {
+	if (!s->halt_stuck_logged && seconds >= HALT_STUCK_S) {
 		s->halt_stuck_logged = true;
-		wlr_log(WLR_ERROR, "session: HALT STUCK after 120 s: the core still refuses (see the core: teardown refused lines above); retaining ownership");
+		wlr_log(WLR_ERROR, "session: HALT STUCK after %u s: the core still refuses (see the core: teardown refused lines above); %s", HALT_STUCK_S,
+			s->config.halt_stuck != NULL ? "ending the process, its exit handler finishes the HALT" : "retaining ownership");
+		if (s->config.halt_stuck != NULL) {
+			publish_result(s, false);
+			s->config.halt_stuck(s->config.state_data);
+		}
 	}
 }
 
@@ -171,7 +178,7 @@ static int teardown(struct ps5wl_session *s) {
 			wlr_log(WLR_ERROR, "session: HALT failed rc=%d", rc);
 #ifdef PS5WL_PS5
 			halt_refused(s, rc);
-			wlr_log(WLR_ERROR, "session: refusing RAM_RETURN/DETACH/process-exit with live guest pages; retaining ownership for a later HALT");
+			wlr_log(WLR_ERROR, "session: refusing RAM_RETURN/DETACH with live guest pages; retaining ownership for a later HALT");
 			return -EBUSY;
 #else
 			/* Non-native sessions keep their existing best-effort cleanup. */

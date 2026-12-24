@@ -1,5 +1,5 @@
 /* PS5 HALT refusal must keep the guest pages and donation owned until a
- * subsequent HALT succeeds; process_exit is never a safe recovery path. */
+ * subsequent HALT succeeds; after 20 s halt_stuck ends the process. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -103,7 +103,7 @@ static int check_case(struct wl_event_loop *loop, int halt_rc, bool destroy_duri
 	return 0;
 }
 
-/* HALT refused 24 rounds, each 6 s later: the first round, every 10th and one STUCK line at 120 s are
+/* HALT refused 24 rounds, each 6 s later: the first round, every 10th and one STUCK line at 20 s are
  * logged (never every round); then HALT 0 completes. No RAM_RETURN/DETACH/process_exit in between. */
 static int counters_case(struct wl_event_loop *loop) {
 	struct ps5wl_session_ops ops = {
@@ -131,13 +131,49 @@ static int counters_case(struct wl_event_loop *loop) {
 	if (count_log("session: HALT refused n=10 after 54 s rc=-16") != 1) return 4;
 	if (count_log("session: HALT refused n=20 after 114 s rc=-16") != 1) return 5;
 	if (count_log("session: HALT refused n=") != 3) return 6; /* rounds 2-9 and 11-19 are silent */
-	if (count_log("session: HALT STUCK after 120 s: the core still refuses (see the core: teardown refused lines above); retaining ownership") != 1) return 7;
+	if (count_log("session: HALT STUCK after 20 s: the core still refuses (see the core: teardown refused lines above); retaining ownership") != 1) return 7;
 	if (count_log("session: HALT succeeded after 24 refused rounds (") != 1) return 8;
 	return 0;
 }
 
+/* A core that never stops refusing: halt_stuck runs once, 20 s after the first refusal, with the failed result already published and nothing released. */
+static int stuck_calls, stuck_halts, stuck_released;
+static struct ps5wl_session_result stuck_result;
+static bool stuck_published;
+static void on_stuck(void *data) {
+	(void)data;
+	stuck_calls++;
+	stuck_halts = halt_calls;
+	stuck_released = returned_ram + detached;
+	stuck_published = !stuck_result.clean && stuck_result.halt_errno == EBUSY;
+}
+static int stuck_case(struct wl_event_loop *loop) {
+	struct ps5wl_session_ops ops = {
+		.attach = attach, .donate_ram = donate, .boot = boot,
+		.guest_state = guest_state, .halt = halt_core,
+		.ram_return = return_ram, .detach = detach,
+	};
+	struct ps5wl_session_config config = {.poll_ms = 10, .halt_timeout_ms = 30, .result = &stuck_result, .halt_stuck = on_stuck};
+	struct ps5wl_session *session = ps5wl_session_create(loop, &ops, &config, finished, NULL);
+	if (!session || ps5wl_session_start(session) != 0) return 1;
+	done_count = halt_calls = returned_ram = detached = 0;
+	refusals = 8;           /* the real hook does not return; here the session goes on, to be freed */
+	refuse_errno = -EBUSY;
+	stuck_result.clean = true;
+	fake_ms = 1000000;
+	fake_clock_step = 6000;
+	fake_retry_ms = 1;
+	ps5wl_session_quit(session, true);
+	ps5wl_session_destroy(session);
+	fake_clock_step = 0;
+	fake_retry_ms = 0;
+	if (stuck_calls != 1 || stuck_halts != 5) return 2;
+	if (stuck_released != 0 || !stuck_published) return 3;
+	return 0;
+}
+
 /* A non-retryable rc (not EBUSY/ETIMEDOUT) is a refusal too, and its class is logged; a short run
- * (<10 rounds, <120 s) logs the first round only and never STUCK. */
+ * (<10 rounds, <20 s) logs the first round only and never STUCK. */
 static int class_case(struct wl_event_loop *loop) {
 	struct ps5wl_session_ops ops = {
 		.attach = attach, .donate_ram = donate, .boot = boot,
@@ -182,6 +218,11 @@ int main(void) {
 	if (rc) {
 		fprintf(stderr, "refusal counters check=%d\nlog:\n%s", rc, logbuf);
 		return 10 + rc;
+	}
+	rc = stuck_case(loop);
+	if (rc) {
+		fprintf(stderr, "stuck HALT check=%d\n", rc);
+		return 50 + rc;
 	}
 	rc = class_case(loop);
 	if (rc) {

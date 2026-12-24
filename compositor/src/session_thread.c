@@ -356,6 +356,14 @@ static void state_changed_cb(void *data, int state) {
 	ps5wl_st_post_event(data, PS5WL_ST_EV_STATE);
 }
 
+/* The core refused HALT for too long (on this thread): leave through the process's exit. */
+static void halt_stuck_cb(void *data) {
+	struct ps5wl_st *st = data;
+
+	if (st->ops.exit_process != NULL)
+		st->ops.exit_process(st->ops.data, 1);
+}
+
 struct ps5wl_st *ps5wl_st_create(const struct ps5wl_st_ops *ops, const struct ps5wl_session_ops *session_ops,
 		const struct ps5wl_session_config *session_config) {
 	struct ps5wl_st *st = calloc(1, sizeof(*st));
@@ -387,6 +395,7 @@ struct ps5wl_st *ps5wl_st_create(const struct ps5wl_st_ops *ops, const struct ps
 		struct ps5wl_session_config config = session_config != NULL ? *session_config : (struct ps5wl_session_config){0};
 		config.state_mirror = &st->state_mirror;
 		config.state_changed = state_changed_cb;
+		config.halt_stuck = halt_stuck_cb;
 		config.state_data = st;
 		st->session = ps5wl_session_create(st->loop, session_ops, &config, session_done_cb, st);
 		if (st->session == NULL)

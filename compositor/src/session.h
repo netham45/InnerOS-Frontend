@@ -61,6 +61,7 @@ struct ps5wl_session_config {
 	struct ps5wl_session_result *result; /* optional, filled after teardown */
 	atomic_int *state_mirror;           /* optional: every state change is stored here too, for threads that must outlive the session */
 	void (*state_changed)(void *data, int state); /* optional: called on the session's thread after every state change (enum ps5wl_session_state) */
+	void (*halt_stuck)(void *data);     /* optional, PS5: HALT was refused for 20 s. Ends the process (does not return on the console); its process_exit handler finishes the HALT */
 	void *state_data;
 };
 

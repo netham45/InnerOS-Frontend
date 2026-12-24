@@ -44,7 +44,7 @@ struct ps5wl_st_ops {
 	void (*signal_received)(void *data, int signo);
 	bool (*gpu_queue_lost)(void *data);
 	void (*gpu_last_resort)(void *data);                    /* the guest did not stop after Force off on a lost GPU */
-	void (*exit_process)(void *data, int status); /* W did not answer a terminate request */
+	void (*exit_process)(void *data, int status); /* W did not answer a terminate request, or the core refused HALT for too long */
 	unsigned wlroots_ack_ms;                                /* 0: never force the exit */
 	unsigned gpu_shutdown_ms, gpu_force_ms;                 /* the stages of the bounded exit after a GPU loss */
 	bool quit_hangs;                                        /* host tests: a quit that never completes */
