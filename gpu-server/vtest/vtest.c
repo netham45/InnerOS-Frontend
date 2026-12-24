@@ -7427,9 +7427,17 @@ static bool guest_pool_subscription(struct client *c)
     if (!reply(c, VCMD_POOL_SUBSCRIBE, &wanted, 1)) return false;
     for (;;) {
         bool settled;
+#ifdef PS5WL_PS5
+        /* The wait lasts the whole session: the worker is idle in it, not inside a request (the stall watcher). A reply that does not
+         * return is inside one. */
+        gpud_worker_phase(c, GPUD_WORKER_POLL, VCMD_POOL_SUBSCRIBE);
+#endif
         const uint32_t now = gpud_guest_pool_wait_wanted(wanted, 250, &settled);
         if (now != wanted || !settled) {
             wanted = now;
+#ifdef PS5WL_PS5
+            gpud_worker_phase(c, GPUD_WORKER_COMMAND, VCMD_POOL_SUBSCRIBE);
+#endif
             if (!reply(c, VCMD_POOL_SUBSCRIBE, &wanted, 1)) return false;
         }
         struct pollfd pfd = {c->fd, POLLIN, 0};
