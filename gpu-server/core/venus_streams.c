@@ -183,6 +183,13 @@ static void *worker_main(void *arg)
         }
         const uint64_t busy = run ? now_ns() - begin : 0;
         if (run) venus_place_tally_note(&w->tally, venus_place_aux()); /* where the job ended */
+        /* A slot keeps a buffer up to VENUS_STREAMS_KEEP_BYTES for its next job; a larger one goes back now (64 slots each kept the largest they
+         * ever got).  The slot is still in [head_seq, tail_seq): the producer does not touch it until finish_locked. */
+        if (j->cap > VENUS_STREAMS_KEEP_BYTES) {
+            free(j->buf);
+            j->buf = NULL;
+            j->cap = 0;
+        }
         pthread_mutex_lock(&q->lock);
         q->stats.busy_ns += busy;
         if (!run) q->stats.aborted++;

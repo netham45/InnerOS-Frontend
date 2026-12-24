@@ -1,10 +1,24 @@
-Mesa 0195: a scanout image's memory is 2 MiB aligned and sized.
+Mesa 0195: a scanout image's memory is 2 MiB aligned and sized, on a device that has such memory to give.
 
 The compositor now gives a fullscreen guest scanout image (0014) to VideoOut itself instead of compositing it, so its memory has to be what the compositor's own
 registered scanout buffers are: 2 MiB aligned, rounded to 2 MiB (32 MiB at 2160p; the 64KB_R_X image alone is 33423360 bytes).
+Only a device that can give one piece of direct memory does this (radv_ps5_winsys_contiguous: the compositor's). The GPU server's devices take everything from
+its arena of guest RAM: their screen buffers are guest RAM the guest gave in one piece (imported) or not one piece at all, and the arena never rounds a small
+image (a 111x1 texture) up to 2 MiB.
+
+diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
+index 57eb34b..3435151 100644
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
-@@ -217,6 +217,7 @@
+@@ -20,6 +20,7 @@
+ #include "vk_log.h"
+ #ifdef RADV_PS5
+ #include "util/u_atomic.h"
++#include "winsys/ps5/radv_ps5_winsys_public.h"
+ #endif
+ 
+ static void
+@@ -223,6 +224,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
        uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
  #endif
        uint32_t heap_index;
@@ -12,15 +26,16 @@ registered scanout buffers are: 2 MiB aligned, rounded to 2 MiB (32 MiB at 2160p
  
        heap_index = pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].heapIndex;
        domain = pdev->memory_domains[pAllocateInfo->memoryTypeIndex];
-@@ -245,9 +246,13 @@
+@@ -243,9 +245,14 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
        }
  
  #ifdef RADV_PS5
 -      /* The compositor's scanout alias consumes a single physical address. */
 -      if (mem->image && mem->image->vk.wsi_legacy_scanout)
 +      /* The compositor's scanout alias consumes a single physical address, and VideoOut is given that memory itself (direct scanout): 2 MiB aligned and sized, as
-+       * the compositor's own scanout buffers are. */
-+      if (mem->image && mem->image->vk.wsi_legacy_scanout) {
++       * the compositor's own scanout buffers are. Only a device that has such memory to give rounds a screen buffer up for it: the GPU server's
++       * screen buffers are guest RAM the guest gave in one piece (an import) or not at all, and its arena never rounds a small image to 2 MiB. */
++      if (mem->image && mem->image->vk.wsi_legacy_scanout && radv_ps5_winsys_contiguous(device->ws)) {
           flags |= RADEON_FLAG_PS5_CONTIGUOUS;
 +         alloc_size = align64(alloc_size, 2u * 1024 * 1024);
 +         alignment = MAX2(alignment, 2u * 1024 * 1024);
@@ -28,7 +43,7 @@ registered scanout buffers are: 2 MiB aligned, rounded to 2 MiB (32 MiB at 2160p
  #endif
  
        if (flags_info && flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
-@@ -285,7 +290,7 @@
+@@ -283,7 +290,7 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
           mtx_unlock(&device->overallocation_mutex);
        }
  
@@ -37,3 +52,38 @@ registered scanout buffers are: 2 MiB aligned, rounded to 2 MiB (32 MiB at 2160p
                                replay_address, is_internal, &mem->bo);
  
        if (result != VK_SUCCESS) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 2173666..e05747c 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -997,6 +997,17 @@ radv_ps5_describe_gpu(struct radeon_info *info, bool compiler_compat_mode)
+    info->se_tile_repeat = 32 * info->max_se;
+ }
+ 
++bool
++radv_ps5_winsys_contiguous(const struct radeon_winsys *winsys)
++{
++#ifdef __PROSPERO__
++   return !((const struct radv_ps5_winsys *)winsys)->arena;
++#else
++   (void)winsys;
++   return true;
++#endif
++}
++
+ VkResult
+ radv_ps5_winsys_query_info(uint64_t debug_flags, struct radeon_winsys_info *info)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+index 9020c11..80dfd63 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -30,4 +30,8 @@ VkResult radv_ps5_winsys_query_info(uint64_t debug_flags, struct radeon_winsys_i
+ VkResult radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uint64_t perftest_flags,
+                                 struct radeon_winsys **winsys);
+ 
++/* Whether the device can give a buffer one piece of direct memory (RADEON_FLAG_PS5_CONTIGUOUS): the compositor's can; the GPU server's
++ * take everything from its arena of guest RAM, where a screen buffer is one piece only when the guest gave it one. */
++bool radv_ps5_winsys_contiguous(const struct radeon_winsys *winsys);
++
+ #endif /* RADV_PS5_WINSYS_PUBLIC_H */

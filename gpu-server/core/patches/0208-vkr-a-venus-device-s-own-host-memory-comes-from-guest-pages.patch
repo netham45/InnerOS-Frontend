@@ -1,0 +1,123 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a Venus device's own host memory comes from guest pages
+
+Once the guest set its limits (SET_LIMITS, sent after its first pool chunks), vkCreateDevice gets VkAllocationCallbacks (gpud_guest_host_alloc): every block of 64 KiB or more the driver allocates for
+the device (command-stream chunks, descriptor pools, shader code, pipelines) comes from the arena over the guest's pool chunks, charged to the
+guest while the game holds it, as a native process holds its driver objects in its own memory; smaller blocks come from the heap.  A large
+block the arena cannot give fails with VK_ERROR_OUT_OF_HOST_MEMORY to that game, never from the process heap.  The device is destroyed with
+the same callbacks.  The ring's stream workers and the context's pipeline workers are the client's own threads too: their arena
+requests (these blocks, RADV's command-stream chunks) may wait for the guest's chunks as the ring thread's do.
+---
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 01efe2d..c018998 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -143,6 +143,33 @@ vkr_log_device_create(const struct vkr_context *ctx,
+    vkr_ps5_log("venus device ctx=%u host offers (pipeline related):%s; guest enabled pipeline_binary=%s", ctx->ctx_id, offered, binary ? "yes" : "no");
+ }
+ 
++/* ps5wl: with guest pages a Venus device's own host memory follows the game too: the driver's objects of 64 KiB or more (command-stream chunks,
++ * descriptor pools, shader code) come from the arena over the guest's pool chunks, smaller ones from the heap (gpud_guest_host_alloc).  A large
++ * block the arena cannot give fails with VK_ERROR_OUT_OF_HOST_MEMORY to that game, never from the process heap. */
++static void *VKAPI_PTR
++vkr_device_host_alloc(UNUSED void *user, size_t size, size_t align, UNUSED VkSystemAllocationScope scope)
++{
++   return gpud_guest_host_alloc(size, align);
++}
++
++static void *VKAPI_PTR
++vkr_device_host_realloc(UNUSED void *user, void *orig, size_t size, size_t align, UNUSED VkSystemAllocationScope scope)
++{
++   return gpud_guest_host_realloc(orig, size, align);
++}
++
++static void VKAPI_PTR
++vkr_device_host_free(UNUSED void *user, void *ptr)
++{
++   gpud_guest_host_free(ptr);
++}
++
++static const VkAllocationCallbacks vkr_device_host_memory = {
++   .pfnAllocation = vkr_device_host_alloc,
++   .pfnReallocation = vkr_device_host_realloc,
++   .pfnFree = vkr_device_host_free,
++};
++
+ static void
+ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateDevice *args)
+@@ -251,7 +278,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    vn_replace_vkCreateDevice_args_handle(args);
+    /* the device's own allocations come from the arena over the guest's pool chunks (ps5wl_arena_device) */
+    gpud_guest_device_scope(true);
+-   args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
++   dev->allocator = gpud_guest_limits(NULL, NULL) ? &vkr_device_host_memory : NULL;   /* the guest gave its limits (and its pool chunks first) */
++   args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, dev->allocator,
+                                 &dev->base.handle.device);
+    gpud_guest_device_scope(false);
+    if (args->ret != VK_SUCCESS) {
+@@ -277,7 +305,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    dev->host_pointer_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+       vk->GetDeviceProcAddr(dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
+    if (!dev->host_pointer_properties) {
+-      dev->proc_table.DestroyDevice(dev->base.handle.device, NULL);
++      dev->proc_table.DestroyDevice(dev->base.handle.device, dev->allocator);
+       args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
+       free(exts);
+       free(dev);
+@@ -290,7 +318,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                                         args->pCreateInfo->pQueueCreateInfos);
+    if (args->ret != VK_SUCCESS) {
+       struct vn_device_proc_table *vk = &dev->proc_table;
+-      vk->DestroyDevice(dev->base.handle.device, NULL);
++      vk->DestroyDevice(dev->base.handle.device, dev->allocator);
+       free(dev);
+       return;
+    }
+@@ -464,7 +492,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+    if (destroy_vk || ctx->on_worker_thread)
+-      vk->DestroyDevice(device, NULL);
++      vk->DestroyDevice(device, dev->allocator);
+ 
+    list_del(&dev->base.track_head);
+ 
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 8778690..319d74e 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -19,8 +19,8 @@ struct vkr_device {
+ 
+    struct vn_device_proc_table proc_table;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties;
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-#endif
++   /* ps5wl: the device's own host memory (NULL: the driver's default) */
++   const VkAllocationCallbacks *allocator;
+ 
+    struct list_head queues;
+ 
+--- a/src/venus/vkr_streams.c
++++ b/src/venus/vkr_streams.c
+@@ -483,6 +483,9 @@
+       char name[16];
+       snprintf(name, sizeof(name), "vkr-stream-%u", index);
+       u_thread_setname(name);
++      /* ps5wl: a worker of this ring only, so the client's own thread: the arena blocks it records into (command-stream chunks) and the
++       * device's own blocks may wait for the guest's chunks, as on the ring thread; for the thread's life */
++      gpud_guest_arena_wait_scope(true);
+       w->named = true;
+    }
+ 
+--- a/src/venus/vkr_pipeline_jobs.c
++++ b/src/venus/vkr_pipeline_jobs.c
+@@ -81,6 +81,8 @@
+ 
+    snprintf(name, sizeof(name), "vkr-pipe-%u", ctx->ctx_id);
+    u_thread_setname(name);
++   /* ps5wl: a worker of this context only: the device's own blocks a pipeline needs may wait for the guest's chunks */
++   gpud_guest_arena_wait_scope(true);
+ 
+    mtx_lock(&p->mtx);
+    for (;;) {

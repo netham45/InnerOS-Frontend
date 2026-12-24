@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,6 +35,36 @@ void *__real_memalign(size_t a, size_t n)
 	return p;
 }
 size_t __real_malloc_usable_size(void *p) { return SDK(malloc_usable_size(p)); }
+
+/* The slab's spans from the "SDK allocator" here (the console takes them from the page heaps): the counts of SDK calls are the counts of span calls. */
+static void *sdk_span_alloc(size_t bytes) { return __real_memalign(bytes, bytes); }
+static const struct ps5wl_slab_spans sdk_spans = { sdk_span_alloc, __real_free };
+
+/* The router's page heaps (on the console the direct budget, then flexible memory): an mmap backend, 256 MiB of direct; the router never asks the SDK
+ * allocator for a block. */
+static int pg_reserve(size_t len, void **base)
+{
+	char *raw = mmap(NULL, len + PS5WL_BIGHEAP_UNIT, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (raw == MAP_FAILED)
+		return -1;
+	*base = (void *)(((uintptr_t)raw + PS5WL_BIGHEAP_UNIT - 1) & ~(uintptr_t)(PS5WL_BIGHEAP_UNIT - 1));
+	return 0;
+}
+static int pg_commit(void *at, size_t len, uint64_t *cookie)
+{
+	*cookie = 0;
+	return mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at ? 0 : -1;
+}
+static int pg_decommit(void *at, size_t len, uint64_t cookie)
+{
+	(void)cookie;
+	return mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == at ? 0 : -1;
+}
+static const struct ps5wl_bigheap_backend pages = { pg_reserve, pg_commit, pg_decommit };
+void ps5wl_heap_route_start(void)
+{
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &pages, 256 * ((size_t)1 << 20), 256 * ((size_t)1 << 20));
+}
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
 #define MIB ((size_t)1 << 20)
@@ -65,9 +96,9 @@ static bool stamp_ok(const void *p, size_t n, uint64_t tag)
 static void sc_basic(void)
 {
 	CHECK(!ps5wl_slab_alloc(64));   /* off until initialised */
-	CHECK(!ps5wl_slab_init(0));
-	CHECK(ps5wl_slab_init(64 * MIB));
-	CHECK(ps5wl_slab_init(1 * MIB));   /* the first call wins */
+	CHECK(!ps5wl_slab_init(0, &sdk_spans));
+	CHECK(ps5wl_slab_init(64 * MIB, &sdk_spans));
+	CHECK(ps5wl_slab_init(1 * MIB, &sdk_spans));   /* the first call wins */
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
 	CHECK(st.max_bytes == 64 * MIB);
@@ -116,70 +147,63 @@ static void sc_basic(void)
 /* The router counts what reaches the SDK allocator by size, with its time, and what the operator new path declined. */
 static void sc_route_stats(void)
 {
-	CHECK(ps5wl_slab_init(16ull << 20));
+	CHECK(ps5wl_slab_init(16ull << 20, &sdk_spans));
 	struct ps5wl_route_stats a, b;
 	ps5wl_route_stats_get(&a);
 	void *p[40];
 	for (int i = 0; i < 10; i++) p[i] = ps5wl_malloc(100);          /* the slab */
-	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* a large slab class: not the SDK */
-	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 6000);    /* 60000: the slab's top class (64 KiB), nothing between it and the large-block heap's threshold is the SDK's */
-	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(70000);       /* the large-block heap is off here: the SDK, bucket 4 */
+	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* a large slab class */
+	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 6000);    /* 60000: the slab's top class (64 KiB) */
+	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(70000);       /* the page heap */
 	for (int i = 0; i < 40; i++) CHECK(p[i]);
 	for (int i = 0; i < 40; i++) ps5wl_free(p[i]);
-	CHECK(ps5wl_cxx_new(60000) && !ps5wl_cxx_new(70000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
+	CHECK(ps5wl_cxx_new(60000) && ps5wl_cxx_new(70000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
+	/* blocks libc made itself (its own allocations, freed by a caller of ours) go back to it, timed */
+	for (int i = 0; i < 10; i++) ps5wl_free(malloc(70000));
 	ps5wl_route_stats_get(&b);
-	CHECK(b.calls[0] == a.calls[0] && b.calls[1] == a.calls[1] && b.calls[2] == a.calls[2]);
-	CHECK(b.calls[3] == a.calls[3] && b.calls[4] - a.calls[4] == 10);
-	CHECK(b.calls[5] - a.calls[5] == 10);                           /* the 10 frees of SDK blocks (the 70000 ones) */
-	CHECK(b.ticks[4] > a.ticks[4] && b.max_ticks[4] > 0);
-	CHECK(b.cxx_declined[3] == a.cxx_declined[3] && b.cxx_declined[4] - a.cxx_declined[4] == 1);
-	/* who spent the time: this one thread, and two call sites (the malloc loop's and the free loop's), 20 calls in all */
+	for (unsigned k = 0; k < 5; k++)
+		CHECK(b.calls[k] == a.calls[k] && b.cxx_declined[k] == a.cxx_declined[k]);   /* nothing was allocated through the SDK allocator */
+	CHECK(b.calls[5] - a.calls[5] == 10 && b.ticks[5] > a.ticks[5]);
+	/* who spent the time: this one thread, one call site (the free loop's), 10 calls */
 	struct ps5wl_route_who w[4];
-	CHECK(ps5wl_route_who_threads(w, 4) == 1 && w[0].key == (uintptr_t)pthread_self() && w[0].calls == 20 && w[0].ticks > 0 && w[0].max_ticks > 0);
-	const unsigned ns = ps5wl_route_who_sites(w, 4);
-	CHECK(ns == 2 && w[0].calls + w[1].calls == 20 && w[0].ticks >= w[1].ticks && ps5wl_route_who_dropped() == 0);
+	CHECK(ps5wl_route_who_threads(w, 4) == 1 && w[0].key == (uintptr_t)pthread_self() && w[0].calls == 10 && w[0].ticks > 0 && w[0].max_ticks > 0);
+	CHECK(ps5wl_route_who_sites(w, 4) == 1 && w[0].calls == 10 && ps5wl_route_who_dropped() == 0);
 }
 
-/* A thread inside an SDK allocator call is listed with its age: the test holds the "SDK allocator" mutex, a thread asks for a block the slab and the large-block heap decline
- * (70000 bytes, the large-block heap is off here) and sleeps in the call; the list names it, oldest first, with the size bucket and the caller's return address; it is gone once the call returned. */
+/* A thread inside an SDK allocator call is listed with its age: the test holds the "SDK allocator" mutex, a thread frees a block libc made itself and sleeps in
+ * the call; the list names it, oldest first, with the bucket (5, a free) and the caller's return address; it is gone once the call returned. */
 static void *inflight_thread(void *arg)
 {
-	void **out = arg;
-	*out = ps5wl_malloc(70000);
+	ps5wl_free(arg);
 	return NULL;
 }
 static void sc_inflight(void)
 {
-	CHECK(ps5wl_slab_init(16 * MIB));
+	CHECK(ps5wl_slab_init(16 * MIB, &sdk_spans));
 	struct ps5wl_route_inflight in[4];
 	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
-	void *got = NULL;
+	void *libc1 = malloc(70000), *libc2 = malloc(70000);
 	pthread_t th, th2;
-	void *got2 = NULL;
 	pthread_mutex_lock(&sdk_lock);
-	CHECK(!pthread_create(&th, NULL, inflight_thread, &got));
+	CHECK(!pthread_create(&th, NULL, inflight_thread, libc1));
 	usleep(200 * 1000);
-	CHECK(!pthread_create(&th2, NULL, inflight_thread, &got2));
+	CHECK(!pthread_create(&th2, NULL, inflight_thread, libc2));
 	usleep(100 * 1000);
 	const unsigned n = ps5wl_route_inflight(in, 4, 0);
 	CHECK(n == 2 && in[0].key == (uintptr_t)th && in[1].key == (uintptr_t)th2);   /* oldest first */
-	CHECK(in[0].bucket == 4 && in[0].age_ticks > in[1].age_ticks && in[0].site != 0);
+	CHECK(in[0].bucket == 5 && in[0].age_ticks > in[1].age_ticks && in[0].site != 0);
 	CHECK(ps5wl_route_inflight(in, 4, ~(uint64_t)0 >> 1) == 0);                  /* nothing is that old */
 	CHECK(ps5wl_route_inflight(in, 1, 0) == 1 && in[0].key == (uintptr_t)th);   /* the n oldest */
 	pthread_mutex_unlock(&sdk_lock);
 	pthread_join(th, NULL);
 	pthread_join(th2, NULL);
-	CHECK(got && got2);
-	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
-	ps5wl_free(got);
-	ps5wl_free(got2);
 	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
 }
 
 static void sc_big_cap(void)
 {
 	const unsigned long spans = 24576;
-	CHECK(ps5wl_slab_init(384ull << 20));
+	CHECK(ps5wl_slab_init(384ull << 20, &sdk_spans));
 	static void *held[24576 * 7 + 100];
 	unsigned long n = 0;
 	for (;;) {
@@ -190,7 +214,7 @@ static void sc_big_cap(void)
 	}
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
-	CHECK(st.span_live == spans && st.registry_full == 0 && st.fallback_sdk == 0 && st.fallback_cap > 0);
+	CHECK(st.span_live == spans && st.registry_full == 0 && st.fallback_span == 0 && st.fallback_cap > 0);
 	CHECK(n >= spans * 7 - 64);                    /* shards each leave a partly filled span per class: nothing more is lost */
 	for (unsigned long i = 0; i < n; i++) CHECK(ps5wl_slab_usable(held[i]) >= 2048);
 	for (unsigned long i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
@@ -201,7 +225,7 @@ static void sc_big_cap(void)
 /* The large classes' 256 KiB spans may hold half of the cap at most: the 16 KiB spans every small block needs are never crowded out by them. */
 static void sc_large_cap(void)
 {
-	CHECK(ps5wl_slab_init(16 * MIB));
+	CHECK(ps5wl_slab_init(16 * MIB, &sdk_spans));
 	static void *held[4096];
 	unsigned n = 0;
 	while (n < 4096) {
@@ -223,7 +247,7 @@ static void sc_large_cap(void)
  * address frees, reallocs and counts like any block, and nothing reaches the SDK allocator. */
 static void sc_aligned(void)
 {
-	CHECK(ps5wl_slab_init(64 * MIB));
+	CHECK(ps5wl_slab_init(64 * MIB, &sdk_spans));
 	static const size_t sizes[] = { 1, 7, 24, 100, 1000, 2048, 3000, 5000, 20000, 40000, 60000 };
 	enum { NS = sizeof(sizes) / sizeof(sizes[0]), NA = 8 };
 	static void *held[NA][NS];
@@ -293,7 +317,7 @@ static void *steal_thread(void *arg)
 
 static void steal_scenario(size_t cap, size_t size)
 {
-	CHECK(ps5wl_slab_init(cap));
+	CHECK(ps5wl_slab_init(cap, &sdk_spans));
 	static void *held[200000];
 	unsigned n = 0;
 	while (n < 200000) {
@@ -331,47 +355,6 @@ static void steal_scenario(size_t cap, size_t size)
 static void sc_steal_large(void) { steal_scenario(16 * MIB, 32768); }
 static void sc_steal_small(void) { steal_scenario(4 * MIB, 256); }
 
-/* The flexible-pool headroom hook: the cap is only a cap.  The hook reports the pool's free bytes as floor + 6 spans minus the spans the layer holds (a pending span included), so five
- * spans may be made and the sixth is refused; spans of the pool of empty ones are not asked about, and the layer is back in service once the hook says there is room. */
-static const uint64_t flex_floor_test = 100 * MIB;
-static uint64_t flex_extra_spans = 6;
-static bool flex_below_floor;
-static uint64_t flex_test_available(void)
-{
-	struct ps5wl_slab_stats st;
-	ps5wl_slab_stats(&st);
-	if (flex_below_floor)
-		return flex_floor_test - MIB;               /* a pool with more than a span free, but under the floor */
-	return flex_extra_spans > st.span_live ? flex_floor_test + (flex_extra_spans - st.span_live) * PS5WL_SLAB_SPAN : 0;
-}
-static void sc_headroom(void)
-{
-	CHECK(ps5wl_slab_init(768 * MIB));                       /* the cap is far away: only the hook can stop it */
-	ps5wl_slab_set_headroom(flex_test_available, flex_floor_test);
-	void *held[64];
-	unsigned n = 0;
-	while (n < 64) {
-		void *p = ps5wl_slab_alloc(2048);                    /* 7 blocks to a 16 KiB span */
-		if (!p) break;
-		held[n++] = p;
-	}
-	struct ps5wl_slab_stats st;
-	ps5wl_slab_stats(&st);
-	CHECK(n == 5 * 7 && st.span_live == 5 && st.fallback_flex > 0 && st.fallback_cap == 0);
-	CHECK(!ps5wl_slab_alloc(100) && !ps5wl_slab_alloc(40000));   /* another class and a 256 KiB span: refused too, nothing taken */
-	ps5wl_slab_stats(&st);
-	CHECK(st.span_live == 5);
-	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));   /* the emptied spans go to the pool: they are held already and need no headroom */
-	for (unsigned i = 0; i < 5 * 7; i++) CHECK((held[i % 64] = ps5wl_slab_alloc(2048)));
-	for (unsigned i = 0; i < 5 * 7; i++) CHECK(ps5wl_slab_free(held[i]));
-	flex_extra_spans = 40;                                   /* the pool has room again */
-	flex_below_floor = true;
-	CHECK(!ps5wl_slab_alloc(40000));                          /* 1 MiB under the floor: refused although a span would fit (the large pool is empty: a new span is asked for) */
-	flex_below_floor = false;
-	CHECK((held[0] = ps5wl_slab_alloc(100)));
-	CHECK(ps5wl_slab_free(held[0]));
-}
-
 /* The pf95b Fossilize replay's shape: before it, one thread leaves survivors (every eighth block) in large spans up to ~100 MiB, which are never empty and so are never given back;
  * then 12 compile threads hold ~14 MiB each of 2.5-56 KiB blocks (the benchmark's 168 MB peak) while they allocate and free.  With a quarter of the cap for large spans (96 MiB) almost
  * every block of the compile went to the SDK allocator's mutex (303,000 calls, 270 us each on the console); with half of 768 MiB none does. */
@@ -404,7 +387,7 @@ static void *wave_worker(void *arg)
 
 static void sc_wave(void)
 {
-	CHECK(ps5wl_slab_init(768 * MIB));
+	CHECK(ps5wl_slab_init(768 * MIB, &sdk_spans));
 	/* the survivors */
 	static void *first[60000];
 	unsigned n = 0;
@@ -449,7 +432,7 @@ static void sc_wave(void)
 /* Empty spans are pooled, not handed back: the second round of the same work asks the SDK allocator for nothing (a VM call per span on the console), and the pool is bounded. */
 static void sc_pool(void)
 {
-	CHECK(ps5wl_slab_init(512 * MIB));
+	CHECK(ps5wl_slab_init(512 * MIB, &sdk_spans));
 	static void *held[20000];
 	struct ps5wl_slab_stats a, b, c;
 	for (int round = 0; round < 3; round++) {
@@ -468,7 +451,7 @@ static void sc_pool(void)
 
 static void sc_cap(void)
 {
-	CHECK(ps5wl_slab_init(8 * PS5WL_SLAB_SPAN));   /* eight spans */
+	CHECK(ps5wl_slab_init(8 * PS5WL_SLAB_SPAN, &sdk_spans));   /* eight spans */
 	void *held[2000];
 	unsigned n = 0;
 	while (n < 2000) {
@@ -482,7 +465,7 @@ static void sc_cap(void)
 	CHECK(st.span_live <= 8 && st.fallback_cap > 0);
 	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
 	CHECK(ps5wl_slab_alloc(256));   /* and serving again once spans came back */
-	/* the router falls back to the SDK allocator past the cap */
+	/* past the cap the router serves blocks from the page heap */
 	void *big[3000];
 	for (int i = 0; i < 3000; i++) { big[i] = ps5wl_malloc(256); CHECK(big[i]); memset(big[i], 0x5A, 256); }
 	for (int i = 0; i < 3000; i++) ps5wl_free(big[i]);
@@ -572,13 +555,13 @@ static void run_storm(unsigned threads, unsigned rounds, bool router, double *se
 /* The large classes under threads: 256 KiB spans registered page by page, blocks freed by another thread, spans released and created again, nothing overlapping. */
 static void sc_storm_large(void)
 {
-	CHECK(ps5wl_slab_init(512 * MIB));
+	CHECK(ps5wl_slab_init(512 * MIB, &sdk_spans));
 	storm_large = true;
 	double secs;
 	run_storm(12, 150000, false, &secs);
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
-	CHECK(st.alloc_n == st.free_n && st.double_frees == 0 && st.registry_full == 0 && st.fallback_sdk == 0);
+	CHECK(st.alloc_n == st.free_n && st.double_frees == 0 && st.registry_full == 0 && st.fallback_span == 0);
 	CHECK(st.span_new + st.span_reused > st.span_released);
 	CHECK(st.span_live - st.pool_spans <= 32u * 24u + 4u * 19u * 16u);   /* everything is free: the retained span per shard and class, large ones in 4 shards */
 	fprintf(stderr, "storm-large: %llu allocs in %.3f s, %llu spans created, %llu released, peak %llu (16 KiB units)\n", (unsigned long long)st.alloc_n, secs,
@@ -587,13 +570,13 @@ static void sc_storm_large(void)
 
 static void sc_storm(void)
 {
-	CHECK(ps5wl_slab_init(256 * MIB));
+	CHECK(ps5wl_slab_init(256 * MIB, &sdk_spans));
 	double secs;
 	run_storm(12, 300000, false, &secs);   /* twelve threads, blocks of every class, a quarter of them freed by another thread */
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n && st.alloc_n >= 12u * 300000u * 9 / 10);
-	CHECK(st.double_frees == 0 && st.registry_full == 0 && st.fallback_sdk == 0);
+	CHECK(st.double_frees == 0 && st.registry_full == 0 && st.fallback_span == 0);
 	CHECK(st.span_live - st.pool_spans <= 32u * 24u);   /* everything is free: at most the one retained span per shard and class (the pool's empty spans are not live) */
 	CHECK(st.span_new + st.span_reused > st.span_released);
 	fprintf(stderr, "storm: %llu allocs in %.3f s, %llu spans created, %llu released, peak %llu\n", (unsigned long long)st.alloc_n, secs,
@@ -646,7 +629,7 @@ static void *registry_reader(void *arg)
 
 static void sc_registry(void)
 {
-	CHECK(ps5wl_slab_init(256 * MIB));
+	CHECK(ps5wl_slab_init(256 * MIB, &sdk_spans));
 	for (unsigned i = 0; i < FILLER_BLOCKS; i++) CHECK((filler[i] = ps5wl_slab_alloc(2048)));
 	pthread_t b[4], s[4], rd[6];
 	for (int i = 0; i < 6; i++) CHECK(!pthread_create(&rd[i], NULL, registry_reader, (void *)(uintptr_t)(i + 1)));
@@ -668,8 +651,8 @@ static void sc_registry(void)
 
 static void sc_router(void)
 {
-	CHECK(ps5wl_slab_init(64 * MIB));
-	/* the router serves small blocks from the slab and everything else from the SDK allocator, and frees each where it came from */
+	CHECK(ps5wl_slab_init(64 * MIB, &sdk_spans));
+	/* the router serves small blocks from the slab and everything else from the page heap, and frees each where it came from */
 	void *s = ps5wl_malloc(100), *c = ps5wl_calloc(10, 10), *m = ps5wl_malloc(70000);
 	CHECK(s && c && m);
 	CHECK(ps5wl_slab_usable(s) && ps5wl_slab_usable(c) && !ps5wl_slab_usable(m));
@@ -691,26 +674,27 @@ static void sc_router(void)
 	r = ps5wl_realloc(r, 5000);   /* into a large slab class (5120) */
 	CHECK(ps5wl_slab_usable(r) == 5120);
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
-	r = ps5wl_realloc(r, 70000);   /* above the slab's top class: out to the SDK allocator */
-	CHECK(!ps5wl_slab_usable(r));
+	r = ps5wl_realloc(r, 70000);   /* above the slab's top class: out to the page heap */
+	CHECK(!ps5wl_slab_usable(r) && ps5wl_bigheap_owns(ps5wl_bigheap_direct, r));
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
-	r = ps5wl_realloc(r, 40);   /* an SDK block that shrinks stays with the SDK allocator */
-	CHECK(r);
+	r = ps5wl_realloc(r, 40);   /* a page block that shrinks below half of it goes back to the slab */
+	CHECK(r && ps5wl_slab_usable(r));
 	for (int i = 0; i < 40; i++) CHECK(((unsigned char *)r)[i] == 0x11);
 	CHECK(ps5wl_realloc(r, 0) == NULL);   /* free and NULL, like the SDK's realloc(p, 0) */
 	void *z = ps5wl_realloc(NULL, 33);
 	CHECK(z && ps5wl_slab_usable(z));
 	ps5wl_free(z);
-	/* an SDK block is not ours: free, usable size and realloc go to the SDK allocator */
+	/* a block libc made itself is not ours: its usable size and its free are libc's, and realloc moves it into our heap */
 	void *sdk = malloc(64);
+	memset(sdk, 0x22, 64);
 	CHECK(ps5wl_malloc_usable_size(sdk) >= 64);
 	sdk = ps5wl_realloc(sdk, 80);
-	CHECK(sdk && !ps5wl_slab_usable(sdk));
+	CHECK(sdk && ps5wl_slab_usable(sdk) && ((unsigned char *)sdk)[63] == 0x22);
 	ps5wl_free(sdk);
 	ps5wl_free(m);
 	ps5wl_free(c2);
 	ps5wl_free(NULL);
-	/* alignment: up to 4 KiB is the slab's (an address inside a block), more is the SDK allocator's */
+	/* alignment: up to 4 KiB is the slab's (an address inside a block), more is the page heap's */
 	void *p16 = ps5wl_memalign(16, 40), *p64 = ps5wl_memalign(64, 40), *q;
 	CHECK(p16 && ps5wl_slab_usable(p16) && p64 && ps5wl_slab_usable(p64) && ((uintptr_t)p64 & 63) == 0);
 	CHECK(ps5wl_posix_memalign(&q, 8, 24) == 0 && ps5wl_slab_usable(q));
@@ -718,7 +702,7 @@ static void sc_router(void)
 	void *al = ps5wl_aligned_alloc(16, 48);
 	CHECK(al && ps5wl_slab_usable(al));
 	ps5wl_free(al); ps5wl_free(p16); ps5wl_free(p64);
-	/* the router under the storm, and the SDK allocator is called a small fraction as often */
+	/* the router under the storm: the "SDK allocator" serves only the slab's spans here, a small fraction of the operations */
 	atomic_store(&sdk_calls, 0);
 	double secs;
 	run_storm(12, 200000, true, &secs);
@@ -726,20 +710,6 @@ static void sc_router(void)
 	fprintf(stderr, "router storm: %.3f s, SDK allocator calls %llu\n", secs, sdk_n);
 	CHECK(sdk_n < 200000);   /* 2.4M operations, ~12% above 2 KiB: the rest never reach the SDK allocator's lock */
 }
-
-/* the same router storm through the SDK allocator alone (one mutex, as on the console) and then with the slab in front: printed, and the slab must not be
- * slower than the lock it replaces (a host's glibc lock is cheaper than the console's, so the margin here is a floor, not the expected gain) */
-static void sc_compare(void)
-{
-	double sdk_s, slab_s;
-	const unsigned threads = 12;
-	run_storm(threads, 300000, true, &sdk_s);   /* the slab is not initialised: the router goes to the SDK allocator */
-	CHECK(ps5wl_slab_init(256 * MIB));
-	run_storm(threads, 300000, true, &slab_s);
-	fprintf(stderr, "router storm, %u threads: SDK allocator alone %.3f s, with the slab %.3f s (%.1fx)\n", threads, sdk_s, slab_s, sdk_s / slab_s);
-	CHECK(slab_s < sdk_s);
-}
-
 
 bool ps5wl_slab_test_reg_insert(uintptr_t base);
 void ps5wl_slab_test_reg_remove(uintptr_t base);
@@ -838,7 +808,6 @@ int main(int argc, char **argv)
 	bad += run(sc_large_cap, "large-cap");
 	bad += run(sc_steal_large, "steal-large");
 	bad += run(sc_steal_small, "steal-small");
-	bad += run(sc_headroom, "headroom");
 	bad += run(sc_aligned, "aligned");
 	bad += run(sc_wave, "wave");
 	bad += run(sc_big_cap, "big-cap");
@@ -849,7 +818,6 @@ int main(int argc, char **argv)
 	bad += run(sc_registry, "registry");
 	bad += run(sc_registry_raw, "registry-raw");
 	bad += run(sc_router, "router");
-	bad += run(sc_compare, "compare");
 	if (bad) { puts("FAIL"); return 1; }
 	puts("slab: ok");
 	return 0;

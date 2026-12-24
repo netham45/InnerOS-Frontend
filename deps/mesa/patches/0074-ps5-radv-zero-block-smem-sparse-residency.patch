@@ -7,8 +7,8 @@ uniform or device-address usage: every vkd3d-proton reserved buffer) map
 their unbound pages to one shared zeroed block, GPU-read-only, instead
 of null PRT PTEs, at creation and on every unbind.
 ---
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_bo.c src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-index bcf4365..3a97de8 100644
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 6305b43..a7d8d99 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 @@ -133,6 +133,16 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
@@ -28,7 +28,7 @@ index bcf4365..3a97de8 100644
        bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
        bo->base.size = size;
        bo->base.is_local = true;
-@@ -515,8 +525,14 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
+@@ -433,8 +443,14 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
  #if defined(__PROSPERO__)
     ps5_prt_record_bind_wait(wait_ns);
  #endif
@@ -45,11 +45,11 @@ index bcf4365..3a97de8 100644
  #ifdef __PROSPERO__
     if (done && bo)
        __atomic_store_n(&radv_ps5_winsys(rws)->sparse_seen, true, __ATOMIC_RELAXED);
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_platform.h src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-index 9062406..0eb54cf 100644
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 31c7add..70cd4e9 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -162,6 +162,8 @@ bool ps5_prt_any_resident(void *va, uint64_t len);
+@@ -138,6 +138,8 @@ bool ps5_prt_any_resident(void *va, uint64_t len);
  void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
  bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
  bool ps5_prt_release(void *va, uint64_t len);
@@ -58,8 +58,8 @@ index 9062406..0eb54cf 100644
  void ps5_prt_dump_recent(void);
  void ps5_prt_sparse_created(uint64_t bytes);
  void ps5_prt_sparse_destroyed(uint64_t bytes);
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_prt.c src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-index 5bf9d13..6ed6c76 100644
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+index 5c7f17d..8b8fc40 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
 @@ -11,6 +11,7 @@
@@ -70,7 +70,7 @@ index 5bf9d13..6ed6c76 100644
  #include <time.h>
  
  /* Retail's 64-GiB starting address leaves room below ordinary BO VA at
-@@ -432,4 +433,66 @@ ps5_prt_release(void *address, uint64_t len)
+@@ -431,4 +432,66 @@ ps5_prt_release(void *address, uint64_t len)
  {
     return ps5_prt_unmap_to_prt(address, len);
  }
@@ -137,11 +137,11 @@ index 5bf9d13..6ed6c76 100644
 +   return !rc;
 +}
  #endif
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-index d615324..701d4f9 100644
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index c019775..2d897f5 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -152,6 +152,9 @@ struct radv_ps5_bo {
+@@ -148,6 +148,9 @@ struct radv_ps5_bo {
     /* A sparse resource's range (RADEON_FLAG_VIRTUAL): memory is the reserved
      * range, and buffers are bound into it. */
     bool sparse;

@@ -1,0 +1,58 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: a program is set up before a worker links it
+
+With Mesa's GL threading on the submitting context (glthread, on by default for Zink), glAttachShader, glProgramParameteri and the bind and
+varying calls that set a program up are only queued for that context's own GL thread, and patch 0177 queued the link on a worker at once: the
+worker could link a program that had no shaders yet ("error: no shaders attached to the program"; Xwayland's glamor programs on every boot,
+whose draws were then dropped).  A query of the program (glGetProgramiv GL_ATTACHED_SHADERS) returns only after every queued call of the
+context ran; the link job is queued after it, for a program, a compute program and a separable stage.
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 9d9ffd4..1647476 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3347,6 +3347,16 @@ static void vrend_async_run(struct vrend_gl_job *job)
+    job->ns = vrend_clock_ns() - t0;
+ }
+ 
++/* With Mesa's GL threading on the submitting context (glthread: on by default for Zink), the calls that set a program up there (glAttachShader,
++ * glProgramParameteri, glBindAttribLocation, glBindFragDataLocation*, glTransformFeedbackVaryings) are only queued for that context's own GL
++ * thread.  A link that a worker starts before they ran finds a program without shaders ("no shaders attached to the program": Xwayland's glamor
++ * programs on every boot).  A query of the program returns only once every queued call of the context has run; the link is queued after it. */
++static void vrend_program_setup_done(GLuint program)
++{
++   GLint attached = 0;
++   glGetProgramiv(program, GL_ATTACHED_SHADERS, &attached);
++}
++
+ /* A separable stage's link (the stage is a program of its own, kept in a pipeline): queued, not waited for. */
+ static void vrend_stage_link_begin(struct vrend_shader *stage)
+ {
+@@ -3361,6 +3371,7 @@ static void vrend_stage_link_begin(struct vrend_shader *stage)
+    job->id = stage->program_id;
+    vrend_gl_job_add_dep(job, stage->compile_job);
+    stage->link_job = job;
++   vrend_program_setup_done(stage->program_id);
+    vrend_async_submit(job);
+ }
+ 
+@@ -3611,6 +3622,7 @@ static struct vrend_linked_shader_program *add_cs_shader_program(struct vrend_co
+ 
+    sprog->link_pending = true;
+    sprog->link_job = job;
++   vrend_program_setup_done(prog_id);
+    vrend_async_submit(job);
+    return sprog;
+ }
+@@ -3775,8 +3787,10 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+     * when a draw is about to use it. */
+    sprog->link_pending = true;
+    sprog->link_job = link_job;
+-   if (link_job)
++   if (link_job) {
++      vrend_program_setup_done(prog_id);
+       vrend_async_submit(link_job);
++   }
+ 
+    return sprog;
+ }

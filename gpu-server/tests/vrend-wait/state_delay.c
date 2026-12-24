@@ -6,7 +6,7 @@
  * the first call, so it sees exactly the calls vrend makes, on whatever thread makes them.  glBlendColor(0.4375, 0.5, 0.8125, 1) is client A's marker (client.c kind "blend"): vrend
  * calls glBlendColor when it decodes the guest's SET_BLEND_COLOR, in the middle of the stream's decode, not in a span that lends the renderer lock.  The first PS5WL_TEST_WAIT_COUNT such
  * calls after PS5WL_TEST_WAIT_ARM exists sleep PS5WL_TEST_WAIT_MS:
- *   PS5WL_TEST_WAIT_MODE   blind (default here): the sleep knows nothing of the renderer lock; coop: it goes through ps5wl_gpud_renderer_wait_begin/_end (what RADV's balloon wait does);
+ *   PS5WL_TEST_WAIT_MODE   blind (default here): the sleep knows nothing of the renderer lock; coop: it goes through ps5wl_gpud_renderer_wait_begin/_end (what RADV's long sync wait does);
  *                          control: the hooks are used and the lock is taken back, the sleep holds it
  *   PS5WL_TEST_WAIT_LOG    one line per pause: "<begin_ns> <end_ns> <released by the hook> 0 <lock held at the call> <guest request thread>"
  * The thread's state comes from gpud-host's exported ps5wl_gpud_test_lock_state(). */

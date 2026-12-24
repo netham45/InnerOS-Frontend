@@ -110,7 +110,7 @@ static bool context_init(struct context *ctx, const struct render_context_op_ini
     ctx->timeline_size = req->shmem_size;
     for (size_t i = 0; i < req->shmem_size / sizeof(*ctx->timelines); i++)
         atomic_init(&ctx->timelines[i], 0);
-    ctx->core_id = gpud_core_context_create(ctx->name, retire, context_lost, ctx, false);
+    ctx->core_id = gpud_core_context_create(ctx->name, retire, context_lost, ctx);
     return ctx->core_id != 0;
 }
 

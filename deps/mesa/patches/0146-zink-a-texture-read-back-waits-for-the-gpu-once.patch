@@ -12,9 +12,11 @@ The wait for the write now only happens for a write another context has not flus
 the open batch.  Host test: gpu-server/tests/zink-readback (Zink 26.2.0 over lavapipe, a Vulkan layer that logs every vkQueueSubmit and gives each a latency): a client that clears a texture and reads a texel,
 100 times: stock Zink makes 2.00 submissions per read-back (mean 8.5 ms at 4 ms a submission; 16.4 ms beside a busy context), with this patch 1.00 (4.3 ms; 8.2 ms beside a busy context), every texel right.
 ---
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 45dbd9c..074a6aa 100644
 --- a/src/gallium/drivers/zink/zink_resource.c
 +++ b/src/gallium/drivers/zink/zink_resource.c
-@@ -3026,8 +3026,11 @@
+@@ -2986,8 +2986,11 @@ zink_image_map_impl(struct pipe_context *pctx,
  
        if (usage & PIPE_MAP_READ) {
           assert(!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC));

@@ -1,0 +1,417 @@
+radv/ps5: a sparse bind maps the guest pages behind a host-pointer buffer; freeing a buffer drops its aliases
+
+A buffer imported from a host pointer (the GPU server's mapping of guest RAM: a Venus allocation, a Zink resource's guest storage) has no
+direct memory of its own, no `pieces` and no `physical`. ps5_prt_map() only knew those two, so binding such a buffer into a sparse
+resource failed, prt_fail() latched the aperture as broken and every device of the process answered VK_ERROR_DEVICE_LOST. The bind now
+maps the direct memory behind the buffer's address, found with sceKernelVirtualQuery, one map per physically contiguous run
+(radv_ps5_direct_map_va, radv_ps5_direct_ranges.h; host-tested).
+
+The aperture records which buffer each bound range maps. Freeing a buffer (the deferred reap, or the destruction of an imported one)
+puts every range still bound to it back to the null PRT PTE, as amdgpu drops a freed BO's mappings: guest RAM must not stay reachable by
+the GPU through a sparse alias once the guest has its pages back.
+
+diff --git a/include/ps5_sce.h b/include/ps5_sce.h
+index 1e46c35..13e8870 100644
+--- a/include/ps5_sce.h
++++ b/include/ps5_sce.h
+@@ -55,6 +55,20 @@ int32_t sceKernelMprotect(const void *address, size_t length, int protection);
+ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
+ int32_t sceKernelMunmap(void *address, size_t length);
+ 
++/* The mapping that holds an address (flags 0): for a direct-memory mapping, offset is the direct memory at start. The 4-byte word after
++ * memory_type holds the PS4 SDK's bit fields; bit 1 is "direct memory" whether the SDK packs them in a byte or a word. 0x48 bytes. */
++#define PS5_KERNEL_VIRTUAL_QUERY_DIRECT 0x2u
++struct ps5_kernel_virtual_query_info {
++   void *start;
++   void *end;
++   int64_t offset;
++   int32_t protection;
++   int32_t memory_type;
++   uint32_t flags;
++   char name[32];
++};
++int32_t sceKernelVirtualQuery(const void *address, int flags, struct ps5_kernel_virtual_query_info *info, size_t info_size);
++
+ /* --------------------------------------------- libSceAgc, libSceAgcDriver */
+ 
+ #define PS5_AGC_INIT_VERSION 8u
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 844a100..a514711 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -437,6 +437,10 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+    }
+    /* The application's memory stays its own. */
+    if (bo->imported) {
++      /* Its mapping is the owner's (the GPU server unmaps guest pages itself): only what RADV made of it goes, its sparse aliases. */
++#ifdef __PROSPERO__
++      ps5_prt_forget(&bo->memory);
++#endif
+       free(bo);
+       return;
+    }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
+index 949f241..544270e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
+@@ -101,4 +101,38 @@ radv_ps5_direct_map_range(const struct radv_ps5_direct_piece *pieces, unsigned c
+    return size == 0;
+ }
+ 
++/* The direct memory behind a mapped address: the physical address of va and how many bytes from va on the same mapping covers (false:
++ * nothing mapped there, or not direct memory). */
++typedef bool (*radv_ps5_find_va_direct)(void *data, uint64_t va, int64_t *physical, uint64_t *bytes);
++
++/* Walk [va + offset, va + offset + size) of a mapping that has no piece list of its own (memory someone else mapped: a host-pointer import of
++ * the GPU server's guest pages, or the GPU server's arena) by the direct memory behind it, as radv_ps5_direct_map_range does by pieces.
++ * Neighbouring mappings whose direct memory continues are handed to map as one piece: each piece costs the kernel a map entry. */
++static inline bool
++radv_ps5_direct_map_va(uint64_t va, uint64_t offset, uint64_t size, radv_ps5_find_va_direct extent, void *extent_data,
++                       radv_ps5_map_direct map, void *data)
++{
++   uint64_t done = 0, run_start = 0, run_bytes = 0;
++   int64_t run_physical = -1;
++   while (done < size) {
++      int64_t physical = -1;
++      uint64_t bytes = 0;
++      if (!extent(extent_data, va + offset + done, &physical, &bytes) || physical < 0 || !bytes)
++         return false;
++      if (bytes > size - done)
++         bytes = size - done;
++      if (run_bytes && physical == run_physical + (int64_t)run_bytes) {
++         run_bytes += bytes;
++      } else {
++         if (run_bytes && !map(data, run_start, run_bytes, run_physical))
++            return false;
++         run_start = done;
++         run_physical = physical;
++         run_bytes = bytes;
++      }
++      done += bytes;
++   }
++   return !run_bytes || map(data, run_start, run_bytes, run_physical);
++}
++
+ #endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 78b4581..9c3d51e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1303,6 +1303,7 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+ {
+    if (!memory->cpu)
+       return;
++   ps5_prt_forget(memory);
+    if (memory->shared) {
+       radv_ps5_shm_release(memory);
+       return;
+@@ -1649,6 +1650,22 @@ radv_ps5_memory_map_at(const struct radv_ps5_memory *memory, void *address)
+    return result == 0;
+ }
+ 
++_Static_assert(sizeof(struct ps5_kernel_virtual_query_info) == 0x48, "sceKernelVirtualQuery's info is 0x48 bytes");
++
++bool
++radv_ps5_va_direct_extent(UNUSED void *data, uint64_t va, int64_t *physical, uint64_t *bytes)
++{
++   struct ps5_kernel_virtual_query_info info;
++   if (sceKernelVirtualQuery((const void *)(uintptr_t)va, 0, &info, sizeof(info)) != 0 || !(info.flags & PS5_KERNEL_VIRTUAL_QUERY_DIRECT))
++      return false;
++   const uint64_t start = (uint64_t)(uintptr_t)info.start, end = (uint64_t)(uintptr_t)info.end;
++   if (va < start || va >= end || info.offset < 0)
++      return false;
++   *physical = info.offset + (int64_t)(va - start);
++   *bytes = end - va;
++   return true;
++}
++
+ bool
+ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index c10b1bb..e458ddc 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -166,7 +166,12 @@ void ps5_prt_zero_scrub(void);
+ void ps5_prt_dump_recent(void);
+ void ps5_prt_sparse_created(uint64_t bytes);
+ void ps5_prt_sparse_destroyed(uint64_t bytes);
++/* The buffer whose memory this is goes away: every range of the aperture still bound to it goes back to the null PRT PTE (amdgpu drops a
++ * freed BO's mappings the same way). Without it a sparse resource would keep the pages, guest RAM among them, reachable by the GPU. */
++void ps5_prt_forget(const struct radv_ps5_memory *source);
+ bool radv_ps5_prt_available(void);
++/* radv_ps5_find_va_direct (radv_ps5_direct_ranges.h) for the process's mappings: the direct memory behind va, by sceKernelVirtualQuery. */
++bool radv_ps5_va_direct_extent(void *data, uint64_t va, int64_t *physical, uint64_t *bytes);
+ #endif
+ /* The direct-memory pool, which the CPU and every device draw on: the one heap's size. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+index 363850f..83af95b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -16,6 +16,9 @@
+ #include <string.h>
+ #include <time.h>
+ 
++#include "util/hash_table.h"
++#include "util/rb_tree.h"
++
+ /* Retail's 64-GiB starting address leaves room below ordinary BO VA at
+  * 256 GiB. Do not reserve across that VA: sparse is initialized lazily. */
+ #define PRT_START UINT64_C(0x1000000000)
+@@ -32,6 +35,20 @@ static struct {
+    int32_t (*set_aperture)(uint32_t, uint64_t, uint64_t);
+ } prt = {.lock = PTHREAD_MUTEX_INITIALIZER};
+ 
++/* What each bound range of the aperture maps: the buffer memory the bind named (struct radv_ps5_memory), so that freeing that buffer takes its
++ * pages out of every sparse resource still holding them (ps5_prt_forget). A buffer of guest RAM (a host-pointer import of the GPU server's
++ * mapping, or its arena) must not stay reachable by the GPU through an alias once the guest has its pages back. The ranges never overlap;
++ * sorted by address in prt_aliases, chained per buffer from prt_alias_sources. Under prt.lock. */
++struct prt_alias {
++   struct rb_node node;
++   uint64_t va, len;
++   const struct radv_ps5_memory *source;
++   struct prt_alias *source_next, *source_prev;
++};
++static struct rb_tree prt_aliases;
++static struct hash_table *prt_alias_sources; /* source -> its newest prt_alias */
++static atomic_uint_fast64_t prt_alias_live;
++
+ static atomic_uint_fast64_t bind_attempts, bind_success, bind_failure;
+ static atomic_uint_fast64_t unbind_attempts, unbind_success, unbind_failure;
+ static atomic_uint_fast64_t bound_bytes, sparse_bytes, sparse_created, sparse_destroyed;
+@@ -272,7 +289,8 @@ prt_init_locked(void)
+             }
+             const uint64_t pages = span / RADV_PS5_PAGE_BYTES;
+             prt.resident = calloc((pages + 63) / 64, sizeof(*prt.resident));
+-            if (!prt.resident) {
++            prt_alias_sources = prt.resident ? _mesa_pointer_hash_table_create(NULL) : NULL;
++            if (!prt.resident || !prt_alias_sources) {
+                sceKernelMunmap(address, span);
+                return prt_fail("residency bitmap", -1);
+             }
+@@ -345,6 +363,94 @@ ps5_prt_any_resident(void *address, uint64_t len)
+    return resident;
+ }
+ 
++static int
++prt_alias_cmp(const struct rb_node *a, const struct rb_node *b)
++{
++   const uint64_t va = rb_node_data(struct prt_alias, a, node)->va, other = rb_node_data(struct prt_alias, b, node)->va;
++   return other < va ? -1 : other > va;
++}
++
++static int
++prt_alias_cmp_key(const struct rb_node *a, const void *key)
++{
++   const uint64_t va = rb_node_data(struct prt_alias, a, node)->va, other = *(const uint64_t *)key;
++   return other < va ? -1 : other > va;
++}
++
++/* False only when the per-buffer chain cannot be made (no memory): the record is then not in the tree either. */
++static bool
++prt_alias_link(struct prt_alias *alias)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(prt_alias_sources, alias->source);
++   if (!entry && !(entry = _mesa_hash_table_insert(prt_alias_sources, alias->source, NULL)))
++      return false;
++   alias->source_prev = NULL;
++   alias->source_next = entry->data;
++   if (alias->source_next)
++      alias->source_next->source_prev = alias;
++   entry->data = alias;
++   rb_tree_insert(&prt_aliases, &alias->node, prt_alias_cmp);
++   atomic_fetch_add_explicit(&prt_alias_live, 1, memory_order_relaxed);
++   return true;
++}
++
++static void
++prt_alias_unlink(struct prt_alias *alias)
++{
++   rb_tree_remove(&prt_aliases, &alias->node);
++   if (alias->source_next)
++      alias->source_next->source_prev = alias->source_prev;
++   if (alias->source_prev) {
++      alias->source_prev->source_next = alias->source_next;
++   } else {
++      struct hash_entry *entry = _mesa_hash_table_search(prt_alias_sources, alias->source);
++      if (alias->source_next)
++         entry->data = alias->source_next;
++      else
++         _mesa_hash_table_remove(prt_alias_sources, entry);
++   }
++   atomic_fetch_sub_explicit(&prt_alias_live, 1, memory_order_relaxed);
++   free(alias);
++}
++
++/* [va, va + len) no longer maps what it did (a bind over it, an unbind, a release). A record the range falls inside of splits in two: the part
++ * after the range takes *spare, which the caller allocated before it changed the aperture, and *spare is then NULL. */
++static void
++prt_alias_trim(uint64_t va, uint64_t len, struct prt_alias **spare)
++{
++   const uint64_t end = va + len;
++   struct rb_node *node = rb_tree_search_sloppy(&prt_aliases, &va, prt_alias_cmp_key);
++   if (node && rb_node_data(struct prt_alias, node, node)->va > va)
++      node = rb_node_prev(node) ? rb_node_prev(node) : node;
++   while (node) {
++      struct prt_alias *alias = rb_node_data(struct prt_alias, node, node);
++      node = rb_node_next(node);
++      const uint64_t alias_end = alias->va + alias->len;
++      if (alias->va >= end)
++         break;
++      if (alias_end <= va)
++         continue;
++      if (alias->va < va && alias_end > end) {
++         struct prt_alias *tail = *spare;
++         *spare = NULL;
++         *tail = (struct prt_alias){.va = end, .len = alias_end - end, .source = alias->source};
++         alias->len = va - alias->va;
++         prt_alias_link(tail); /* the source has a chain already: nothing to allocate */
++         break;
++      }
++      if (alias->va < va) {
++         alias->len = va - alias->va;
++      } else if (alias_end > end) {
++         /* Still between the same neighbours: the tree's order holds. */
++         alias->len = alias_end - end;
++         alias->va = end;
++         break;
++      } else {
++         prt_alias_unlink(alias);
++      }
++   }
++}
++
+ struct prt_map_data { uint64_t va; };
+ static bool
+ prt_map_piece(void *data, uint64_t offset, uint64_t len, int64_t physical)
+@@ -377,8 +483,9 @@ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint6
+    uint64_t va = (uint64_t)(uintptr_t)address;
+    prt_enter(1);
+    atomic_fetch_add_explicit(&bind_attempts, 1, memory_order_relaxed);
++   struct prt_alias *alias = malloc(sizeof(*alias)), *spare = malloc(sizeof(*spare));
+    const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
+-                      len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
++                      len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1)) && alias && spare;
+    bool ok = valid;
+    prt_log("bind #%" PRIuFAST64 " va=0x%016" PRIx64 " len=0x%" PRIx64 " bo_cpu=0x%016" PRIx64 " bo_bytes=0x%" PRIx64
+            " off=0x%" PRIx64 " bo_phys=0x%016" PRIx64 " pieces=%u shared=%d window=%d valid=%d",
+@@ -389,10 +496,23 @@ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint6
+       struct prt_map_data map = {va};
+       if (bo->piece_count)
+          ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
+-      else
+-         ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
++      else if (bo->physical >= 0)
++         ok = off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
+               prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
++      else
++         /* Memory with no direct memory of its own (a host-pointer import: the GPU server's mapping of guest RAM): the pieces behind its
++          * address. */
++         ok = radv_ps5_direct_map_va((uint64_t)(uintptr_t)bo->cpu, off, len, radv_ps5_va_direct_extent, NULL, prt_map_piece, &map);
++      /* Even a bind that failed halfway may have mapped some of the buffer's pages here: the record covers the whole range. */
++      prt_alias_trim(va, len, &spare);
++      *alias = (struct prt_alias){.va = va, .len = len, .source = bo};
++      if (prt_alias_link(alias))
++         alias = NULL;
++      else
++         ok = false;
+    }
++   free(alias);
++   free(spare);
+    if (ok)
+       atomic_fetch_add_explicit(&bind_success, 1, memory_order_relaxed);
+    else {
+@@ -419,27 +539,38 @@ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint6
+ /* Kernel GPU unmap restores the PRT PTE within the configured aperture.
+  * Re-reserve the CPU VA so later MAP_FIXED binds cannot collide with an
+  * unrelated kernel-chosen mapping, without reconfiguring the aperture. */
++static int32_t
++prt_unmap_locked(void *address, uint64_t len)
++{
++   const uint64_t va = (uint64_t)(uintptr_t)address;
++   int32_t rc = sceKernelMunmap(address, len);
++   if (!rc) {
++      prt_residency(va, len, false);
++      void *reserved = address;
++      rc = sceKernelReserveVirtualRange(&reserved, len, PRT_RESERVE_FLAG,
++                                         RADV_PS5_PAGE_BYTES);
++      if (!rc && reserved != address) {
++         sceKernelMunmap(reserved, len);
++         rc = -1;
++      }
++   }
++   return rc;
++}
++
+ bool
+ ps5_prt_unmap_to_prt(void *address, uint64_t len)
+ {
+    uint64_t va = (uint64_t)(uintptr_t)address;
++   struct prt_alias *spare = malloc(sizeof(*spare));
+    prt_enter(2);
+    atomic_fetch_add_explicit(&unbind_attempts, 1, memory_order_relaxed);
+-   const bool valid = prt_valid_locked(va, len);
++   const bool valid = prt_valid_locked(va, len) && spare;
+    int32_t rc = -1;
+    if (valid) {
+-      rc = sceKernelMunmap(address, len);
+-      if (!rc) {
+-         prt_residency(va, len, false);
+-         void *reserved = address;
+-         rc = sceKernelReserveVirtualRange(&reserved, len, PRT_RESERVE_FLAG,
+-                                            RADV_PS5_PAGE_BYTES);
+-         if (!rc && reserved != address) {
+-            sceKernelMunmap(reserved, len);
+-            rc = -1;
+-         }
+-      }
++      rc = prt_unmap_locked(address, len);
++      prt_alias_trim(va, len, &spare);
+    }
++   free(spare);
+    if (rc) {
+       atomic_fetch_add_explicit(&unbind_failure, 1, memory_order_relaxed);
+       prt_log("unbind failed va=0x%016" PRIx64 " len=0x%" PRIx64
+@@ -463,6 +594,26 @@ ps5_prt_release(void *address, uint64_t len)
+    return ps5_prt_unmap_to_prt(address, len);
+ }
+ 
++void
++ps5_prt_forget(const struct radv_ps5_memory *source)
++{
++   if (!atomic_load_explicit(&prt_alias_live, memory_order_relaxed))
++      return; /* the free path's cost while nothing is bound: one load */
++   prt_enter(2);
++   struct hash_entry *entry;
++   while (prt_alias_sources && (entry = _mesa_hash_table_search(prt_alias_sources, source))) {
++      struct prt_alias *alias = entry->data;
++      const uint64_t va = alias->va, len = alias->len;
++      const int32_t rc = prt_unmap_locked((void *)(uintptr_t)va, len);
++      prt_record(false, va, len, rc);
++      if (rc)
++         prt_fail("forget", rc);
++      prt_alias_unlink(alias);
++   }
++   prt_changed();
++   prt_leave();
++}
++
+ /* GFX10 SMEM-on-null-PRT workaround (ac_nir_fixup_smem_loads_null_prt.c:
+  * "SMEM reads on a NULL PRT page fail or hang depending on the hw gen").
+  * Upstream amdgpu keeps a zero-mapped LOW alias of each sparse-residency
+@@ -532,9 +683,13 @@ bool
+ ps5_prt_bind_zero(void *address, uint64_t len)
+ {
+    uint64_t va = (uint64_t)(uintptr_t)address;
++   struct prt_alias *spare = malloc(sizeof(*spare));
+    prt_enter(3);
+    const uint64_t zero_t0 = ps5m_now_ns();
+-   int32_t rc = prt_valid_locked(va, len) && prt_zero_block_locked() ? 0 : -1;
++   int32_t rc = spare && prt_valid_locked(va, len) && prt_zero_block_locked() ? 0 : -1;
++   if (!rc)
++      prt_alias_trim(va, len, &spare);
++   free(spare);
+    for (uint64_t done = 0; !rc && done < len;) {
+       const uint64_t at = va + done, offset = at & (PRT_ZERO_BYTES - 1);
+       const uint64_t piece = len - done < PRT_ZERO_BYTES - offset ? len - done : PRT_ZERO_BYTES - offset;

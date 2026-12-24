@@ -3,9 +3,11 @@ Subject: [PATCH] vrend: materialize Venus SHM images as source textures
 
 ---
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 12c0e97..fe190a9 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -29,3 +29,7 @@
+@@ -28,6 +28,10 @@
+ #include <unistd.h>
  #include <stdatomic.h>
  #include <stdio.h>
 +#ifndef WIN32
@@ -13,6 +15,8 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
 +#include <sys/stat.h>
 +#endif
  #include <errno.h>
+ #ifdef PS5WL_PS5
+ #include <fcntl.h>
 @@ -94,6 +98,11 @@
  #define VREND_CAPSET_VIRGL2_MAX_VERSION 2
  
@@ -25,7 +29,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  
  const struct vrend_if_cbs *vrend_clicbs;
  
-@@ -3671,6 +3680,44 @@
+@@ -3671,6 +3680,44 @@ static GLenum vrend_get_arb_format(enum virgl_formats format)
     }
  }
  
@@ -70,7 +74,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  void vrend_set_single_sampler_view(struct vrend_context *ctx,
                                     uint32_t shader_type,
                                     uint32_t index,
-@@ -5941,6 +5988,14 @@
+@@ -5941,6 +5988,14 @@ int vrend_draw_vbo(struct vrend_context *ctx,
     if (ctx->ctx_switch_pending)
        vrend_finish_context_switch(ctx);
  
@@ -85,7 +89,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
     vrend_update_frontface_state(sub_ctx);
     if (ctx->sub->stencil_state_dirty)
        vrend_update_stencil_state(sub_ctx);
-@@ -8743,7 +8798,8 @@
+@@ -8743,7 +8798,8 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
  
     if (!image_oes) {
        vrend_resource_d3d_init(gr, format);
@@ -95,7 +99,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
        if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
           return 0;
  
-@@ -8983,6 +9039,13 @@
+@@ -8983,6 +9039,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
     } else if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
        free(res->ptr);
     }
@@ -109,7 +113,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  
     if (res->rbo_id) {
        glDeleteRenderbuffers(1, &res->rbo_id);
-@@ -10013,6 +10076,8 @@
+@@ -10013,6 +10076,8 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
                                              const struct iovec *iov, int num_iovs,
                                              const struct vrend_transfer_info *info)
  {
@@ -118,7 +122,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
     if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
         has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
        return vrend_copy_iovec(res->iov, res->num_iovs, info->box->x,
-@@ -10779,6 +10844,10 @@
+@@ -10779,6 +10844,10 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
        return;
     }
@@ -129,7 +133,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  
     VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: From %s ms:%d [%d, %d, %d]+[%d, %d, %d] lvl:%d "
                                     "To %s ms:%d [%d, %d, %d]\n",
-@@ -11302,6 +11371,10 @@
+@@ -11302,6 +11371,10 @@ void vrend_renderer_blit(struct vrend_context *ctx,
  
     if (ctx->in_error)
        return;
@@ -140,7 +144,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  
     if (unlikely(info->src.format >= VIRGL_FORMAT_MAX ||
                  tex_conv_table[info->src.format].format == VIRGL_FORMAT_NONE)) {
-@@ -13436,6 +13509,77 @@
+@@ -13436,6 +13509,77 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
     return NULL;
  }
  
@@ -218,7 +222,7 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
  int
  vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
                                        uint32_t res_id,
-@@ -13484,6 +13628,14 @@
+@@ -13484,6 +13628,14 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
        };
        struct vrend_resource *gr;
  
@@ -234,9 +238,10 @@ diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
           return EINVAL;
  
 diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index b060039..4125cad 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -117,6 +117,15 @@
+@@ -117,6 +117,15 @@ struct vrend_resource {
     uint32_t blob_id;
     struct list_head head;
     bool is_imported;

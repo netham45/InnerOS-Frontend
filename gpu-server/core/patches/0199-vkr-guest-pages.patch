@@ -1,0 +1,752 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: guest pages are the memory of guest Venus allocations
+
+The guest's Venus allocates host-visible memory from its own pages (capset use_guest_vram, set by gpud): gpud maps the runs the guest gives
+(gpud_guest.h) and asks the context's worker for a resource over that mapping (RENDER_CONTEXT_OP_CREATE_GUEST_RESOURCE, VIRGL_RESOURCE_GUEST_PAGES).
+The resource holds the mapping.  blob_id 0 resources are ring and reply memory, addressed like SHM.  vkAllocateMemory with
+VkImportMemoryResourceInfoMESA on such a resource imports the pages by host pointer (VK_EXT_external_memory_host, now enabled on every device);
+the VkDeviceMemory holds the mapping until vkFreeMemory (and each driver BO over it until the GPU passed its free: gpud_guest.h), so the
+pages are unmapped only when no memory of any context uses them.  A context counts the guest bytes its memory imports: its budget usage.
+
+Every memory type the guest sees is host visible, coherent and device local, in one heap of the game's limit (SET_LIMITS); devices the
+render server creates allocate from the arena over the guest's pool chunks (gpud_guest_device_scope, ps5wl_arena_device); a context's own
+ring and command threads may wait, bounded, for the chunks its driver asked for (gpud_guest_arena_wait_scope).  A ring frees its decoder.
+---
+diff --git a/server/render_context.c b/server/render_context.c
+index 2de4ac2..787922d 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -134,6 +134,21 @@ render_context_dispatch_import_resource(struct render_context *ctx,
+                                        req->size);
+ }
+ 
++static bool
++render_context_dispatch_create_guest_resource(struct render_context *ctx,
++                                              const union render_context_op_request *request,
++                                              UNUSED const int *fds,
++                                              UNUSED int fd_count)
++{
++   const struct render_context_op_create_guest_resource_request *req =
++      &request->create_guest_resource;
++   const struct render_context_op_create_guest_resource_reply reply = {
++      .created = render_state_create_guest_resource(ctx->ctx_id, req->res_id, req->size,
++                                                    (void *)(uintptr_t)req->map),
++   };
++   return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
++}
++
+ static bool
+ render_context_dispatch_create_resource(struct render_context *ctx,
+                                         const union render_context_op_request *request,
+@@ -247,6 +262,7 @@ static const struct render_context_dispatch_entry
+       RENDER_CONTEXT_DISPATCH(DESTROY_RESOURCE, destroy_resource, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_CMD, submit_cmd, 0),
+       RENDER_CONTEXT_DISPATCH(SUBMIT_FENCE, submit_fence, 0),
++      RENDER_CONTEXT_DISPATCH(CREATE_GUEST_RESOURCE, create_guest_resource, 0),
+ #undef RENDER_CONTEXT_DISPATCH
+    };
+ 
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index 7e38ac0..91ec7bd 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -6,6 +6,7 @@
+ #ifndef RENDER_PROTOCOL_H
+ #define RENDER_PROTOCOL_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "virgl_resource.h"
+@@ -39,6 +40,7 @@ enum render_context_op {
+    RENDER_CONTEXT_OP_DESTROY_RESOURCE,
+    RENDER_CONTEXT_OP_SUBMIT_CMD,
+    RENDER_CONTEXT_OP_SUBMIT_FENCE,
++   RENDER_CONTEXT_OP_CREATE_GUEST_RESOURCE,
+ 
+    RENDER_CONTEXT_OP_COUNT,
+ };
+@@ -167,6 +169,21 @@ struct render_context_op_import_resource_request {
+    /* followed by 1 fd */
+ };
+ 
++/* ps5wl: a resource over guest pages the embedder (gpud, same process) mapped: a Venus blob whose pages the guest supplied, or an
++ * import of one into another context.  `map` is the embedder's struct gpud_guest_map; the resource holds it until it is destroyed.
++ * The reply says whether the resource was created; no fd follows.
++ */
++struct render_context_op_create_guest_resource_request {
++   struct render_context_op_header header;
++   uint32_t res_id;
++   uint64_t size;
++   uint64_t map;
++};
++
++struct render_context_op_create_guest_resource_reply {
++   bool created;
++};
++
+ /* Free a blob resource from the context
+  *
+  * This roughly corresponds to:
+@@ -217,6 +234,7 @@ union render_context_op_request {
+    struct render_context_op_destroy_resource_request destroy_resource;
+    struct render_context_op_submit_cmd_request submit_cmd;
+    struct render_context_op_submit_fence_request submit_fence;
++   struct render_context_op_create_guest_resource_request create_guest_resource;
+ };
+ 
+ #endif /* RENDER_PROTOCOL_H */
+diff --git a/server/render_state.c b/server/render_state.c
+index b298ef8..d715b2b 100644
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -248,6 +248,12 @@ render_state_import_resource(uint32_t ctx_id,
+    return vkr_renderer_import_resource(ctx_id, res_id, fd_type, fd, size);
+ }
+ 
++bool
++render_state_create_guest_resource(uint32_t ctx_id, uint32_t res_id, uint64_t size, void *map)
++{
++   return vkr_renderer_create_guest_resource(ctx_id, res_id, size, map);
++}
++
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ {
+diff --git a/server/render_state.h b/server/render_state.h
+index 98de272..e341e05 100644
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -50,6 +50,9 @@ render_state_import_resource(uint32_t ctx_id,
+                              int fd,
+                              uint64_t size);
+ 
++bool
++render_state_create_guest_resource(uint32_t ctx_id, uint32_t res_id, uint64_t size, void *map);
++
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 1592083..9bcac5c 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -263,6 +263,8 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
+    }
+ 
+    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
++   /* the context's own worker: its driver's arena requests may wait, bounded, for the chunks they asked the guest for */
++   gpud_guest_arena_wait_scope(true);
+ 
+    while (vkr_cs_decoder_has_command(&ctx->decoder)) {
+ #if PS5WL_PF
+@@ -275,11 +277,13 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
+       if (vkr_context_get_fatal(ctx)) {
+          vkr_log("submit_cmd: vn_dispatch_command failed");
+ 
++         gpud_guest_arena_wait_scope(false);
+          vkr_cs_decoder_reset(&ctx->decoder);
+          return false;
+       }
+    }
+ 
++   gpud_guest_arena_wait_scope(false);
+    vkr_cs_decoder_reset(&ctx->decoder);
+    return true;
+ }
+@@ -288,7 +292,9 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
++   if (res->fd_type == VIRGL_RESOURCE_GUEST_PAGES)
++      gpud_guest_map_drop(res->guest);
++   else if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
+       munmap(res->u.data, res->size);
+    else if (res->u.fd >= 0)
+       close(res->u.fd);
+@@ -336,6 +342,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->guest = NULL;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -482,6 +489,35 @@ vkr_context_import_resource(struct vkr_context *ctx,
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL);
+ }
+ 
++bool
++vkr_context_create_guest_resource(struct vkr_context *ctx,
++                                  uint32_t res_id,
++                                  uint64_t size,
++                                  struct gpud_guest_map *map)
++{
++   if (!size || size > gpud_guest_map_bytes(map) || vkr_context_get_resource(ctx, res_id))
++      return false;
++
++   struct vkr_resource *res = malloc(sizeof(*res));
++   if (!res)
++      return false;
++
++   res->res_id = res_id;
++   res->fd_type = VIRGL_RESOURCE_GUEST_PAGES;
++   res->u.data = gpud_guest_map_va(map);
++   res->size = size;
++   res->guest = map;
++   gpud_guest_map_hold(map);
++
++   if (!vkr_context_add_resource(ctx, res)) {
++      gpud_guest_map_drop(map);
++      free(res);
++      return false;
++   }
++
++   return true;
++}
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 7636c24..39dc06e 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -12,6 +12,7 @@
+ #include "venus-protocol/vn_protocol_renderer_defines.h"
+ #include "venus-protocol/vn_protocol_renderer_util.h"
+ #include "virgl_resource.h"
++#include "gpud_guest.h"
+ 
+ #include "vkr_cs.h"
+ #include "venus_streams.h"
+@@ -32,13 +33,22 @@ struct vkr_resource {
+    union {
+       /* valid when fd_type is dma_buf or opaque */
+       int fd;
+-      /* valid when fd_type is shm */
++      /* valid when fd_type is shm or guest pages */
+       uint8_t *data;
+    } u;
+ 
+    size_t size;
++   /* fd_type guest pages: the gpud mapping this resource holds (dropped with the resource) */
++   struct gpud_guest_map *guest;
+ };
+ 
++/* A resource whose bytes the renderer can address: shm, or guest pages gpud mapped. */
++static inline bool
++vkr_resource_has_data(const struct vkr_resource *res)
++{
++   return res->fd_type == VIRGL_RESOURCE_FD_SHM || res->fd_type == VIRGL_RESOURCE_GUEST_PAGES;
++}
++
+ enum vkr_context_validate_level {
+    /* no validation */
+    VKR_CONTEXT_VALIDATE_NONE,
+@@ -50,6 +60,8 @@ enum vkr_context_validate_level {
+ 
+ struct vkr_context {
+    uint32_t ctx_id;
++   /* bytes of guest pages this context's live VkDeviceMemory imports: its memory budget's usage */
++   atomic_uint_fast64_t guest_bytes;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
+    char *debug_name;
+@@ -187,6 +199,13 @@ vkr_context_import_resource(struct vkr_context *ctx,
+                             int fd,
+                             uint64_t size);
+ 
++/* A resource over guest pages gpud mapped (RESOURCE_CREATE_BLOB with pages, or an import of one): the resource holds the mapping. */
++bool
++vkr_context_create_guest_resource(struct vkr_context *ctx,
++                                  uint32_t res_id,
++                                  uint64_t size,
++                                  struct gpud_guest_map *map);
++
+ void
+ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+ 
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index 22223d7..ee50550 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -86,7 +86,7 @@ vkr_cs_decoder_set_resource_stream(struct vkr_cs_decoder *dec,
+ {
+    VKR_PF_LOCK(pf_lock, mtx_lock(&dec->resource_mutex));
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+-   if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || size > res->size ||
++   if (unlikely(!res || !vkr_resource_has_data(res) || size > res->size ||
+                 offset > res->size - size)) {
+       VKR_PF_UNLOCK(pf_lock, mtx_unlock(&dec->resource_mutex), ctx->ctx_id, VKR_PF_DECODER_RESOURCE_MUTEX);
+       return false;
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 10767c8..cf1e9d3 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -202,10 +202,17 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   const bool raw_host = gpud_venus_linear_enabled() && physical_dev->linear_memory_types;
+-   ext_count += raw_host;
+-#endif
++   /* guest pages (gpud_guest.h) are imported as host pointers */
++   bool host_import_enabled = false;
++   for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
++      host_import_enabled |= !strcmp(args->pCreateInfo->ppEnabledExtensionNames[i],
++                                     VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
++   if (!physical_dev->EXT_external_memory_host) {
++      vkr_log("venus device refused: guest pages need VK_EXT_external_memory_host");
++      args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
++      return;
++   }
++   ext_count += !host_import_enabled;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -227,10 +234,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-      if (raw_host)
++      if (!host_import_enabled)
+          exts[ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+-#endif
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+@@ -245,8 +250,11 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    }
+ 
+    vn_replace_vkCreateDevice_args_handle(args);
++   /* the device's own allocations come from the arena over the guest's pool chunks (ps5wl_arena_device) */
++   gpud_guest_device_scope(true);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
++   gpud_guest_device_scope(false);
+    if (args->ret != VK_SUCCESS) {
+       free(exts);
+       free(dev);
+@@ -267,17 +275,17 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    vkr_device_init_proc_table(dev, physical_dev->api_version,
+                               args->pCreateInfo->ppEnabledExtensionNames,
+                               args->pCreateInfo->enabledExtensionCount);
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   if (raw_host)
+-      dev->raw_host_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+-         vk->GetDeviceProcAddr(dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
+-   if (raw_host && !dev->raw_host_properties) {
++   dev->host_pointer_properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
++      vk->GetDeviceProcAddr(dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++   if (!dev->host_pointer_properties) {
+       dev->proc_table.DestroyDevice(dev->base.handle.device, NULL);
+       args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
+       free(exts);
+       free(dev);
+       return;
+    }
++#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
++   dev->raw_host = gpud_venus_linear_enabled() && physical_dev->linear_memory_types;
+ #endif
+ 
+    free(exts);
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index a549fd3..9a46e9f 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -18,8 +18,9 @@ struct vkr_device {
+    struct vkr_physical_device *physical_device;
+ 
+    struct vn_device_proc_table proc_table;
++   PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties;
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   PFN_vkGetMemoryHostPointerPropertiesEXT raw_host_properties;
++   bool raw_host; /* linear WSI memory as raw SHM imported by host pointer */
+ #endif
+ 
+    struct list_head queues;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 6273190..d768249 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -286,6 +286,37 @@ vkr_device_memory_record_refusal(struct vkr_context *ctx, struct vkr_device *dev
+    vkr_device_add_object(ctx, dev, &mem->base);
+ }
+ 
++/* Guest pages (a RESOURCE_CREATE_BLOB with pages, gpud_guest.h) become the memory by host-pointer import: the allocation covers whole
++ * 16 KiB units of the mapping, and the memory type must be one the driver can import that pointer into. */
++static VkResult
++vkr_device_memory_guest_import(struct vkr_device *dev,
++                               VkMemoryAllocateInfo *alloc_info,
++                               const struct vkr_resource *res,
++                               const VkImportMemoryResourceInfoMESA *res_info,
++                               VkImportMemoryHostPointerInfoEXT *out)
++{
++   const uint64_t size = align64(alloc_info->allocationSize, GPUD_GUEST_PAGE);
++   if (!alloc_info->allocationSize || size > gpud_guest_map_bytes(res->guest))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   const VkResult ret = dev->host_pointer_properties(
++      dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, res->u.data, &props);
++   if (ret != VK_SUCCESS)
++      return ret;
++   if (!(props.memoryTypeBits & (UINT32_C(1) << alloc_info->memoryTypeIndex)))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   alloc_info->allocationSize = size;
++   *out = (VkImportMemoryHostPointerInfoEXT){
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .pNext = res_info->pNext,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      .pHostPointer = res->u.data,
++   };
++   return VK_SUCCESS;
++}
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -302,19 +333,34 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
++   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR, or for guest pages into
++    * VkImportMemoryHostPointerInfoEXT, in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
++   VkImportMemoryHostPointerInfoEXT guest_import;
++   struct gpud_guest_map *guest = NULL;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
+-      }
++      const struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_GUEST_PAGES) {
++         args->ret = vkr_device_memory_guest_import(dev, alloc_info, res, res_info, &guest_import);
++         if (args->ret != VK_SUCCESS)
++            return;
++         guest = res->guest;
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&guest_import;
++         /* The pages are what other contexts share (they import the same resource): no exportable allocation. */
++         vkr_linear_remove_struct((VkBaseInStructure *)alloc_info,
++                                  VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
++      } else {
++         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+ 
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      }
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -503,7 +549,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+-   if (dev->raw_host_properties && !res_info && udmabuf_fd < 0 && !gbm_bo &&
++   if (dev->raw_host && !res_info && udmabuf_fd < 0 && !gbm_bo &&
+        (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        valid_fd_types == (1u << VIRGL_RESOURCE_FD_OPAQUE)) {
+       udmabuf_fd = vkr_raw_host_shm(alloc_info->allocationSize, &raw_host_map);
+@@ -512,7 +558,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          VkMemoryHostPointerPropertiesEXT props = {
+             .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+          };
+-         args->ret = dev->raw_host_properties(dev->base.handle.device, host_import.handleType,
++         args->ret = dev->host_pointer_properties(dev->base.handle.device, host_import.handleType,
+                                               raw_host_map, &props);
+          if (args->ret == VK_SUCCESS && !(props.memoryTypeBits & (UINT32_C(1) << mem_type_index)))
+             args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -559,6 +605,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    }
+ 
+    mem->device = dev;
++   mem->guest = guest;
++   if (guest) {
++      gpud_guest_map_hold(guest);
++      mem->guest_ctx = ctx;
++      atomic_fetch_add(&ctx->guest_bytes, mem->allocation_size);
++   }
+    mem->might_export = might_export;
+    mem->linear_map_owns_charge = false;
+    mem->shareable_linear = shareable_linear;
+@@ -593,19 +645,24 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   /* Memory over host pointers is freed before its pages may go (the guest mapping, the raw SHM). */
++   bool host_pages = mem->guest != NULL;
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   if (mem->raw_host_map) {
++   host_pages |= mem->raw_host_map != NULL;
++#endif
++   if (host_pages) {
+       struct vkr_device *dev = vkr_device_from_handle(args->device);
+       if (dev != mem->device) {
+          vkr_context_set_fatal(dispatch->data);
+          return;
+       }
++      struct vkr_context *audit_ctx = dispatch->data;
++      vkr_ps5_memory_changed(audit_ctx->ctx_id, audit_ctx->debug_name, -(int64_t)mem->allocation_size, -1);
+       dev->proc_table.FreeMemory(dev->base.handle.device, mem->base.handle.device_memory, NULL);
+       vkr_device_memory_release(mem);
+       vkr_device_remove_object(dispatch->data, dev, &mem->base);
+       return;
+    }
+-#endif
+    {
+       struct vkr_context *audit_ctx = dispatch->data;
+       vkr_ps5_memory_changed(audit_ctx->ctx_id, audit_ctx->debug_name, -(int64_t)mem->allocation_size, -1);
+@@ -705,6 +762,10 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   if (mem->guest) {
++      atomic_fetch_sub(&mem->guest_ctx->guest_bytes, mem->allocation_size);
++      gpud_guest_map_drop(mem->guest);
++   }
+    if (mem->shareable_linear && !mem->linear_map_owns_charge)
+       gpud_venus_linear_release(mem->allocation_size);
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 2f0a962..12a0828 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -9,11 +9,15 @@
+ #include "vkr_common.h"
+ 
+ struct gbm_bo;
++struct gpud_guest_map;
+ 
+ struct vkr_device_memory {
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++   /* guest pages imported by host pointer: held until the memory is freed, and counted in the context's guest_bytes */
++   struct gpud_guest_map *guest;
++   struct vkr_context *guest_ctx;
+ 
+    bool might_export;
+    bool linear_map_owns_charge;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 28a193c..a5f541d 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -275,6 +275,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->KHR_external_memory_fd = true;
+       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_dma_buf"))
+          physical_dev->EXT_external_memory_dma_buf = true;
++      else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++         physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
+          physical_dev->KHR_external_fence_fd = true;
+ 
+@@ -643,6 +645,33 @@ vkr_dispatch_vkGetPhysicalDeviceQueueFamilyProperties(
+                                               args->pQueueFamilyProperties);
+ }
+ 
++/* What the guest sees: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every
++ * type is host visible, coherent and device local, in ONE heap of the game's limit (SET_LIMITS). */
++static void
++vkr_physical_device_guest_memory_properties(const struct vkr_physical_device *physical_dev,
++                                            VkPhysicalDeviceMemoryProperties *out)
++{
++   const VkPhysicalDeviceMemoryProperties *host = &physical_dev->memory_properties;
++   /* a heap of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
++   uint64_t heap = 0;
++   if (!gpud_guest_limits(&heap, NULL)) {
++      for (uint32_t i = 0; i < host->memoryHeapCount; i++)
++         heap += host->memoryHeaps[i].size;
++   }
++   memset(out, 0, sizeof(*out));
++   out->memoryTypeCount = host->memoryTypeCount;
++   for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
++      out->memoryTypes[i].propertyFlags =
++         (host->memoryTypes[i].propertyFlags &
++          ~(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)) |
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      out->memoryTypes[i].heapIndex = 0;
++   }
++   out->memoryHeapCount = 1;
++   out->memoryHeaps[0] = (VkMemoryHeap){ .size = heap, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
++}
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
+    UNUSED struct vn_dispatch_context *dispatch,
+@@ -650,7 +679,7 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
+ {
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+-   *args->pMemoryProperties = physical_dev->memory_properties;
++   vkr_physical_device_guest_memory_properties(physical_dev, args->pMemoryProperties);
+ }
+ 
+ static void
+@@ -740,23 +769,33 @@ vkr_dispatch_vkGetPhysicalDeviceQueueFamilyProperties2(
+ 
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+-   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetPhysicalDeviceMemoryProperties2 *args)
+ {
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+-   if (args->pMemoryProperties->pNext == NULL) {
+-      /* The client is querying only VkPhysicalDeviceMemoryProperties, which is
+-       * invariant. Return the cached properties.
+-       */
+-      args->pMemoryProperties->memoryProperties = physical_dev->memory_properties;
+-   } else {
++   if (args->pMemoryProperties->pNext != NULL) {
+       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
+    }
++   vkr_physical_device_guest_memory_properties(physical_dev, &args->pMemoryProperties->memoryProperties);
++   /* the one heap: its budget is the game's limit; its usage the guest pages this context's memory imports (the driver does not count
++    * imports) plus what the driver counts over all of its heaps */
++   VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = vkr_find_struct(
++      args->pMemoryProperties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
++   if (budget) {
++      const struct vkr_context *ctx = dispatch->data;
++      VkDeviceSize usage = atomic_load(&ctx->guest_bytes);
++      for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
++         usage += budget->heapUsage[i];
++      memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
++      memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
++      budget->heapBudget[0] = args->pMemoryProperties->memoryProperties.memoryHeaps[0].size;
++      budget->heapUsage[0] = usage;
++   }
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 04153b3..833cd3a 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -23,6 +23,7 @@ struct vkr_physical_device {
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++   bool EXT_external_memory_host;
+    uint32_t linear_memory_types; /* supported export-backed WSI memory */
+ 
+    bool KHR_external_fence_fd;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 0204f10..0afc251 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -367,6 +367,15 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+    return vkr_context_import_resource(ctx, res_id, fd_type, fd, size);
+ }
+ 
++bool
++vkr_renderer_create_guest_resource(uint32_t ctx_id, uint32_t res_id, uint64_t size, void *map)
++{
++   TRACE_FUNC();
++
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   return ctx && res_id && map && vkr_context_create_guest_resource(ctx, res_id, size, map);
++}
++
+ void
+ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ {
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index 87548db..dfe7a14 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -78,6 +78,10 @@ vkr_renderer_import_resource(uint32_t ctx_id,
+                              int fd,
+                              uint64_t size);
+ 
++/* ps5wl: `map` is gpud's struct gpud_guest_map (gpud_guest.h); the resource holds it. */
++bool
++vkr_renderer_create_guest_resource(uint32_t ctx_id, uint32_t res_id, uint64_t size, void *map);
++
+ void
+ vkr_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+ 
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index edf7722..573afa0 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -10,6 +10,7 @@
+ #include <time.h>
+ 
+ #include "vkr_lanes.h"
++#include "gpud_guest.h"
+ #include "venus_place.h"
+ 
+ static inline void *
+@@ -160,6 +161,7 @@ vkr_ring_destroy(struct vkr_ring *ring)
+    assert(!ring->started);
+    mtx_destroy(&ring->mutex);
+    cnd_destroy(&ring->cond);
++   vkr_cs_decoder_fini(&ring->decoder);
+    free(ring->cmd);
+    free(ring);
+ }
+@@ -433,6 +435,8 @@ vkr_ring_thread(void *arg)
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   /* the context's own thread: its driver's arena requests may wait, bounded, for the chunks they asked the guest for */
++   gpud_guest_arena_wait_scope(true);
+    VKR_PF_THREAD();
+    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index e172527..daf1065 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -20,7 +20,7 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
+ {
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_resource *res = vkr_context_get_resource(ctx, args->pStream->resourceId);
+-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++   if (!res || !vkr_resource_has_data(res)) {
+       vkr_log("failed to set reply stream: invalid res_id %u", args->pStream->resourceId);
+       vkr_context_set_fatal(ctx);
+       return;
+@@ -574,7 +574,7 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
+    }
+ 
+    const struct vkr_resource *res = vkr_context_get_resource(ctx, info->resourceId);
+-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++   if (!res || !vkr_resource_has_data(res)) {
+       vkr_context_set_fatal(ctx);
+       return;
+    }
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 4c945ea..89f3474 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -49,6 +49,9 @@ enum virgl_resource_fd_type {
+     */
+    VIRGL_RESOURCE_OPAQUE_HANDLE,
+ 
++   /* ps5wl: guest Linux pages gpud mapped for this resource (gpud_guest.h); never an FD */
++   VIRGL_RESOURCE_GUEST_PAGES,
++
+    VIRGL_RESOURCE_FD_INVALID = -1,
+ };
+ 

@@ -1,7 +1,10 @@
-/* The PS5 compositor's dumb-scanout window adapter against a fake SDK.
+/* The PS5 compositor's guest-page mapping backend (session_ps5_dumb.c, gpud's ps5wl_gpud_guest_ops) against a fake SDK.
  * "Direct memory" is a memfd; MapDirectMemory is a fixed shared mapping of it.
- * The window must be the donated pages themselves (no copy), contiguous across
- * runs and extent boundaries, and fail closed with nothing left mapped. */
+ * A mapped range must be the donated pages themselves (no copy), back to back across
+ * runs and extent boundaries, refuse what is outside the guest's RAM, and an unmap that
+ * keeps the range replaces the views with a reservation at the same address in one call (no unmap first: no hole another mapping could take).
+ *   cc -std=gnu11 -Wall -Wextra -DPS5WL_PS5 -DPS5WL_SESSION=1 -I<wlroots include> -I gpu-server/include -I compositor/src \
+ *      -I <lkl-freebsd>/ps5/app -I <lkl-freebsd>/core/include compositor/tests/session-dumb-adapter.c compositor/src/session_ps5_dumb.c */
 #define _GNU_SOURCE
 #define PS5WL_PS5 1
 #define PS5WL_SESSION 1
@@ -17,25 +20,39 @@
 
 #include "ps5wl_gpud.h"
 #include "ps5wl_donate.h"
+#include "lkl_core_abi.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "dumb adapter failed at line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 
-static int dmem_fd, map_calls, fail_map_at, fail_unmap, mapped_views;
-static struct ps5wl_gpud_dumb_ops ops;
-static uint64_t enabled_bytes;
+#define MIB ((size_t)1 << 20)
+static int dmem_fd, map_calls, fail_map_at, fail_unmap, fail_reserve_fixed, enable_calls, munmap_calls, room_calls, no_room;
+static struct ps5wl_gpud_guest_ops ops;
 
 void _wlr_log(enum wlr_log_importance importance, const char *fmt, ...) { (void)importance; (void)fmt; }
-int ps5wl_gpud_dumb_enable(const struct ps5wl_gpud_dumb_ops *o, void *opaque, uint64_t bytes)
+int ps5wl_gpud_guest_enable(const struct ps5wl_gpud_guest_ops *o, void *opaque)
 {
     (void)opaque;
-    if (!o || !o->map || !o->unmap) return -EINVAL;
+    if (!o || !o->reserve || !o->map || !o->unmap || !o->room) return -EINVAL;
     ops = *o;
-    enabled_bytes = bytes;
+    enable_calls++;
+    return 0;
+}
+/* The core: whether Sony's page tables have room for a mapping of `donated` bytes. */
+int ps5wl_core_ctl(unsigned op, void *args)
+{
+    struct lkl_ctl_ram_args *a = args;
+    if (op != LKL_CTL_RAM || a->cmd != LKL_RAM_MAP_ROOM || !a->donated) return -ENOSYS;
+    room_calls++;
+    a->taken = no_room ? 0 : 1;
     return 0;
 }
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment)
 {
-    (void)flags;
+    if (flags == 0x10) {   /* over the caller's own range, at exactly that address */
+        if (fail_reserve_fixed) return -1;
+        return mmap(*address, length, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == *address ? 0 : -1;
+    }
+    if (flags) return -1;
     size_t over = length + alignment;
     char *p = mmap(NULL, over, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) return -1;
@@ -50,23 +67,19 @@ int32_t sceKernelMapDirectMemory(void **address, size_t length, int prot, int fl
     if (prot != 0x33 || flags != 0x10 || alignment != 0x4000 || (offset & 0x3fff)) return -1;
     if (++map_calls == fail_map_at) return -1;
     void *p = mmap(*address, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmem_fd, (off_t)offset);
-    if (p == MAP_FAILED) return -1;
-    mapped_views++;
-    return 0;
+    return p == MAP_FAILED ? -1 : 0;
 }
 int32_t sceKernelMunmap(void *address, size_t length)
 {
+    munmap_calls++;
     if (fail_unmap) { fail_unmap--; return -1; }
-    mapped_views = 0;
     return munmap(address, length);
 }
 
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
 
-static unsigned live_maps(void *base)
+static unsigned live_maps(void)
 {
-    char key[32];
-    snprintf(key, sizeof(key), "%lx-", (unsigned long)(uintptr_t)base);
     FILE *f = fopen("/proc/self/maps", "r");
     char line[512];
     unsigned n = 0;
@@ -77,7 +90,6 @@ static unsigned live_maps(void *base)
 
 int main(void)
 {
-    const size_t MIB = 1u << 20;
     dmem_fd = memfd_create("dmem", 0);
     CHECK(dmem_fd >= 0 && !ftruncate(dmem_fd, 64 * MIB));
     struct ps5wl_donation d;
@@ -85,55 +97,71 @@ int main(void)
     d.n = 2;
     d.ext[0].len = 4 * MIB; d.ext[0].phys = 1 * MIB;      /* guest bytes [0, 4M) */
     d.ext[1].len = 4 * MIB; d.ext[1].phys = 16 * MIB;     /* guest bytes [4M, 8M): NOT adjacent physically */
-    CHECK(ps5wl_session_dumb_begin(&d, 8 * MIB) == 0 && enabled_bytes == 8 * MIB && ops.map);
+    CHECK(ps5wl_session_dumb_begin(&d, 8 * MIB) == 0 && ops.map && enable_calls == 1);
     CHECK(ps5wl_session_dumb_begin(&d, 9 * MIB) == -EINVAL);   /* RAM longer than the donation */
     CHECK(ps5wl_session_dumb_begin(&d, 8 * MIB) == 0);
+    CHECK(enable_calls == 1);                                      /* a later session refreshes the extents only */
 
     /* Fill "direct memory" with a position-dependent pattern. */
     uint8_t *pm = mmap(NULL, 64 * MIB, PROT_READ | PROT_WRITE, MAP_SHARED, dmem_fd, 0);
     CHECK(pm != MAP_FAILED);
     for (size_t i = 0; i < 64 * MIB; i += 4096) memset(pm + i, (int)((i >> 12) & 0xff) ^ 0x5a, 4096);
-    /* Runs: one inside extent 0, one crossing the extent boundary, one in extent 1. */
-    struct ps5wl_gpud_rammap_run runs[] = {{0x40000, 0x100000}, {0x3f8000, 0x10000 + 0x8000}, {0x600000, 0x4000}};
-    runs[1] = (struct ps5wl_gpud_rammap_run){0x3f8000, 0x10000};   /* crosses guest offset 4 MiB */
-    void *base = NULL, *token = NULL;
-    CHECK(ops.map(NULL, runs, 3, &base, &token) == 0 && base && token && !((uintptr_t)base & 0x3fff));
+    const unsigned before = live_maps();
+    /* Runs placed back to back: one inside extent 0, one crossing the extent boundary, one in extent 1. */
+    const uint64_t total = 0x100000 + 0x10000 + 0x4000;
+    void *base = NULL;
+    CHECK(ops.reserve(NULL, total, 0x4000, &base) == 0 && base && !((uintptr_t)base & 0x3fff));
     uint8_t *w = base;
-    /* run 0 -> ext0 phys 1M + 0x40000; run 1 starts 0x8000 below the boundary. */
+    CHECK(ops.map(NULL, w, 0x40000, 0x100000) == 0);
+    CHECK(ops.map(NULL, w + 0x100000, 0x3f8000, 0x10000) == 0);    /* crosses guest offset 4 MiB */
+    CHECK(ops.map(NULL, w + 0x110000, 0x600000, 0x4000) == 0);
     CHECK(!memcmp(w, pm + 1 * MIB + 0x40000, 0x100000));
     CHECK(!memcmp(w + 0x100000, pm + 1 * MIB + 0x3f8000, 0x8000));                 /* ext0's last 32 KiB */
     CHECK(!memcmp(w + 0x100000 + 0x8000, pm + 16 * MIB, 0x8000));                   /* ext1's first 32 KiB, NOT adjacent physically */
     CHECK(!memcmp(w + 0x110000, pm + 16 * MIB + 0x200000, 0x4000));                 /* guest 0x600000 -> ext1 + 2 MiB */
-    /* No copy: a write through the window is the donated page. */
+    /* No copy: a write through the range is the donated page. */
     w[0x100000 + 0x8000 + 5] = 0xc7;
     CHECK(pm[16 * MIB + 5] == 0xc7);
-    CHECK(ops.unmap(NULL, token) == 0);
 
-    /* Refusals leave nothing mapped. */
-    struct ps5wl_gpud_rammap_run bad[] = {{0x100, 0x4000}};
-    CHECK(ops.map(NULL, bad, 1, &base, &token) == -EINVAL);                         /* not a 16 KiB group */
-    struct ps5wl_gpud_rammap_run beyond[] = {{8 * MIB - 0x4000, 0x8000}};
-    CHECK(ops.map(NULL, beyond, 1, &base, &token) == -EINVAL);
-    map_calls = 0; fail_map_at = 3;
-    unsigned before = live_maps(NULL);
-    CHECK(ops.map(NULL, runs, 3, &base, &token) == -EIO);                           /* third view fails: rolled back */
-    CHECK(live_maps(NULL) == before);
+    /* Unmap keeping the range: a reservation stays at the same address and takes new views there. */
+    munmap_calls = 0;
+    CHECK(ops.unmap(NULL, w, total, true) == 0 && live_maps() == before && munmap_calls == 0);   /* replaced in one call, never unmapped first */
+    CHECK(ops.map(NULL, w, 0x600000, 0x4000) == 0 && !memcmp(w, pm + 16 * MIB + 0x200000, 0x4000));
+    CHECK(ops.unmap(NULL, w, total, false) == 0 && live_maps() == before);
+
+    /* Refusals: nothing is mapped. */
+    CHECK(ops.reserve(NULL, total, 0x4000, &base) == 0);
+    w = base;
+    CHECK(ops.map(NULL, w, 0x100, 0x4000) == -EINVAL);                     /* not a 16 KiB group */
+    CHECK(ops.map(NULL, w, 8 * MIB - 0x4000, 0x8000) == -EINVAL);          /* beyond the guest's RAM */
+    CHECK(ops.map(NULL, w + 0x100, 0, 0x4000) == -EINVAL);                 /* unaligned address */
+    CHECK(ops.reserve(NULL, 0x100, 0x4000, &base) == -EINVAL);
+    CHECK(ops.reserve(NULL, total, 0x3000, &base) == -EINVAL && ops.reserve(NULL, total, 0x2000, &base) == -EINVAL);
+    CHECK(live_maps() == before);
+    /* A refused SDK view is an error; the caller unmaps what it placed. */
+    map_calls = 0; fail_map_at = 2;
+    CHECK(ops.map(NULL, w + 0x100000, 0x3f8000, 0x10000) == -ENOMEM);     /* the extent-1 half fails */
+    CHECK(live_maps() == before + 1);
     fail_map_at = 0;
-
-    /* If rollback itself fails, only the returned token can release the
-     * partially mapped reservation. It is not a usable scanout. */
-    base = token = NULL;
-    map_calls = 0; fail_map_at = 3; fail_unmap = 1;
-    CHECK(ops.map(NULL, runs, 3, &base, &token) == -EIO);
-    CHECK(base != NULL && token != NULL && live_maps(NULL) == before + 2);
-    CHECK(ops.unmap(NULL, token) == 0 && live_maps(NULL) == before);
-    fail_map_at = 0;
-
-    /* A failed unmap retains the token for a later retry; the retry frees it. */
-    CHECK(ops.map(NULL, runs, 3, &base, &token) == 0);
+    /* A failed unmap keeps the views (the pages may still be referenced); the retry removes them. */
     fail_unmap = 1;
-    CHECK(ops.unmap(NULL, token) == -EIO);
-    CHECK(ops.unmap(NULL, token) == 0);
-    puts("PS5 dumb-scanout window adapter: back-to-back SDK views across extents, no copy, fail-closed rollback PASS");
+    CHECK(ops.unmap(NULL, w, total, false) == -EIO && live_maps() == before + 1);
+    CHECK(ops.unmap(NULL, w, total, false) == 0 && live_maps() == before);
+    /* A reservation that cannot be re-made is reported. */
+    CHECK(ops.reserve(NULL, total, 0x4000, &base) == 0);
+    fail_reserve_fixed = 1;
+    CHECK(ops.unmap(NULL, base, total, true) == -EIO);
+    /* No room in the system's page tables: room says so and a map is refused before any view is made. */
+    CHECK(ops.room(NULL, MIB) == 1 && room_calls >= 1);
+    no_room = 1;
+    CHECK(ops.reserve(NULL, total, 0x4000, &base) == 0);
+    const unsigned views = live_maps();
+    CHECK(ops.room(NULL, MIB) == 0 && ops.map(NULL, base, 0x40000, 0x4000) == -ENOMEM && live_maps() == views);
+    no_room = 0;
+    CHECK(ops.map(NULL, base, 0x40000, 0x4000) == 0 && ops.unmap(NULL, base, total, false) == 0);
+    /* An aligned reservation: 2 MiB ranges line up with the donated 2 MiB blocks. */
+    void *wide = NULL;
+    CHECK(ops.reserve(NULL, 4 * MIB, 2 * MIB, &wide) == 0 && !((uintptr_t)wide & (2 * MIB - 1)));
+    puts("PS5 guest-page mapping backend: back-to-back SDK views across extents, no copy, kept reservations, refusals PASS");
     return 0;
 }

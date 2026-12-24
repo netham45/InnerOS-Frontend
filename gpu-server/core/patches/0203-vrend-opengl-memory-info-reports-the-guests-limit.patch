@@ -1,0 +1,29 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: OpenGL memory info reports the guest's limit
+
+GL_NVX_gpu_memory_info and GL_ATI_meminfo (VIRGL_CCMD_GET_MEMORY_INFO) answered with the host driver's heap, the whole console pool.  Once the
+core set the limits, the total is the video memory OpenGL is promised (SET_LIMITS gl_vram) and the free part that less the desktop's guest
+storage (gpud_guest_gl_bytes), as the capset's max_video_memory already is.
+---
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 0148050..defafa0 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -17360,6 +17360,17 @@ void vrend_renderer_get_meminfo(struct vrend_context *ctx, uint32_t res_handle)
+ 
+    info = (struct virgl_memory_info *)res->iov->iov_base;
+ 
++   /* ps5wl: the guest's limit, not the host driver's heap: OpenGL's video memory is the core's SET_LIMITS gl_vram, of which the desktop's
++    * guest storage is in use (KiB, as GL_NVX_gpu_memory_info and GL_ATI_meminfo report) */
++   uint64_t vram;
++   if (gpud_guest_limits(NULL, &vram)) {
++      const uint64_t used = gpud_guest_gl_bytes();
++      memset(info, 0, sizeof(*info));
++      info->total_device_memory = (uint32_t)(vram >> 10);
++      info->avail_device_memory = (uint32_t)((vram > used ? vram - used : 0) >> 10);
++      return;
++   }
++
+    if (has_feature(feat_nvx_gpu_memory_info)) {
+          GLint i;
+          glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &i);

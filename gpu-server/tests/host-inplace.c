@@ -28,6 +28,7 @@
 #include <wlr/util/log.h>
 
 #include "../../compositor/tests/rammap-fake-core.h"
+#include "gpud_guest.h"
 
 static volatile sig_atomic_t stop;
 static void handler(int sig) { (void)sig; stop = 1; }
@@ -44,46 +45,6 @@ void _wlr_log(enum wlr_log_importance importance, const char *fmt, ...)
     va_end(ap);
 }
 
-/* Dumb (2D) scanouts: the runs of guest RAM placed back to back in one range
- * (the PS5 compositor does this with SDK direct-memory views of the donated
- * pages). The window IS the guest file: MAP_SHARED, no copy. */
-struct fake_window { void *base; size_t len; };
-static int fake_dumb_map(void *opaque, const struct ps5wl_gpud_rammap_run *runs, unsigned n, void **base, void **token)
-{
-    (void)opaque;
-    size_t total = 0;
-    for (unsigned i = 0; i < n; i++) total += runs[i].length;
-    total = (total + 0x3fff) & ~(size_t)0x3fff;
-    /* 16 KiB aligned, like the console's reservations. */
-    char *raw = mmap(NULL, total + 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) return -ENOMEM;
-    char *range = (char *)(((uintptr_t)raw + 0x3fff) & ~(uintptr_t)0x3fff);
-    if (range > raw) munmap(raw, (size_t)(range - raw));
-    if (raw + total + 0x4000 > range + total) munmap(range + total, (size_t)(raw + total + 0x4000 - (range + total)));
-    size_t at = 0;
-    for (unsigned i = 0; i < n; i++) {
-        size_t len = (runs[i].length + 0x3fff) & ~(size_t)0x3fff;
-        if (mmap(range + at, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, guest_fd, (off_t)runs[i].offset) == MAP_FAILED) {
-            munmap(range, total);
-            return -EIO;
-        }
-        at += len;
-    }
-    struct fake_window *w = malloc(sizeof(*w));
-    if (!w) { munmap(range, total); return -ENOMEM; }
-    *w = (struct fake_window){range, total};
-    *base = range;
-    *token = w;
-    return 0;
-}
-static int fake_dumb_unmap(void *opaque, void *token)
-{
-    (void)opaque;
-    struct fake_window *w = token;
-    if (munmap(w->base, w->len)) return -errno;
-    free(w);
-    return 0;
-}
 /* GPUD_HOST_ACQUIRE_PROBE=<path>: the compositor's side of a scanout handle, in-process
  * (ps5wl_gpud_scanout_acquire/window/release only exist in-process). A is
  * [handle u64][23 desc words] -> [status i32][window va u64][bytes u64][ticket u32];
@@ -189,6 +150,8 @@ int main(int argc, char **argv)
         return 2;
     }
     fake_ram = (uint64_t)st.st_size;
+    /* Dumb (2D) scanouts and every other guest-page mapping: gpud maps the guest file itself (gpud_guest.h, host backend). */
+    setenv(GPUD_GUEST_MEM_ENV, argv[3], 1);
     atomic_store(&frame_ready, true);
     struct ps5wl_gpud_config config = {.vtest_path = argv[1], .render_path = argv[2]};
     int result = ps5wl_gpud_start(&config);
@@ -196,9 +159,6 @@ int main(int argc, char **argv)
     result = ps5wl_session_rammap_begin(fake_ram);
     if (!result) result = ps5wl_session_rammap_finish(false);
     if (result) { fprintf(stderr, "rammap arm failed: %d\n", result); return 1; }
-    static const struct ps5wl_gpud_dumb_ops dumb = {.map = fake_dumb_map, .unmap = fake_dumb_unmap};
-    result = ps5wl_gpud_dumb_enable(&dumb, NULL, fake_ram);
-    if (result) { fprintf(stderr, "dumb enable failed: %d\n", result); return 1; }
     if (getenv("GPUD_HOST_ACQUIRE_PROBE")) {
         pthread_t t;
         pthread_create(&t, NULL, acquire_probe, getenv("GPUD_HOST_ACQUIRE_PROBE"));

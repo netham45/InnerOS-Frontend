@@ -115,6 +115,11 @@ if meson.is_cross_build()
     # every thread this executable creates registers with gpud's stall registry (fatal-signal wait report, stall sampler): thread_register.c
     sources += ['src/backend/ps5/thread_register.c']
     ps5wl_only_link_args += ['-Wl,--wrap=pthread_create']
+    # The session holds the process heap's direct budget (ps5wl_host_heap_hold) in the routed heap below: a session without it would leave every block to the SDK
+    # allocator, whose pages are wired from domain 0.
+    if not get_option('alloc_census')
+      error('-Dsession=true needs -Dalloc_census=true (the process heap: common/bigheap)')
+    endif
     if get_option('alloc_census')
       # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
       # relocations already bound inside the Mesa shared objects or libc.
@@ -148,9 +153,19 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_thread_create',
       '-Wl,--export-dynamic-symbol=ps5wl_thread_join',
       '-Wl,--export-dynamic-symbol=ps5wl_thread_adopt',
-      # RADV's balloon wait lets go of gpud's renderer lock for its length (Mesa 0136; weak references; vtest.c, gpud_renderer_wait.h).
+      # RADV's sync wait lets go of gpud's renderer lock for its length (Mesa 0144; weak references; vtest.c, gpud_renderer_wait.h).
       '-Wl,--export-dynamic-symbol=ps5wl_gpud_renderer_wait_begin',
-      '-Wl,--export-dynamic-symbol=ps5wl_gpud_renderer_wait_end']
+      '-Wl,--export-dynamic-symbol=ps5wl_gpud_renderer_wait_end',
+      # Mesa's PS5 RADV winsys and Zink bind gpud's guest-page arena, storage hand-off, host-pointer import/retire notes and the page-table room check weakly
+      # (gpu-server/include/ps5wl_gpu_guest.h).
+      '-Wl,--export-dynamic-symbol=ps5wl_arena_alloc',
+      '-Wl,--export-dynamic-symbol=ps5wl_arena_free',
+      '-Wl,--export-dynamic-symbol=ps5wl_arena_device',
+      '-Wl,--export-dynamic-symbol=ps5wl_storage_take',
+      '-Wl,--export-dynamic-symbol=ps5wl_storage_probe',
+      '-Wl,--export-dynamic-symbol=ps5wl_host_pointer_imported',
+      '-Wl,--export-dynamic-symbol=ps5wl_host_pointer_retired',
+      '-Wl,--export-dynamic-symbol=ps5wl_gpu_map_room']
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'loader_fw_table.c']
@@ -158,24 +173,14 @@ if meson.is_cross_build()
     endforeach
     includes += include_directories(loader / 'include', loader, get_option('core_abi_dir'))
     deps += cc_session.find_library('kernel_sys')
-    if get_option('boot_reserve_mib') > 0
-      if get_option('donate_mib') <= get_option('boot_reserve_mib') or get_option('boot_reserve_mib') < 4
-        error('-Dboot_reserve_mib needs a donation larger than the reserve and at least 4 MiB slack')
-      endif
-      add_project_arguments('-DPS5WL_BOOT_RESERVE_MIB=' + get_option('boot_reserve_mib').to_string(), language: 'c')
-    endif
-    if get_option('donate_adaptive')
-      if get_option('donate_extent_mib') != 1024 or get_option('donate_mib') < 2048 or get_option('donate_mib') > 12288 or get_option('boot_reserve_mib') < 192
-        error('-Ddonate_adaptive needs whole 1 GiB DMAP extents and at least 192 MiB BOOT reserve')
-      endif
-      add_project_arguments('-DPS5WL_DONATE_ADAPTIVE=1', language: 'c')
-    endif
-    if get_option('donate_mib') > 0
+    if get_option('donate')
       if get_option('donate_c') == ''
-        error('-Ddonate_mib needs -Ddonate_c (ps5wl_donate.c)')
+        error('-Ddonate needs -Ddonate_c (ps5wl_donate.c)')
       endif
-      add_project_arguments('-DPS5WL_DONATE_MIB=' + get_option('donate_mib').to_string(),
-        '-DPS5WL_DONATE_EXTENT_MIB=' + get_option('donate_extent_mib').to_string(), language: 'c')
+      # Not sizes: the donation is sized at start from the free pool (session_ps5.c ps5_donate_dmap).  These are the compile-time contract of the
+      # session code and the core's boot recipe (ps5wl_boot_core.c): a donated BOOT in whole 1 GiB extents (the DMAP view), with the core's
+      # page-table reserve kept inside the donation (the recipe sizes the reserve; a nonzero value only says there is one).
+      add_project_arguments('-DPS5WL_DONATE_MIB=1024', '-DPS5WL_DONATE_EXTENT_MIB=1024', '-DPS5WL_BOOT_RESERVE_MIB=192', language: 'c')
       sources += [get_option('donate_c')]
       includes += include_directories(fs.parent(get_option('donate_c')))
     endif
@@ -253,17 +258,6 @@ if meson.is_cross_build()
   # alias diagnostic's SDK dlopen() of this library returned NULL on PS5.
   # This target has no libGL/Gallium or guest-core dependency.
   ps5_radv_dso = meson.project_source_root() / '../build/ps5/sysroot/lib/libvulkan.so.1'
-  if not get_option('session')
-    executable('ps5wl-venus-linear-alias',
-      ['tests/venus-linear-alias.c', 'src/backend/ps5/safety.c', pdisp_sources,
-        '../common/ps5log/ps5log.c'] + pf_sources,
-      include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
-      dependencies: [dependency('threads'), wlroots, wayland_server,
-        cc.find_library('kernel_sys'), cc.find_library('SceSystemService'), cc.find_library('SceVideoOut'),
-        declare_dependency(link_with: mouse_import)],
-      link_args: [ps5_radv_dso, ps5_runpath],
-      build_by_default: false)
-  endif
   occlusion_glslang = find_program('glslangValidator', 'glslang', native: true)
   occlusion_shaders = []
   foreach stage : ['vert', 'frag']
@@ -295,27 +289,6 @@ if meson.is_cross_build()
     link_args: [ps5_radv_dso, ps5_runpath],
     # safety.c's watchdog references the session's boot halt: the standalone
     # oracles exist only in the non-session configuration.
-    build_by_default: not get_option('session'))
-  # E2: the real in-process gpud (vrend/Zink) exporter against a separate
-  # importer device; the same Mesa/gpud DSO set and exports as the session ELF.
-  executable('ps5wl-zink-export',
-    ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
-      'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/direct_scanout.c',
-      'src/backend/ps5/guest_clock.c', zc_server_header,
-      zc_protocol_code, vulkan_trampolines] + pf_sources,
-    include_directories: includes + [
-      include_directories('src/backend/ps5'),
-      include_directories('../common/ps5log'),
-      include_directories('../gpu-server/include'),
-      include_directories('../build/mesa/sources/mesa-26.2.0/src/vulkan/util'),
-      include_directories('../build/ps5/sysroot/include/wlroots-0.20'),
-      include_directories('../build/ps5/sysroot/include/pixman-1')],
-    dependencies: deps + [dependency('threads'), wayland_server,
-      cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
-      cc.find_library('SceSystemService')],
-    link_args: ['-Wl,--no-as-needed', '-lgallium-26.2.0', '-Wl,--as-needed',
-      ps5_radv_dso, ps5_runpath,
-      '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted'],
     build_by_default: not get_option('session'))
 endif
 if not meson.is_cross_build()

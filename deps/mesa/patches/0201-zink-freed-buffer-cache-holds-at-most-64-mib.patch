@@ -1,0 +1,28 @@
+Zink: the cache of freed buffers holds at most 64 MiB.
+
+Zink sized its cache of freed buffers (pb_cache) from an eighth of all memory heaps. On the PS5 the one heap is the whole memory pool,
+so the GPU server's Zink could keep 1.46 GiB of dead buffers, all of it the server's arena (guest RAM), and buffers only expire when
+another buffer is allocated or freed: an idle desktop keeps them. The cache is now at most 64 MiB, enough for a frame's churn.
+
+Host test: tests/zink-guest-storage.c part 6 (256 MiB of GL buffers deleted on Zink over lavapipe: resident memory falls back to
+within 80 MiB of where it was).
+
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index 7824399..fb8e4cf 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -1356,10 +1356,12 @@ zink_bo_init(struct zink_screen *screen)
+    uint64_t total_mem = 0;
+    for (uint32_t i = 0; i < screen->info.mem_props.memoryHeapCount; ++i)
+       total_mem += screen->info.mem_props.memoryHeaps[i].size;
+-   /* Create managers. */
++   /* Create managers. The cache of freed buffers holds at most 64 MiB: on the PS5 the heap is the whole memory pool, an eighth of it
++    * is 1.46 GiB, and what the cache holds is the GPU server's guest RAM, which an idle desktop (nothing allocated or freed, so
++    * nothing expires) would keep for ever. 64 MiB still serves a frame's churn of buffers. */
+    pb_cache_init(&screen->pb.bo_cache, screen->info.mem_props.memoryTypeCount,
+                  500000, 1.5f, 0,
+-                 total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
++                 MIN2(total_mem / 8, UINT64_C(64) << 20), offsetof(struct zink_bo, cache_entry), screen,
+                  (void*)bo_destroy, (void*)bo_can_reclaim);
+ 
+    if (!pb_slabs_init(&screen->pb.bo_slabs,

@@ -1,0 +1,677 @@
+PS5 cache DB: the index in memory is one flat array of 32-byte slots.
+
+The shader cache database kept one ralloc'd entry per cache entry (32 bytes, 80 with the ralloc header) in a pointer hash table: about 128
+bytes of heap per entry. The GPU server's RADV cache (2 GiB, the user's setting, kept) held 546,419 entries: 68 MiB of the server's heap
+for the index alone. Now the entries are inline in one open-addressed array keyed by their hash (linear probing, at most seven eighths
+full, removal by moving the following entries back, no tombstones): 32 bytes a slot, 37 to 73 bytes an entry (42 measured at 200,000).
+The data offset keeps 62 bits (the two flags take the rest); the index file offset is 32 bits (an entry that would sit past 4 GiB of index
+file is not written, far beyond the 2 GiB limit's entries). Entries move when the array grows or one is removed, so the list of access
+times not yet in the index file keeps hashes, a compaction's snapshot finds its entries again by hash at the swap, and the entry to remove
+is named by its hash.
+
+Host test: tests/cache-db-index.sh (the real mesa_cache_db.c: heap per entry owned and loaded shared, reads, removals, a duplicate
+write; the index before this patch measures 130.7 bytes per entry and fails it). tests/cache-db-reads.sh and cache-db-time.sh pass.
+
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+index ef5ecb4..c58b160 100644
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -24,11 +24,10 @@
+ 
+ #include "crc32.h"
+ #include "disk_cache.h"
+-#include "hash_table.h"
++#include "macros.h"
+ #include "mesa-blake3.h"
+ #include "mesa_cache_db.h"
+ #include "os_time.h"
+-#include "ralloc.h"
+ #include "u_atomic.h"
+ #include "u_debug.h"
+ #include "u_qsort.h"
+@@ -55,16 +54,133 @@ struct PACKED mesa_index_db_file_entry {
+    uint64_t cache_db_file_offset;
+ };
+ 
++/* The index in memory: one open-addressed array of these, keyed by the entry's hash (linear probing from hash & index_mask; a hash of 0 is an
++ * empty slot, and an index entry's hash is never 0: mesa_db_index_entry_valid), at most seven eighths full (a miss then reads about a
++ * kilobyte of slots). It was one ralloc'd entry per cache entry in a pointer hash table, about 128 bytes per entry: 68 MiB for the 546,000
++ * entries of the GPU server's 2 GiB cache. A slot is 32 bytes, 37 to 73 per entry. Entries move when the array grows and when one is
++ * removed, so nothing keeps a pointer to one across an insertion or a removal (the list of unwritten access times keeps hashes). Under the
++ * database lock, like the table before. */
+ struct mesa_index_db_hash_entry {
+-   uint64_t cache_db_file_offset;
+-   uint64_t index_db_file_offset;
++   uint64_t hash;
++   uint64_t cache_db_file_offset : 62;
++   uint64_t evicted : 1;
++   /* The access time in memory is newer than the index file's (owned). */
++   uint64_t time_dirty : 1;
+    uint64_t last_access_time;
+    uint32_t size;
+-   bool evicted;
+-   /* The access time in memory is newer than the index file's (owned). */
+-   bool time_dirty;
++   uint32_t index_db_file_offset; /* the index file stays under 4 GiB: at most 2 GiB of data in entries of 29 bytes or more */
+ };
+ 
++_Static_assert(sizeof(struct mesa_index_db_hash_entry) == 32, "one index slot is 32 bytes");
++
++static struct mesa_index_db_hash_entry *
++mesa_db_index_find(struct mesa_cache_db *db, uint64_t hash)
++{
++   if (!db->index_slots || !hash)
++      return NULL;
++
++   for (uint32_t i = hash & db->index_mask;; i = (i + 1) & db->index_mask) {
++      struct mesa_index_db_hash_entry *const slot = &db->index_slots[i];
++
++      if (slot->hash == hash)
++         return slot;
++      if (!slot->hash)
++         return NULL;
++   }
++}
++
++/* Room for count entries without growing; false: no memory (the index is as it was). */
++static bool
++mesa_db_index_reserve(struct mesa_cache_db *db, size_t count)
++{
++   const size_t capacity = db->index_slots ? (size_t)db->index_mask + 1 : 0;
++
++   if (count <= capacity / 8 * 7)
++      return true;
++
++   size_t grown = MAX2(capacity, 64);
++   while (count > grown / 8 * 7)
++      grown *= 2;
++   if (grown > (size_t)UINT32_MAX + 1)
++      return false;
++
++   struct mesa_index_db_hash_entry *const slots = calloc(grown, sizeof(*slots));
++   if (!slots)
++      return false;
++
++   for (size_t i = 0; i < capacity; i++) {
++      if (!db->index_slots[i].hash)
++         continue;
++      uint32_t j = db->index_slots[i].hash & (grown - 1);
++      while (slots[j].hash)
++         j = (j + 1) & (grown - 1);
++      slots[j] = db->index_slots[i];
++   }
++   free(db->index_slots);
++   db->index_slots = slots;
++   db->index_mask = grown - 1;
++
++   return true;
++}
++
++/* The entry of hash, a new one (all but the hash zero) if there was none; NULL: no memory. */
++static struct mesa_index_db_hash_entry *
++mesa_db_index_insert(struct mesa_cache_db *db, uint64_t hash)
++{
++   struct mesa_index_db_hash_entry *slot = mesa_db_index_find(db, hash);
++
++   if (slot)
++      return slot;
++   if (!hash || !mesa_db_index_reserve(db, (size_t)db->index_count + 1))
++      return NULL;
++
++   uint32_t i = hash & db->index_mask;
++   while (db->index_slots[i].hash)
++      i = (i + 1) & db->index_mask;
++   slot = &db->index_slots[i];
++   *slot = (struct mesa_index_db_hash_entry){ .hash = hash };
++   db->index_count++;
++
++   return slot;
++}
++
++/* Linear probing's removal without tombstones: the entries after the hole that probed past it move back into it. */
++static void
++mesa_db_index_remove(struct mesa_cache_db *db, uint64_t hash)
++{
++   struct mesa_index_db_hash_entry *const slot = mesa_db_index_find(db, hash);
++
++   if (!slot)
++      return;
++
++   uint32_t hole = slot - db->index_slots;
++   for (uint32_t i = (hole + 1) & db->index_mask; db->index_slots[i].hash; i = (i + 1) & db->index_mask) {
++      const uint32_t home = db->index_slots[i].hash & db->index_mask;
++
++      /* the entry at i may fill the hole if its home is not in (hole, i] (cyclically) */
++      if (((i - home) & db->index_mask) >= ((i - hole) & db->index_mask)) {
++         db->index_slots[hole] = db->index_slots[i];
++         hole = i;
++      }
++   }
++   db->index_slots[hole] = (struct mesa_index_db_hash_entry){0};
++   db->index_count--;
++}
++
++static void
++mesa_db_index_clear(struct mesa_cache_db *db)
++{
++   free(db->index_slots);
++   db->index_slots = NULL;
++   db->index_mask = 0;
++   db->index_count = 0;
++}
++
++#define mesa_db_index_foreach(db, entry)                                                                                          \
++   for (struct mesa_index_db_hash_entry *entry = (db)->index_slots;                                                               \
++        (db)->index_slots && entry <= &(db)->index_slots[(db)->index_mask]; entry++)                                               \
++      if (entry->hash)
++
+ static inline bool mesa_db_seek_end(FILE *file)
+ {
+    return !fseek(file, 0, SEEK_END);
+@@ -355,9 +471,10 @@ mesa_db_update_index(struct mesa_cache_db *db)
+    if (!mesa_db_seek(db->index.file, db->index.offset))
+       return false;
+ 
+-   old_entries = _mesa_hash_table_num_entries(&db->index_db->table);
++   old_entries = db->index_count;
+    new_entries = (file_length - db->index.offset) / sizeof(*index_entries);
+-   _mesa_hash_table_reserve(&db->index_db->table, old_entries + new_entries);
++   if (!mesa_db_index_reserve(db, old_entries + new_entries))
++      return false;
+ 
+    new_index_size = new_entries * sizeof(*index_entries);
+    index_entries = malloc(new_index_size);
+@@ -366,10 +483,10 @@ mesa_db_update_index(struct mesa_cache_db *db)
+ 
+    for (i = 0, index_entry = index_entries; i < new_entries; i++, index_entry++) {
+       /* Check whether the index entry looks valid or we have a corrupted DB */
+-      if (!mesa_db_index_entry_valid(index_entry))
++      if (!mesa_db_index_entry_valid(index_entry) || db->index.offset > UINT32_MAX)
+          break;
+ 
+-      hash_entry = rzalloc(db->mem_ctx, struct mesa_index_db_hash_entry);
++      hash_entry = mesa_db_index_insert(db, index_entry->hash);
+       if (!hash_entry)
+          break;
+ 
+@@ -377,8 +494,8 @@ mesa_db_update_index(struct mesa_cache_db *db)
+       hash_entry->index_db_file_offset = db->index.offset;
+       hash_entry->last_access_time = index_entry->last_access_time;
+       hash_entry->size = index_entry->size;
+-
+-      _mesa_hash_table_u64_insert(db->index_db, index_entry->hash, hash_entry);
++      hash_entry->evicted = false;
++      hash_entry->time_dirty = false;
+ 
+       db->index.offset += sizeof(*index_entry);
+    }
+@@ -395,9 +512,8 @@ error:
+ static void
+ mesa_db_hash_table_reset(struct mesa_cache_db *db)
+ {
+-   _mesa_hash_table_u64_clear(db->index_db);
+-   ralloc_free(db->mem_ctx);
+-   db->mem_ctx = ralloc_context(NULL);
++   mesa_db_index_clear(db);
++   db->dirty_times = 0;
+ }
+ 
+ static bool
+@@ -505,9 +621,9 @@ mesa_db_write_times(struct mesa_cache_db *db)
+       return true;
+ 
+    for (unsigned i = 0; i < db->dirty_times; i++) {
+-      struct mesa_index_db_hash_entry *hash_entry = db->dirty_list[i];
++      struct mesa_index_db_hash_entry *hash_entry = mesa_db_index_find(db, db->dirty_list[i]);
+ 
+-      if (!hash_entry->time_dirty)
++      if (!hash_entry || !hash_entry->time_dirty)
+          continue;
+ 
+       if (pread(fd, &index_entry, sizeof(index_entry), hash_entry->index_db_file_offset) != sizeof(index_entry) ||
+@@ -658,9 +774,10 @@ static uint32_t blob_file_size(uint32_t blob_size)
+    return sizeof(struct mesa_cache_db_file_entry) + blob_size;
+ }
+ 
++/* remove_hash: the entry to drop (0: none). The entries are not moved while the array of pointers to them lives: nothing is inserted or removed
++ * before the reload at the end. */
+ static bool
+-mesa_db_compact(struct mesa_cache_db *db, int64_t blob_size,
+-                struct mesa_index_db_hash_entry *remove_entry)
++mesa_db_compact(struct mesa_cache_db *db, int64_t blob_size, uint64_t remove_hash)
+ {
+    uint32_t num_entries, buffer_size = sizeof(struct mesa_index_db_file_entry);
+    struct mesa_db_file_header cache_header, index_header;
+@@ -673,10 +790,10 @@ mesa_db_compact(struct mesa_cache_db *db, int64_t blob_size,
+ 
+ 
+    /* reload index to sync the last access times */
+-   if (!remove_entry && !mesa_db_reload(db))
++   if (!remove_hash && !mesa_db_reload(db))
+       return false;
+ 
+-   num_entries = _mesa_hash_table_num_entries(&db->index_db->table);
++   num_entries = db->index_count;
+    if (!num_entries)
+       return true;
+ 
+@@ -697,9 +814,9 @@ mesa_db_compact(struct mesa_cache_db *db, int64_t blob_size,
+        index_header.uuid != db->uuid)
+       goto cleanup;
+ 
+-   hash_table_foreach(&db->index_db->table, entry) {
+-      entries[i] = entry->data;
+-      entries[i]->evicted = (entries[i] == remove_entry);
++   mesa_db_index_foreach(db, entry) {
++      entries[i] = entry;
++      entries[i]->evicted = entry->hash == remove_hash;
+       buffer_size = MAX2(buffer_size, blob_file_size(entries[i]->size));
+       i++;
+    }
+@@ -841,29 +958,18 @@ mesa_cache_db_open_impl(struct mesa_cache_db *db, const char *cache_path, bool o
+       db->owned = true;
+    }
+ 
+-   db->mem_ctx = ralloc_context(NULL);
+-   if (!db->mem_ctx)
+-      goto close_locks;
+-
+    simple_mtx_init(&db->flock_mtx, mtx_plain);
+    simple_mtx_init(&db->write_mtx, mtx_plain);
+ 
+-   db->index_db = _mesa_hash_table_u64_create(NULL);
+-   if (!db->index_db)
+-      goto destroy_mtx;
+-
+    if (!mesa_db_load(db, false))
+-      goto destroy_hash;
++      goto destroy_mtx;
+ 
+    return true;
+ 
+-destroy_hash:
+-   _mesa_hash_table_u64_destroy(db->index_db);
+ destroy_mtx:
++   mesa_db_index_clear(db);
+    simple_mtx_destroy(&db->write_mtx);
+    simple_mtx_destroy(&db->flock_mtx);
+-
+-   ralloc_free(db->mem_ctx);
+ close_locks:
+    for (unsigned i = 0; i < 2; i++) {
+       if (db->lock_fds[i] >= 0)
+@@ -928,10 +1034,9 @@ mesa_cache_db_close(struct mesa_cache_db *db)
+ 
+    free(db->dirty_list);
+ 
+-   _mesa_hash_table_u64_destroy(db->index_db);
++   mesa_db_index_clear(db);
+    simple_mtx_destroy(&db->write_mtx);
+    simple_mtx_destroy(&db->flock_mtx);
+-   ralloc_free(db->mem_ctx);
+ 
+    mesa_db_free_file(&db->index);
+    mesa_db_free_file(&db->cache);
+@@ -982,7 +1087,7 @@ mesa_db_note_hit(struct mesa_cache_db *db, struct mesa_index_db_hash_entry *hash
+    }
+ 
+    hash_entry->time_dirty = true;
+-   db->dirty_list[db->dirty_times++] = hash_entry;
++   db->dirty_list[db->dirty_times++] = hash_entry->hash;
+ }
+ 
+ /* With the lock: takes the batch when it is 256 entries and none is being written. Returns its length (0: none). The batch counts as a reader of the files of the
+@@ -999,21 +1104,28 @@ mesa_db_take_times(struct mesa_cache_db *db, struct mesa_db_time_update **update
+    if (!*updates)
+       return 0;
+ 
++   unsigned taken = 0;
+    for (unsigned i = 0; i < count; i++) {
+-      struct mesa_index_db_hash_entry *hash_entry = db->dirty_list[i];
++      struct mesa_index_db_hash_entry *hash_entry = mesa_db_index_find(db, db->dirty_list[i]);
+ 
+-      (*updates)[i].index_offset = hash_entry->index_db_file_offset;
+-      (*updates)[i].time = hash_entry->last_access_time;
++      if (!hash_entry)
++         continue;
++      (*updates)[taken].index_offset = hash_entry->index_db_file_offset;
++      (*updates)[taken++].time = hash_entry->last_access_time;
+       hash_entry->time_dirty = false;
+    }
+    db->dirty_times = 0;
++   if (!taken) {
++      free(*updates);
++      return 0;
++   }
+    *fd = fileno(db->index.file);
+    *generation = p_atomic_read(&db->generation);
+    *slot = db->fgen & 1;
+    p_atomic_inc(&db->reads_busy[*slot]);
+    p_atomic_set(&db->times_busy, 1);
+ 
+-   return count;
++   return taken;
+ }
+ 
+ /* Without the lock. A compaction's swap that happens meanwhile bumps the generation: the rest of the batch is dropped (the times stay in memory). */
+@@ -1080,7 +1192,6 @@ mesa_db_pwrite(int fd, const void *buffer, size_t size, uint64_t offset)
+  *
+  * Called with write_mtx and without the database lock. */
+ struct mesa_db_snap {
+-   struct mesa_index_db_hash_entry *entry;
+    uint64_t hash, time, cache_offset, index_offset, new_cache_offset, new_index_offset;
+    uint32_t size;
+    bool evicted;
+@@ -1109,8 +1220,7 @@ snap_sort_offset(const void *_a, const void *_b, void *arg)
+ }
+ 
+ static bool
+-mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size,
+-                      struct mesa_index_db_hash_entry *remove_entry)
++mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size, uint64_t remove_hash)
+ {
+    const uint64_t header_size = sizeof(struct mesa_db_file_header);
+    struct mesa_index_db_file_entry *old_index = NULL, *new_index = NULL;
+@@ -1131,19 +1241,17 @@ mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size,
+       simple_mtx_unlock(&db->flock_mtx);
+       return false;
+    }
+-   n = _mesa_hash_table_num_entries(&db->index_db->table);
++   n = db->index_count;
+    snap = n ? calloc(n, sizeof(*snap)) : NULL;
+    if (!snap) {
+       simple_mtx_unlock(&db->flock_mtx);
+       return !n;
+    }
+    i = 0;
+-   hash_table_foreach(&db->index_db->table, entry) {
+-      struct mesa_index_db_hash_entry *hash_entry = entry->data;
+-
++   mesa_db_index_foreach(db, hash_entry) {
+       snap[i++] = (struct mesa_db_snap){
+-         .entry = hash_entry, .time = hash_entry->last_access_time, .cache_offset = hash_entry->cache_db_file_offset,
+-         .index_offset = hash_entry->index_db_file_offset, .size = hash_entry->size, .evicted = hash_entry == remove_entry,
++         .hash = hash_entry->hash, .time = hash_entry->last_access_time, .cache_offset = hash_entry->cache_db_file_offset,
++         .index_offset = hash_entry->index_db_file_offset, .size = hash_entry->size, .evicted = hash_entry->hash == remove_hash,
+       };
+    }
+    index_bytes = db->index.offset - header_size;
+@@ -1173,10 +1281,9 @@ mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size,
+       const uint64_t slot = (snap[i].index_offset - header_size) / sizeof(*old_index);
+ 
+       if (snap[i].index_offset < header_size || (slot + 1) * sizeof(*old_index) > index_bytes ||
+-          !mesa_db_index_entry_valid(&old_index[slot]) ||
++          !mesa_db_index_entry_valid(&old_index[slot]) || old_index[slot].hash != snap[i].hash ||
+           old_index[slot].cache_db_file_offset != snap[i].cache_offset || old_index[slot].size != snap[i].size)
+          goto cleanup;
+-      snap[i].hash = old_index[slot].hash;
+       buffer_size = MAX2(buffer_size, blob_file_size(snap[i].size));
+    }
+    buffer = malloc(buffer_size);
+@@ -1273,25 +1380,29 @@ mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size,
+       db->fgen++;
+       p_atomic_inc(&db->generation);
+ 
++      /* no writer ran since the snapshot (write_mtx): every entry is still there; the evicted ones are marked before any goes (a removal
++       * moves entries) */
+       for (i = 0; i < n; i++) {
++         struct mesa_index_db_hash_entry *const hash_entry = mesa_db_index_find(db, snap[i].hash);
++
+          if (snap[i].evicted) {
+-            snap[i].entry->evicted = true;
++            hash_entry->evicted = true;
+          } else {
+-            snap[i].entry->cache_db_file_offset = snap[i].new_cache_offset;
+-            snap[i].entry->index_db_file_offset = snap[i].new_index_offset;
++            hash_entry->cache_db_file_offset = snap[i].new_cache_offset;
++            hash_entry->index_db_file_offset = snap[i].new_index_offset;
+          }
+       }
+       /* the list of entries whose access times are not in the index file yet must not name an entry that is about to go */
+       for (unsigned k = 0; k < db->dirty_times; k++) {
+-         if (!db->dirty_list[k]->evicted)
++         const struct mesa_index_db_hash_entry *const hash_entry = mesa_db_index_find(db, db->dirty_list[k]);
++
++         if (hash_entry && !hash_entry->evicted)
+             db->dirty_list[j++] = db->dirty_list[k];
+       }
+       db->dirty_times = j;
+       for (i = 0; i < n; i++) {
+-         if (!snap[i].evicted)
+-            continue;
+-         _mesa_hash_table_u64_remove(db->index_db, snap[i].hash);
+-         ralloc_free(snap[i].entry);
++         if (snap[i].evicted)
++            mesa_db_index_remove(db, snap[i].hash);
+       }
+ 
+       old_cache_file = db->cache.file;
+@@ -1370,7 +1481,7 @@ mesa_cache_db_read_owned(struct mesa_cache_db *db, const uint8_t *cache_key_160b
+    if (!mesa_db_lock(db))
+       return NULL;
+ 
+-   hash_entry = db->alive ? _mesa_hash_table_u64_search(db->index_db, hash) : NULL;
++   hash_entry = db->alive ? mesa_db_index_find(db, hash) : NULL;
+    if (!hash_entry) {
+       mesa_db_unlock(db);
+       return NULL;
+@@ -1416,7 +1527,7 @@ mesa_cache_db_read_owned(struct mesa_cache_db *db, const uint8_t *cache_key_160b
+    /* The access time goes to memory under the lock; the index file's copy in batches, without it. */
+    if (mesa_db_lock(db)) {
+       if (db->alive && generation == p_atomic_read(&db->generation)) {
+-         hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
++         hash_entry = mesa_db_index_find(db, hash);
+          if (hash_entry)
+             mesa_db_note_hit(db, hash_entry);
+          update_count = mesa_db_take_times(db, &updates, &fd, &time_generation, &time_slot);
+@@ -1464,7 +1575,7 @@ mesa_cache_db_read_entry(struct mesa_cache_db *db,
+    if (!mesa_db_refresh(db))
+       goto fail_fatal;
+ 
+-   hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
++   hash_entry = mesa_db_index_find(db, hash);
+    if (!hash_entry)
+       goto fail;
+ 
+@@ -1557,7 +1668,7 @@ mesa_cache_db_entry_write_owned(struct mesa_cache_db *db, const uint8_t *cache_k
+          simple_mtx_unlock(&db->flock_mtx);
+          goto out;
+       }
+-      if (_mesa_hash_table_u64_search(db->index_db, hash)) {
++      if (mesa_db_index_find(db, hash)) {
+          /* The same shader may be queued more than once. A matching key already
+           * in the database is a successful cache put, not a failed write. */
+          simple_mtx_unlock(&db->flock_mtx);
+@@ -1579,12 +1690,15 @@ mesa_cache_db_entry_write_owned(struct mesa_cache_db *db, const uint8_t *cache_k
+       /* a compaction that failed (no room for the copy, say) is not tried again at every write */
+       if (db->compact_failed_ns && mesa_cache_db_now_ns() - db->compact_failed_ns < 30000000000ull)
+          goto out;
+-      if (!mesa_db_compact_owned(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)), NULL)) {
++      if (!mesa_db_compact_owned(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)), 0)) {
+          db->compact_failed_ns = mesa_cache_db_now_ns();
+          goto out;
+       }
+    }
+ 
++   if (index_offset > UINT32_MAX)
++      goto out;
++
+    memcpy(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key));
+    cache_entry.crc = util_hash_crc32(blob, blob_size);
+    cache_entry.size = blob_size;
+@@ -1602,14 +1716,13 @@ mesa_cache_db_entry_write_owned(struct mesa_cache_db *db, const uint8_t *cache_k
+    if (db->alive && generation == p_atomic_read(&db->generation)) {
+       if (failed) {
+          mesa_db_zap(db);
+-      } else if ((hash_entry = rzalloc(db->mem_ctx, struct mesa_index_db_hash_entry))) {
++      } else if ((hash_entry = mesa_db_index_insert(db, hash))) {
+          hash_entry->cache_db_file_offset = data_offset;
+          hash_entry->index_db_file_offset = index_offset;
+          hash_entry->last_access_time = index_entry.last_access_time;
+          hash_entry->size = index_entry.size;
+          db->data_end = data_offset + blob_file_size(blob_size);
+          db->index.offset = index_offset + sizeof(index_entry);
+-         _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
+          ok = true;
+       }
+    }
+@@ -1634,7 +1747,7 @@ mesa_cache_db_entry_remove_owned(struct mesa_cache_db *db, const uint8_t *cache_
+    simple_mtx_lock(&db->write_mtx);
+ 
+    simple_mtx_lock(&db->flock_mtx);
+-   hash_entry = db->alive ? _mesa_hash_table_u64_search(db->index_db, hash) : NULL;
++   hash_entry = db->alive ? mesa_db_index_find(db, hash) : NULL;
+    offset = hash_entry ? hash_entry->cache_db_file_offset : 0;
+    simple_mtx_unlock(&db->flock_mtx);
+ 
+@@ -1643,7 +1756,7 @@ mesa_cache_db_entry_remove_owned(struct mesa_cache_db *db, const uint8_t *cache_
+        mesa_db_pread(db->lock_fds[0], &cache_entry, sizeof(cache_entry), offset) &&
+        mesa_db_cache_entry_valid(&cache_entry) &&
+        !memcmp(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key)))
+-      ok = mesa_db_compact_owned(db, 0, hash_entry);
++      ok = mesa_db_compact_owned(db, 0, hash);
+ 
+    simple_mtx_unlock(&db->write_mtx);
+ 
+@@ -1676,15 +1789,14 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+       goto fail_fatal;
+ 
+    if (!mesa_cache_db_has_space_locked(db, blob_size)) {
+-      if (!mesa_db_compact(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)),
+-                           NULL))
++      if (!mesa_db_compact(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)), 0))
+          goto fail_fatal;
+    } else {
+       if (!mesa_db_update_index(db))
+          goto fail_fatal;
+    }
+ 
+-   hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
++   hash_entry = mesa_db_index_find(db, hash);
+    if (hash_entry) {
+       hash_entry = NULL;
+       /* The same shader may be queued more than once. A matching key already
+@@ -1706,15 +1818,11 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+    index_entry.last_access_time = mesa_cache_db_now_ns();
+    index_entry.cache_db_file_offset = ftell(db->cache.file);
+ 
+-   hash_entry = rzalloc(db->mem_ctx, struct mesa_index_db_hash_entry);
+-   if (!hash_entry)
++   const long index_offset = ftell(db->index.file);
++   if (index_offset < 0 || index_offset > UINT32_MAX ||
++       !mesa_db_index_reserve(db, (size_t)db->index_count + 1))
+       goto fail;
+ 
+-   hash_entry->cache_db_file_offset = index_entry.cache_db_file_offset;
+-   hash_entry->index_db_file_offset = ftell(db->index.file);
+-   hash_entry->last_access_time = index_entry.last_access_time;
+-   hash_entry->size = index_entry.size;
+-
+    if (!mesa_db_write(db->cache.file, &cache_entry) ||
+        !mesa_db_write_data(db->cache.file, blob, blob_size) ||
+        !mesa_db_write(db->index.file, &index_entry))
+@@ -1725,7 +1833,12 @@ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+ 
+    db->index.offset = ftell(db->index.file);
+ 
+-   _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
++   /* room was reserved above: the insertion cannot fail */
++   hash_entry = mesa_db_index_insert(db, hash);
++   hash_entry->cache_db_file_offset = index_entry.cache_db_file_offset;
++   hash_entry->index_db_file_offset = index_offset;
++   hash_entry->last_access_time = index_entry.last_access_time;
++   hash_entry->size = index_entry.size;
+ 
+    mesa_db_unlock(db);
+ 
+@@ -1736,8 +1849,6 @@ fail_fatal:
+ fail:
+    mesa_db_unlock(db);
+ 
+-   ralloc_free(hash_entry);
+-
+    return false;
+ }
+ 
+@@ -1761,7 +1872,7 @@ mesa_cache_db_entry_remove(struct mesa_cache_db *db,
+    if (!mesa_db_refresh(db))
+       goto fail_fatal;
+ 
+-   hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
++   hash_entry = mesa_db_index_find(db, hash);
+    if (!hash_entry)
+       goto fail;
+ 
+@@ -1773,7 +1884,7 @@ mesa_cache_db_entry_remove(struct mesa_cache_db *db,
+    if (memcmp(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key)))
+       goto fail;
+ 
+-   if (!mesa_db_compact(db, 0, hash_entry))
++   if (!mesa_db_compact(db, 0, hash))
+       goto fail_fatal;
+ 
+    mesa_db_unlock(db);
+@@ -1845,12 +1956,10 @@ mesa_cache_db_eviction_score_owned(struct mesa_cache_db *db)
+    double eviction_score = 0;
+ 
+    simple_mtx_lock(&db->flock_mtx);
+-   n = db->alive ? _mesa_hash_table_num_entries(&db->index_db->table) : 0;
++   n = db->alive ? db->index_count : 0;
+    snap = n ? calloc(n, sizeof(*snap)) : NULL;
+    if (snap) {
+-      hash_table_foreach(&db->index_db->table, entry) {
+-         const struct mesa_index_db_hash_entry *hash_entry = entry->data;
+-
++      mesa_db_index_foreach(db, hash_entry) {
+          snap[i].time = hash_entry->last_access_time;
+          snap[i++].size = hash_entry->size;
+       }
+@@ -1896,13 +2005,13 @@ mesa_cache_db_eviction_score(struct mesa_cache_db *db)
+    if (!db->owned && !mesa_db_reload(db))
+       goto fail_fatal;
+ 
+-   num_entries = _mesa_hash_table_num_entries(&db->index_db->table);
++   num_entries = db->index_count;
+    entries = calloc(num_entries, sizeof(*entries));
+    if (!entries)
+       goto fail;
+ 
+-   hash_table_foreach(&db->index_db->table, entry)
+-      entries[i++] = entry->data;
++   mesa_db_index_foreach(db, entry)
++      entries[i++] = entry;
+ 
+    util_qsort_r(entries, num_entries, sizeof(*entries),
+                 entry_sort_lru, db);
+diff --git a/src/util/mesa_cache_db.h b/src/util/mesa_cache_db.h
+index bf0715c..16bbbdb 100644
+--- a/src/util/mesa_cache_db.h
++++ b/src/util/mesa_cache_db.h
+@@ -31,12 +31,14 @@ struct mesa_cache_db_file {
+ struct mesa_index_db_hash_entry;
+ 
+ struct mesa_cache_db {
+-   struct hash_table_u64 *index_db;
++   /* The index in memory (mesa_cache_db.c): index_slots[index_mask + 1] (NULL while empty), index_count of them in use. */
++   struct mesa_index_db_hash_entry *index_slots;
++   uint32_t index_mask;
++   uint32_t index_count;
+    struct mesa_cache_db_file cache;
+    struct mesa_cache_db_file index;
+    uint64_t max_cache_size;
+    simple_mtx_t flock_mtx;
+-   void *mem_ctx;
+    uint64_t uuid;
+    bool alive;
+    /* Opened by mesa_cache_db_open_exclusive: this process alone uses the
+@@ -46,8 +48,8 @@ struct mesa_cache_db {
+     * streams can be reopened without letting go. */
+    int lock_fds[2];
+    /* Access times read hits changed in memory but not yet in the index file:
+-    * the entries (dirty_list, dirty_times of dirty_cap used). */
+-   struct mesa_index_db_hash_entry **dirty_list;
++    * the entries' hashes (dirty_list, dirty_times of dirty_cap used). */
++   uint64_t *dirty_list;
+    unsigned dirty_times;
+    unsigned dirty_cap;
+    /* An owned database's hits read the data file without the lock (pread on

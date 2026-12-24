@@ -44,7 +44,7 @@ static inline int ps5wl_core_ctl_raw(unsigned op, void *args) {
 #define FE_CTL_SLOTS 8u
 static const char *const fe_ctl_names[] = {
 	"none", "init", "boot", "halt", "state", "spawn", "wait", "log_read", "snapshot", "frame_read", "reset", "attach",
-	"lifecycle", "console", "bridge", "detach", "prepare", "ram", "rammap", "dmempool", "balloon",
+	"lifecycle", "console", "bridge", "detach", "prepare", "ram", "rammap",
 };
 static struct {
 	atomic_ullong n, err, us_sum, us_max;
@@ -71,8 +71,7 @@ static unsigned fe_ctl_cmd(unsigned op, const void *args) {
 	if (!args)
 		return 0;
 	switch (op) {
-	case LKL_CTL_SNAPSHOT: case LKL_CTL_BRIDGE: case LKL_CTL_RAM: case LKL_CTL_RAMMAP:
-	case LKL_CTL_DMEMPOOL: case LKL_CTL_BALLOON: {
+	case LKL_CTL_SNAPSHOT: case LKL_CTL_BRIDGE: case LKL_CTL_RAM: case LKL_CTL_RAMMAP: {
 		uint32_t words[2];
 		memcpy(words, args, sizeof(words));
 		return words[1];

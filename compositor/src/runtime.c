@@ -10,46 +10,21 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef PS5WL_DONATE_MIB
-#ifdef PS5WL_PS5
-#define PS5WL_DONATE_MIB 0
-#else
-#define PS5WL_DONATE_MIB 5120
-#define PS5WL_BOOT_RESERVE_MIB 192
-#define PS5WL_DONATE_ADAPTIVE 1
-#endif
-#endif
-#ifndef PS5WL_BOOT_RESERVE_MIB
-#define PS5WL_BOOT_RESERVE_MIB 0
-#endif
-#ifndef PS5WL_DONATE_ADAPTIVE
-#define PS5WL_DONATE_ADAPTIVE 0
-#endif
-#ifndef PS5WL_DONATE_EXTENT_MIB
-#define PS5WL_DONATE_EXTENT_MIB 1024
-#endif
+#define DEFAULTS { 0 }
 
-#ifndef PS5WL_DERIVE_RAM
-#define PS5WL_DERIVE_RAM 1
-#endif
-
-#define DEFAULTS { \
-	.donate_mib = PS5WL_DONATE_MIB, .boot_slack_mib = PS5WL_BOOT_RESERVE_MIB, \
-	.adaptive = PS5WL_DONATE_ADAPTIVE, .vram_mib = 4096, .derive_ram = PS5WL_DERIVE_RAM, \
+unsigned ps5wl_heap_direct_mib(uint64_t flexible_bytes) {
+	const uint64_t flexible = (flexible_bytes >> 20) & ~UINT64_C(1);
+	return PS5WL_HOST_HEAP_MIB - (unsigned)(flexible < PS5WL_HOST_HEAP_FLEXIBLE_MIB ? flexible : PS5WL_HOST_HEAP_FLEXIBLE_MIB);
 }
-
-/* What of the pool is neither VRAM nor the guest's donation: the frontend itself, VideoOut and the GPU server's large-block heap.  11712 MiB pool - 960 = the 10752 MiB the launcher's former
- * RAM + VRAM slider allowed.  The core's own needs (page tables, task stacks, frame table) come out of the donation: the boot recipe sizes them. */
-#ifndef PS5WL_HOST_RESERVE_MIB
-#define PS5WL_HOST_RESERVE_MIB 960u
-#endif
-
-unsigned ps5wl_guest_ram_gib(uint64_t pool_bytes, unsigned vram_mib) {
-	const uint64_t taken = (uint64_t)(vram_mib + PS5WL_HOST_RESERVE_MIB) << 20;
-	const uint64_t left = pool_bytes > taken ? (pool_bytes - taken) >> 30 : 0;
-	if (left > PS5WL_GUEST_RAM_MAX_GIB)
-		return PS5WL_GUEST_RAM_MAX_GIB;
-	return left < PS5WL_GUEST_RAM_MIN_GIB ? PS5WL_GUEST_RAM_MIN_GIB : (unsigned)left;
+unsigned ps5wl_donation_mib(uint64_t free_bytes, uint64_t contiguous_bytes, unsigned heap_direct_mib) {
+	const uint64_t host = (uint64_t)(PS5WL_HOST_FIXED_MIB + heap_direct_mib) << 20;
+	const uint64_t beside_host = free_bytes > host ? (free_bytes - host) >> 20 : 0, contiguous = contiguous_bytes >> 20;
+	return (unsigned)(beside_host < contiguous ? beside_host : contiguous) & ~1u;
+}
+uint64_t ps5wl_host_heap_bytes(uint64_t free_bytes, unsigned heap_direct_mib) {
+	const uint64_t others = (uint64_t)(PS5WL_HOST_COMPOSITOR_MIB + PS5WL_HOST_SLACK_MIB) << 20, floor = (uint64_t)heap_direct_mib << 20;
+	const uint64_t left = free_bytes > others ? free_bytes - others : 0;
+	return (left > floor ? left : floor) & ~((UINT64_C(2) << 20) - 1);
 }
 unsigned ps5wl_donated_mib, ps5wl_boot_mib;
 struct ps5wl_runtime_config ps5wl_runtime = DEFAULTS;
@@ -86,36 +61,6 @@ static int parse_path(const char *value, char *path, size_t size) {
 }
 
 static int parse_setting(struct ps5wl_runtime_config *config, const char *key, const char *value) {
-	if (!strcmp(key, "ram.donate_mib")) {
-		int rc = parse_uint(value, 16384, &config->donate_mib);
-		if (rc || config->donate_mib < 1024 || config->donate_mib % 1024)
-			return -EINVAL;
-		return PS5WL_DONATE_MIB > 0 && PS5WL_DONATE_EXTENT_MIB == 1024 ? 0 : -EOPNOTSUPP;
-	}
-	if (!strcmp(key, "ram.boot_slack_mib")) {
-		int rc = parse_uint(value, 1024, &config->boot_slack_mib);
-		if (rc || (config->boot_slack_mib && config->boot_slack_mib < 4))
-			return -EINVAL;
-		return PS5WL_DONATE_MIB > 0 ? 0 : -EOPNOTSUPP;
-	}
-	if (!strcmp(key, "ram.adaptive")) {
-		unsigned n;
-		int rc = parse_uint(value, 1, &n);
-		if (!rc)
-			config->adaptive = n != 0;
-		return rc;
-	}
-	if (!strcmp(key, "ram.derive")) {
-		unsigned n;
-		int rc = parse_uint(value, 1, &n);
-		if (!rc)
-			config->derive_ram = n != 0;
-		return rc;
-	}
-	if (!strcmp(key, "vram.mib")) {
-		int rc = parse_uint(value, 8192, &config->vram_mib);
-		return rc || !config->vram_mib ? -EINVAL : 0;
-	}
 	if (!strcmp(key, "sock.dir"))
 		return parse_path(value, config->socket_dir, sizeof(config->socket_dir));
 	if (!strcmp(key, "result.path"))
@@ -190,12 +135,6 @@ int ps5wl_runtime_load(char *error, size_t error_size) {
 		if (rc)
 			return rc;
 	}
-	if ((config.boot_slack_mib && config.boot_slack_mib + 16 >= config.donate_mib) ||
-			(config.adaptive && (PS5WL_DONATE_EXTENT_MIB != 1024 || config.donate_mib < 2048 ||
-			config.donate_mib > 12288 || config.boot_slack_mib < 192))) {
-		snprintf(error, error_size, "incompatible donation target, BOOT slack or adaptive mode");
-		return -EINVAL;
-	}
 	const char *dir = getenv("PS5WL_RUNTIME_DIR");
 	if (dir && *dir) {
 		rc = parse_path(dir, config.socket_dir, sizeof(config.socket_dir));
@@ -216,11 +155,6 @@ int ps5wl_runtime_load(char *error, size_t error_size) {
 	}
 	ps5wl_runtime = config;
 	return 0;
-}
-
-unsigned ps5wl_radv_vram_mib(void) {
-	/* RADV splits the override 2:1 on this APU; round up for odd MiB. */
-	return (3 * ps5wl_runtime.vram_mib + 1) / 2;
 }
 
 void ps5wl_runtime_wait_for_log(void) {
@@ -273,10 +207,10 @@ int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 			boot_error = ps5wl_boot_error;
 #endif
 		if (fprintf(fp, "{\"last_session\":{\"clean\":%s,\"halt_errno\":%d,\"reason\":\"%s\","
-				"\"donated_mib\":%u,\"boot_mib\":%u,\"vram_mib\":%u,\"override_vram_size_mib\":%u,"
+				"\"donated_mib\":%u,\"boot_mib\":%u,"
 				"\"boot_errno\":%d,\"boot_error\":",
 				result->clean ? "true" : "false", result->halt_errno, result->reason,
-				donated_mib, boot_mib, ps5wl_runtime.vram_mib, ps5wl_radv_vram_mib(), boot_errno) < 0 ||
+				donated_mib, boot_mib, boot_errno) < 0 ||
 				write_json_string(fp, boot_error) < 0 || fputs("}}\n", fp) == EOF)
 			rc = -errno;
 		if (fclose(fp) < 0 && !rc)

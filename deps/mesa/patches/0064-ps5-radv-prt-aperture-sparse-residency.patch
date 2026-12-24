@@ -4,60 +4,157 @@ Subject: [PATCH] radv/ps5: allocate sparse VA inside the kernel PRT aperture
 Only expose shader residency with the hardware nonresident PTEs installed.
 The aperture is initialized lazily, after ordinary device creation.
 ---
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -82,5 +82,9 @@
- /* The process's queue, created by the first winsys; NULL if it cannot be. */
-+__attribute__((visibility("default")))
- struct radv_ps5_queue *radv_ps5_queue_get(void);
-+/* Caller owns submit_lock on entry and return; GPU waits must not hold it. */
-+__attribute__((visibility("default")))
-+bool radv_ps5_queue_wait_unlocked(struct radv_ps5_queue *queue, uint64_t seq);
- /* A submit that cannot safely replace AGC's ring poisons the shared queue. */
- void radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue);
- /* Caller holds submit_lock. A device exit reaps completed dedicated streams. */
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -64,6 +64,9 @@
-    struct ps5_balloon_group *balloon;
-    uint32_t balloon_count;
-    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 1c4b644..4ecdd1e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -332,11 +332,29 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
+     * binding must not still be used by a submitted command stream. */
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
+    simple_mtx_lock(&queue->submit_lock);
+-   if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
++   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
+       simple_mtx_unlock(&queue->submit_lock);
+       return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
++   /* Every bind waits for submitted work, PRT pages included: a fixed kernel
++    * mapping replaces the PRT PTE while the GPU may be reading the range, and
++    * Borderlands 4 hangs the GPU right after binding 2853 such ranges unwaited. */
++   const bool needs_wait = true;
++   uint64_t wait_ns = 0;
++   if (needs_wait) {
++      const uint64_t submitted = queue->submitted_seq;
++      const uint64_t start = os_time_get_nano();
++      const bool completed = radv_ps5_queue_wait_unlocked(queue, submitted);
++      wait_ns = os_time_get_nano() - start;
++      if (!completed) {
++         simple_mtx_unlock(&queue->submit_lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
++   }
 +#if defined(__PROSPERO__)
-+   bool prt_external; /* sparse VA belongs to the disjoint kernel PRT aperture */
++   ps5_prt_record_bind_wait(wait_ns);
 +#endif
- #if !defined(__PROSPERO__)
-    int host_fd; /* shared backing for host-model fixed BO aliases */
-    bool host_backed, host_sparse;
-@@ -148,2 +151,17 @@
- bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
- uint64_t radv_ps5_vrange_space_bytes(void);
-+
-+#if defined(__PROSPERO__)
-+/* Capability discovery resolves the kernel symbol without touching the VM. */
-+bool ps5_prt_range(uint64_t *start, uint64_t *end);
-+bool ps5_prt_available(void);
-+bool ps5_prt_map(void *va, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off);
-+/* True when any page still has a resident mapping; invalid ranges are conservative. */
-+bool ps5_prt_any_resident(void *va, uint64_t len);
-+void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
-+bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
-+bool ps5_prt_release(void *va, uint64_t len);
-+void ps5_prt_sparse_created(uint64_t bytes);
-+void ps5_prt_sparse_destroyed(uint64_t bytes);
-+bool radv_ps5_prt_available(void);
-+#endif
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
+    /* A fixed remap can fail after earlier pages changed. Never submit or
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 78a77cc..1361f4e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -717,7 +717,7 @@ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+  * or a buffer of its own for one too large for the ring. Called with the submit
+  * lock held; records the claim for seq. */
+ static uint32_t *
+-radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq
++radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq, bool *retry
+ #if defined(__PROSPERO__) && PS5WL_PF
+                      , struct radv_ps5_pf_span pf, uint64_t pf_id
+ #endif
+@@ -728,15 +728,17 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq
+       const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
+ #if defined(__PROSPERO__) && PS5WL_PF
+       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+-      const bool done = radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE);
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+       if (pf.t0)
+          radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 0);
+-      if (!done)
+ #else
+-      if (!radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+ #endif
++      if (!done)
+          return NULL;
+-      radv_ps5_queue_retire(queue);
++      /* The lock was dropped: ring state and caller's seq must be rebuilt. */
++      *retry = true;
++      return NULL;
+    }
+    struct radv_ps5_in_flight *const claim =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+@@ -760,16 +762,19 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq
+          &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
+       if (record->dedicated.cpu || record->end <= start || end <= record->start)
+          continue;
++      const uint64_t oldest = record->seq;
+ #if defined(__PROSPERO__) && PS5WL_PF
+       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+-      const bool done = radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE);
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+       if (pf.t0)
+-         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, record->seq, 1);
+-      if (!done)
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 1);
+ #else
+-      if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+ #endif
++      if (!done)
+          return NULL;
++      *retry = true;
++      return NULL;
+    }
+    radv_ps5_queue_retire(queue);
+    claim->start = start;
+@@ -906,6 +911,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    if (result != VK_SUCCESS)
+       return result;
+ 
++retry:
+    simple_mtx_lock(&queue->submit_lock);
+    if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
+       simple_mtx_unlock(&queue->submit_lock);
+@@ -925,7 +931,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+ #if defined(__PROSPERO__) && PS5WL_PF
+       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
+-      if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
++      if (!radv_ps5_queue_wait_unlocked(queue, queue->submitted_seq)) {
+          radv_ps5_queue_mark_lost(queue);
+          simple_mtx_unlock(&queue->submit_lock);
+          return VK_ERROR_DEVICE_LOST;
+@@ -1045,7 +1051,8 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    const uint32_t pf_depth = pf.t0 ? queue->in_flight_count : 0;
+ #endif
+    const uint64_t claim_start = os_time_get_nano();
+-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq
++   bool retry_claim = false;
++   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq, &retry_claim
+ #if defined(__PROSPERO__) && PS5WL_PF
+                                                                  , pf, pf_id
+ #endif
+@@ -1055,6 +1062,13 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+    if (pf.t0)
+       radv_ps5_pf_emit(pf, RADV_RING_CLAIM, claim_start, copy_start, pf_id, pf_depth, seq);
+ #endif
++   if (retry_claim) {
++      /* Another submit may have claimed the ring while the GPU ran. */
++      util_dynarray_fini(&pieces);
++      util_dynarray_fini(&units);
++      simple_mtx_unlock(&queue->submit_lock);
++      goto retry;
++   }
+    if (!words) {
+       simple_mtx_unlock(&queue->submit_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index cb2a7df..d7db6e7 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -6,5 +6,8 @@
+@@ -5,6 +5,9 @@
+  */
  
  #include "radv_ps5_platform.h"
 +#if defined(__PROSPERO__)
 +#include "radv_ps5_winsys.h"
 +#endif
- #include "ps5_balloon_heap.h"
  #include "radv_ps5_pf.h"
  #if defined(__PROSPERO__) && PS5WL_PF
-@@ -155,3 +158,47 @@
+ #include <dlfcn.h>
+@@ -154,6 +157,50 @@ radv_ps5_granules_give(struct radv_ps5_granules *g, uint32_t first, uint32_t cou
+    simple_mtx_unlock(&g->lock);
  }
  
 +#if defined(__PROSPERO__)
@@ -105,7 +202,9 @@ The aperture is initialized lazily, after ordinary device creation.
 +#endif
 +
  /* The device-memory region: 256 GiB at 0x4000000000, handed out in 2 MiB
-@@ -164,4 +191,13 @@
+  * granules. The GPU reads and writes the whole direct-memory pool there
+  * (PS5_Vulkan R86-R88). */
+@@ -163,6 +210,15 @@ radv_ps5_granules_give(struct radv_ps5_granules *g, uint32_t first, uint32_t cou
  static struct radv_ps5_granules radv_ps5_region;
  static once_flag radv_ps5_once = ONCE_FLAG_INIT;
  static bool radv_ps5_ready;
@@ -119,7 +218,11 @@ The aperture is initialized lazily, after ordinary device creation.
 +static bool radv_ps5_prt_attempted;
 +#endif
  
-@@ -744,3 +781,66 @@
+ uint64_t
+ radv_ps5_now_ns(void)
+@@ -368,6 +424,69 @@ radv_ps5_window_replayable(void)
+    return radv_ps5_window_replay_ready;
+ }
  
 +#if defined(__PROSPERO__)
 +static bool
@@ -186,7 +289,11 @@ The aperture is initialized lazily, after ordinary device creation.
 +
  static void
  radv_ps5_platform_once(void)
-@@ -1143,33 +1231,2 @@
+ {
+@@ -758,38 +877,7 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+ 
+ /* ------------------------------------------------------------ sparse ranges */
+ 
 -/* A sparse resource is a range of the device-memory region. A bound piece is
 - * a buffer's direct memory mapped there at a fixed address; an unbound piece
 - * is the shared zero block, so an access to it neither faults nor reaches any
@@ -219,10 +326,14 @@ The aperture is initialized lazily, after ordinary device creation.
 -   simple_mtx_unlock(&radv_ps5_zero_lock);
 -   return zero;
 -}
--
 +/* Sparse resources use the kernel aperture's nonresident GPU PTEs. */
-+
-@@ -1190,10 +1278,1 @@
+ 
+ static bool
+ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
+@@ -805,16 +893,7 @@ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+ {
+    if (!bytes || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+       return false;
 -   const int64_t zero = radv_ps5_zero_block();
 -   if (zero < 0)
 -      return false;
@@ -234,12 +345,18 @@ The aperture is initialized lazily, after ordinary device creation.
 -   }
 -   return true;
 +   return ps5_prt_unmap_to_prt(at, bytes);
-@@ -1208,3 +1287,1 @@
+ }
+ 
+ bool
+@@ -823,30 +902,7 @@ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *mem
+    if (!bytes || offset > memory->bytes || bytes > memory->bytes - offset || (uintptr_t)at % RADV_PS5_PAGE_BYTES ||
+        offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+       return false;
 -   if (memory->piece_count)
 -      return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes, radv_ps5_map_gpu_piece, at);
 -   return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
-+   return ps5_prt_map(at, bytes, memory, offset);
-@@ -1213,21 +1263,0 @@
+-}
+-
 -/* A range in the window: a reservation where the kernel puts one it is given
 - * no address for, or at the captured address if nothing took it since, as
 - * window buffers are placed (radv_ps5_memory_alloc). */
@@ -259,9 +376,14 @@ The aperture is initialized lazily, after ordinary device creation.
 -   }
 -   *out = (struct radv_ps5_memory){.cpu = at, .bytes = span, .physical = -1};
 -   return true;
--}
--
-@@ -1238,4 +1319,19 @@
++   return ps5_prt_map(at, bytes, memory, offset);
+ }
+ 
+ bool
+@@ -854,42 +910,50 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
+                         struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
 -   if (window32)
 -      return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
 -   if (bytes > RADV_PS5_REGION_BYTES)
@@ -269,7 +391,9 @@ The aperture is initialized lazily, after ordinary device creation.
 +   if (window32 || !bytes) {
 +      fprintf(stderr, "radv/ps5: PRT unsupported reserve bytes=0x%" PRIx64
 +                      " window32=%d replay_va=0x%016" PRIx64 "\n", bytes, window32, replay_va);
-+      return false;
+       return false;
+-   const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+-   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
 +   }
 +   simple_mtx_lock(&radv_ps5_prt_lock);
 +   if (!radv_ps5_prt_attempted) {
@@ -284,23 +408,21 @@ The aperture is initialized lazily, after ordinary device creation.
 +              bytes, ready, radv_ps5_prt_start, radv_ps5_prt_end);
 +      return false;
 +   }
--      return false;
-@@ -1243,2 +1333,2 @@
--   const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
--   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
 +   const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
 +   struct radv_ps5_granules *const allocator = radv_ps5_prt_shared ? &radv_ps5_region : &radv_ps5_prt_external;
-@@ -1247,2 +1337,2 @@
+    uint32_t granule;
+    if (replay_va) {
 -      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % RADV_PS5_LARGE_BYTES ||
 -          (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
 +      if (replay_va < radv_ps5_prt_start || replay_va % RADV_PS5_LARGE_BYTES ||
 +          replay_va > radv_ps5_prt_end - (uint64_t)granules * RADV_PS5_LARGE_BYTES)
-@@ -1250,2 +1340,2 @@
+          return false;
 -      granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
 -      if (!radv_ps5_granules_take_at(&radv_ps5_region, granule, granules))
 +      granule = (uint32_t)((replay_va - allocator->base) / RADV_PS5_LARGE_BYTES);
 +      if (!radv_ps5_granules_take_at(allocator, granule, granules))
-@@ -1254,2 +1344,5 @@
+          return false;
+    } else {
 -      granule = replayable ? radv_ps5_granules_take_top(&radv_ps5_region, granules, 1)
 -                           : radv_ps5_granules_take(&radv_ps5_region, granules, 1);
 +      /* Capture/replay takes the highest free address in the aperture. */
@@ -308,10 +430,12 @@ The aperture is initialized lazily, after ordinary device creation.
 +                                                                 radv_ps5_prt_last, granules)
 +                           : radv_ps5_granules_take_between(allocator, radv_ps5_prt_first,
 +                                                              radv_ps5_prt_last, granules);
-@@ -1259,1 +1353,1 @@
+       if (granule == UINT32_MAX)
+          return false;
+    }
 -   uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
 +   uint8_t *const va = (uint8_t *)(uintptr_t)(allocator->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
-@@ -1261,13 +1355,1 @@
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
 -   void *reserved = va;
 -   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
 -       reserved != va) {
@@ -325,13 +449,18 @@ The aperture is initialized lazily, after ordinary device creation.
 -      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
 -      return false;
 -   }
-+   /* The reserved aperture already contains nonresident hardware PTEs. */
-@@ -1278,1 +1369,3 @@
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
++   /* The reserved aperture already contains nonresident hardware PTEs. */
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
 +   ps5_prt_sparse_created(span);
-@@ -1281,3 +1367,7 @@
+    return true;
+ }
+ 
+@@ -898,16 +962,20 @@ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+ {
+    if (!range->cpu)
+       return;
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
@@ -342,18 +471,61 @@ The aperture is initialized lazily, after ordinary device creation.
 +   radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
 +                          range->granule, range->granules);
 +   ps5_prt_sparse_destroyed(range->bytes);
-@@ -1292,1 +1353,1 @@
+    *range = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
+ uint64_t
+ radv_ps5_vrange_space_bytes(void)
+ {
 -   return RADV_PS5_REGION_BYTES;
 +   return UINT64_C(0x400000000); /* Advertise only the lazy fallback's guaranteed minimum. */
+ }
+ 
+ void
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index a1ae811..e69b3f1 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -57,6 +57,9 @@ struct radv_ps5_memory {
+     * descriptor, valid only when shared. */
+    bool shared;
+    int shm_fd;
++#if defined(__PROSPERO__)
++   bool prt_external; /* sparse VA belongs to the disjoint kernel PRT aperture */
++#endif
+ #if !defined(__PROSPERO__)
+    int host_fd; /* shared backing for host-model fixed BO aliases */
+    bool host_backed, host_sparse;
+@@ -124,6 +127,21 @@ __attribute__((visibility("default")))
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+ uint64_t radv_ps5_vrange_space_bytes(void);
+ 
++
++#if defined(__PROSPERO__)
++/* Capability discovery resolves the kernel symbol without touching the VM. */
++bool ps5_prt_range(uint64_t *start, uint64_t *end);
++bool ps5_prt_available(void);
++bool ps5_prt_map(void *va, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off);
++/* True when any page still has a resident mapping; invalid ranges are conservative. */
++bool ps5_prt_any_resident(void *va, uint64_t len);
++void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
++bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
++bool ps5_prt_release(void *va, uint64_t len);
++void ps5_prt_sparse_created(uint64_t bytes);
++void ps5_prt_sparse_destroyed(uint64_t bytes);
++bool radv_ps5_prt_available(void);
++#endif
+ /* The direct-memory pool, which the CPU and every device draw on: the one heap's size. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 0d08972..0606248 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -348,8 +348,20 @@
-          radv_ps5_cpu_pause();
-       else
-          radv_ps5_sleep_us(1000);
+@@ -298,6 +298,18 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
     }
-+}
-+
+ }
+ 
 +bool
 +radv_ps5_queue_wait_unlocked(struct radv_ps5_queue *queue, uint64_t seq)
 +{
@@ -364,11 +536,15 @@ The aperture is initialized lazily, after ordinary device creation.
 +   simple_mtx_lock(&queue->submit_lock);
 +   return done && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) &&
 +          radv_ps5_queue_poll(queue) >= seq;
- }
- 
++}
++
  /* ----------------------------------------------------------- the GPU itself */
  
-@@ -588,7 +600,7 @@
+ /* The console's GPU as the winsys describes it to RADV, in the form the amdgpu
+@@ -532,20 +544,24 @@ radv_ps5_describe_gpu(struct radeon_info *info, bool compiler_compat_mode)
+     * (vk_sync_timeline), with threaded submission for waits before signals. */
+    info->has_timeline_syncobj = true;
+    info->kernel_has_modifiers = false;
 -   /* Sparse resources are ranges of the device-memory region whose pages the
 -    * winsys maps to buffers as they are bound, and to a shared zero block
 -    * while they are not (radv_ps5_vrange_*). No exported function sets the
@@ -382,159 +558,46 @@ The aperture is initialized lazily, after ordinary device creation.
 +#else
     info->has_sparse = true;
 +#endif
-@@ -600,3 +612,7 @@
--   info->has_sparse_prt = false;
+    /* A compute and transfer queue family, as upstream offers on this family
+     * of GPUs, whose queues submit to the graphics ring through the same
+     * sceAgcDriverSubmitDcb: their work runs in turn with graphics rather than
+     * alongside it, which Vulkan allows. AGC's asynchronous compute queues
+     * would run it alongside; they are not used yet. */
+    info->num_compute_queues_on_gfx = 4;
 +#if defined(__PROSPERO__)
 +   info->has_sparse_prt = info->has_sparse;
 +#else
-+   info->has_sparse_prt = false;
+    info->has_sparse_prt = false;
 +#endif
     info->has_sparse_cpu_binds = true;
     info->max_sparse_va_bytes = radv_ps5_vrange_space_bytes();
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -413,11 +413,29 @@
-    /* Rebinding or unbinding changes GPU page tables immediately. The previous
-     * binding must not still be used by a submitted command stream. */
-    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
-    simple_mtx_lock(&queue->submit_lock);
-+   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
-+      simple_mtx_unlock(&queue->submit_lock);
-+      return VK_ERROR_DEVICE_LOST;
-+   }
--   if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
--      simple_mtx_unlock(&queue->submit_lock);
--      return VK_ERROR_DEVICE_LOST;
-+   uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
-+   /* Every bind waits for submitted work, PRT pages included: a fixed kernel
-+    * mapping replaces the PRT PTE while the GPU may be reading the range, and
-+    * Borderlands 4 hangs the GPU right after binding 2853 such ranges unwaited. */
-+   const bool needs_wait = true;
-+   uint64_t wait_ns = 0;
-+   if (needs_wait) {
-+      const uint64_t submitted = queue->submitted_seq;
-+      const uint64_t start = os_time_get_nano();
-+      const bool completed = radv_ps5_queue_wait_unlocked(queue, submitted);
-+      wait_ns = os_time_get_nano() - start;
-+      if (!completed) {
-+         simple_mtx_unlock(&queue->submit_lock);
-+         return VK_ERROR_DEVICE_LOST;
-+      }
-    }
--   uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
-+#if defined(__PROSPERO__)
-+   ps5_prt_record_bind_wait(wait_ns);
-+#endif
-    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
-                         : radv_ps5_vrange_unbind(at, size);
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-@@ -716,9 +716,9 @@
- /* Words for a submission of count words: a ring range the GPU no longer reads,
-  * or a buffer of its own for one too large for the ring. Called with the submit
-  * lock held; records the claim for seq. */
- static uint32_t *
--radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq
-+radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq, bool *retry
- #if defined(__PROSPERO__) && PS5WL_PF
-                      , struct radv_ps5_pf_span pf, uint64_t pf_id
- #endif
-                      )
-@@ -727,16 +727,18 @@
-    while (queue->in_flight_count == RADV_PS5_MAX_IN_FLIGHT) {
-       const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
- #if defined(__PROSPERO__) && PS5WL_PF
-       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
--      const bool done = radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE);
-+      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
-       if (pf.t0)
-          radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 0);
--      if (!done)
- #else
--      if (!radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
-+      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
- #endif
-+      if (!done)
-          return NULL;
--      radv_ps5_queue_retire(queue);
-+      /* The lock was dropped: ring state and caller's seq must be rebuilt. */
-+      *retry = true;
-+      return NULL;
-    }
-    struct radv_ps5_in_flight *const claim =
-       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
-@@ -758,18 +760,21 @@
-    for (uint32_t i = 0; i < queue->in_flight_count; i++) {
-       const struct radv_ps5_in_flight *const record =
-          &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
-       if (record->dedicated.cpu || record->end <= start || end <= record->start)
-          continue;
-+      const uint64_t oldest = record->seq;
- #if defined(__PROSPERO__) && PS5WL_PF
-       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
--      const bool done = radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE);
-+      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
-       if (pf.t0)
--         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, record->seq, 1);
-+         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 1);
--      if (!done)
- #else
--      if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
-+      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
- #endif
-+      if (!done)
-          return NULL;
-+      *retry = true;
-+      return NULL;
-    }
-    radv_ps5_queue_retire(queue);
-    claim->start = start;
-@@ -906,6 +911,7 @@
-    if (result != VK_SUCCESS)
-       return result;
+    /* A captured buffer can be placed at its address again
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 181d44d..f9ea3b0 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -76,7 +76,11 @@ struct radv_ps5_queue {
+ };
  
-+retry:
-    simple_mtx_lock(&queue->submit_lock);
-    if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
-       simple_mtx_unlock(&queue->submit_lock);
-@@ -925,7 +931,7 @@
- #if defined(__PROSPERO__) && PS5WL_PF
-       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
- #endif
--      if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
-+      if (!radv_ps5_queue_wait_unlocked(queue, queue->submitted_seq)) {
-          radv_ps5_queue_mark_lost(queue);
-          simple_mtx_unlock(&queue->submit_lock);
-          return VK_ERROR_DEVICE_LOST;
-@@ -1045,6 +1051,7 @@
- #endif
-    const uint64_t claim_start = os_time_get_nano();
--   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq
-+   bool retry_claim = false;
-+   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq, &retry_claim
- #if defined(__PROSPERO__) && PS5WL_PF
-                                                                  , pf, pf_id
- #endif
-@@ -1055,6 +1062,13 @@
-    if (pf.t0)
-       radv_ps5_pf_emit(pf, RADV_RING_CLAIM, claim_start, copy_start, pf_id, pf_depth, seq);
- #endif
-+   if (retry_claim) {
-+      /* Another submit may have claimed the ring while the GPU ran. */
-+      util_dynarray_fini(&pieces);
-+      util_dynarray_fini(&units);
-+      simple_mtx_unlock(&queue->submit_lock);
-+      goto retry;
-+   }
-    if (!words) {
-       simple_mtx_unlock(&queue->submit_lock);
- #if defined(__PROSPERO__) && PS5WL_PF
+ /* The process's queue, created by the first winsys; NULL if it cannot be. */
++__attribute__((visibility("default")))
+ struct radv_ps5_queue *radv_ps5_queue_get(void);
++/* Caller owns submit_lock on entry and return; GPU waits must not hold it. */
++__attribute__((visibility("default")))
++bool radv_ps5_queue_wait_unlocked(struct radv_ps5_queue *queue, uint64_t seq);
+ /* A submit that cannot safely replace AGC's ring poisons the shared queue. */
+ void radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue);
+ /* Caller holds submit_lock. A device exit reaps completed dedicated streams. */
+diff --git a/src/vulkan/vulkan.sym b/src/vulkan/vulkan.sym
+index b291827..40cd86b 100644
 --- a/src/vulkan/vulkan.sym
 +++ b/src/vulkan/vulkan.sym
-@@ -11,4 +11,6 @@
+@@ -11,6 +11,8 @@
  		radv_ps5_memory_alloc;
  		radv_ps5_platform_init;
  		radv_ps5_memory_free;
 +		radv_ps5_queue_get;
 +		radv_ps5_queue_wait_unlocked;
  
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.

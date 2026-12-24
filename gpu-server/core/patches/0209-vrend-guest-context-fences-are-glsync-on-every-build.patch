@@ -1,0 +1,29 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: a guest context's fences are GLsync on every build
+
+Patch 0031 made guest virgl contexts' fences GLsync on the console only; other builds (the FreeBSD test bed's gpud) kept EGL syncs for them.
+There the sync thread waited for one inside eglDupNativeFenceFDANDROID (Zink: vkGetSemaphoreFdKHR, which waits until the fence's work is
+submitted) holding Mesa's EGL display lock, while the vtest thread that would submit it waited for that lock in eglCreateSyncKHR for its
+next fence: every GL fence of every context stopped (s3 on the test bed: gpud stacks vrend-sync in lvp_pipe_sync_wait under
+eglDupNativeFenceFDANDROID, a client thread in dri2_create_sync's mtx_lock).  ctx0 alone, whose fences Venus exports, keeps EGL syncs.
+---
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -14078,14 +14078,12 @@
+    /* Only ctx0 needs a native fence fd for Venus export.  Guest virgl
+     * contexts use shared GLsync instead: waiting on EGLSync from vrend-sync
+     * can hold Mesa's display lock across GPU waits and block eglMakeCurrent
+-    * (including the vtest worker's context unbind).  Keep the fence type on
++    * (including the vtest worker's context unbind) and every other thread's
++    * eglCreateSyncKHR: a deadlock where the fence waited for is submitted by
++    * a thread blocked on that lock.  On every build.  Keep the fence type on
+     * the fence itself: context destruction can null fence->ctx while the
+     * sync thread is waiting. */
+-#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE)
+    fence->use_egl_fence = vrend_state.use_egl_fence && ctx == vrend_state.ctx0;
+-#else
+-   fence->use_egl_fence = vrend_state.use_egl_fence;
+-#endif
+    if (fence->use_egl_fence) {
+       fence->eglsyncobj = virgl_egl_fence_create(egl);
+       glFlush();

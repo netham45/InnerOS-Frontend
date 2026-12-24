@@ -829,6 +829,30 @@ whole context. In the native Plasma Wayland VM, WaylandBridge measured eight
 more imports, zero import errors/context losses, and 1174/1174 completed
 fences; PS5 hardware behavior still needs its own run.
 
+## Guest pages: the GPU's memory is the guest's RAM (2026-12-23)
+
+There is no fixed split between guest RAM and a host GPU pool: the console's memory is donated to the guest whole, and every GPU allocation is
+guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contract; the PS5 backend is `compositor/src/session_ps5_dumb.c`).
+- **Mapping.**  The core sends the runs of the guest's pages; gpud reserves one VA range (64 KiB aligned, 2 MiB from 2 MiB up, so large
+  blocks map with 2 MiB leaves) and places the runs back to back (`sceKernelMapDirectMemory` FIXED on the PS5, `/dev/mem` or
+  `GPUD_GUEST_MEM` on the test bed).  A page handed to the GPU twice while mapped is refused.  A mapping refused for lack of page-table room
+  (the core's `LKL_RAM_MAP_ROOM`) is ENOMEM.
+- **Users.**  Venus memory: RESOURCE_CREATE_BLOB_PAGES blobs, imported by host pointer (patch 0199), shared with other Venus contexts and with
+  virgl contexts by id (RESOURCE_IMPORT [id, size, 0, 1], patch 0201).  OpenGL textures and buffers: CREATE_GLOBAL_STORAGE, Zink binds the
+  pages (ps5wl_storage_take); SIZE_3D asks the driver what a shape needs, with the same scanout hint as the creation.  2D scanouts: windows
+  onto a dumb buffer's pages.  The drivers' own memory: the arena over 64 MiB pool chunks the guest gives (POOL_GIVE any free index,
+  POOL_TAKE any empty chunk); it wants the chunks with allocations plus 192 MiB, and a request no free run fits asks for its size at once and
+  waits for it, bounded, only on a client's own thread.
+- **Release.**  munmap does not wait for the GPU, so a mapping goes only after every GPU queue that used it passed its free: RADV reports each
+  host-pointer BO it creates and its retirement (`ps5wl_host_pointer_imported` / `_retired`), and each holds the mapping in between; a lost
+  queue never retires, so its pages are never proved free.  The core proves a Venus blob by id on any connection (RESOURCE_RETIRE kind 6
+  GUEST_BLOB; no time limit while its context lives); CONTEXT_CLOSING (0x128) drops a closing context's devices first.  OpenGL storage
+  goes once its native work is proven done.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
+  still mapped.
+- **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
+  capset and in the memory-info query (patch 0203).
+- **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`.
+
 ## PS5 in-place virgl backing (no staging)
 
 The PS5 GPU server borrows donated guest frames directly with the core's
@@ -886,7 +910,7 @@ gate in the PS5 session host fixture.
 ## Zero-copy 2D (dumb) scanout export
 
 `GET_PARAM(0x10A4)` answers `[1, 2]` (3D images and dumb windows) once the
-compositor bound `ps5wl_gpud_dumb_enable` (session: `session_ps5_dumb.c`, after
+compositor bound its guest-page backend `ps5wl_gpud_guest_enable` (session: `session_ps5_dumb.c`, after
 RAM donation, before BOOT); otherwise `[1, 1]` and 2D shows no output, never a
 copy. The core exports a dumb BO's guest-RAM runs: `SCANOUT_DUMB_BEGIN
 [width, height, stride, virtio format, total runs] -> [errno, handle lo, hi]`,
@@ -1177,15 +1201,20 @@ Mesa, its packages and configuration are not altered.
 
 ## Venus LINEAR PRIME presentation
 
-Virtual dma-buf and LINEAR modifier export are enabled when gpud has VirGL,
-the required PS5 shared-map symbols resolve, and the native Vulkan device can export opaque
-SHM with a compatible one-plane layout. The guest exports the resulting
-virtio-gpu GEM object as a Linux dma-buf. Pass that descriptor to Xwayland
-DRI3 on the same guest device; this does not advertise Vulkan dma-buf
-import or cross-device sharing. If Xwayland offers no usable image
-modifier, stock Mesa may use a dedicated PRIME transfer buffer, with the
-same SHM backing. Either route removes X11 full-frame socket uploads;
-VirGL still uploads from the existing SHM mapping to its native texture.
+A host driver without dma-buf and DRM format modifiers (PS5 RADV) gets both as virtual Venus capabilities: the modifier is LINEAR, and the
+memory of a shared image or buffer is the guest's own pages (guest vram: every host-visible allocation of the guest's Venus is a
+RESOURCE_CREATE_BLOB_PAGES blob, imported by host pointer, patch 0199).  The guest kernel exports those pages as the Linux dma-buf;
+Xwayland DRI3 and KWin import it on the same guest device.  No Vulkan dma-buf import or cross-device sharing is advertised.  The host
+driver binds the image to host-pointer memory, so the image's external-memory info is dropped, not translated (patch 0204).
+
+KWin samples the image through a virgl context: RESOURCE_IMPORT [id, size, 0, 1] names the Venus blob by id, and SET_TYPE gives it the
+image's shape.  On the PS5 vrend creates a GL texture whose memory the GL driver binds to the same guest pages (ps5wl_storage_take, a
+host-pointer import, patch 0201) and proves its layout against the guest's plane (MesaGLInteropEGLExportObject, `vkr_alias_layout`);
+elsewhere vrend uploads from the mapped pages at each use.  A GL use first waits for the Venus contexts that own the blob, by its id
+(`virgl_venus_wait_producer`).  `tests/vtest-venus-gl-pages.c` checks it end to end on kvmhost: a Venus fill of a blob over scattered
+guest runs, read back through a virgl import's texture, a second fill seen through the same import.  The shared-memory backing that came
+before (a native SHM allocation forced by a private allocate flag, its flexible-memory charge, the opaque-fd memory-object alias, the
+borrowed driver mapping) is gone.
 
 Which formats carry the LINEAR modifier. `vkGetPhysicalDeviceFormatProperties2`
 answers one entry, LINEAR with the native driver's own linear-tiling features,
@@ -1204,7 +1233,7 @@ those five formats (the count query and the array) and checks that the four
 8-bit answers are unchanged.
 
 The compositor side, measured on the console (pf251, vkcube on Wayland): the
-opaque linear alias (0123) imported the four 8-bit formats only, so the default
+linear alias (0123, then over an opaque fd) imported the four 8-bit formats only, so the default
 A2R10G10B10 swapchain (KWin imports it as virgl format 233, B10G10R10X2) had
 every set-type refused with errno 45 and the window stayed black; and an
 alias was refused whenever the image's slice (pitch * height) was not a
@@ -1222,31 +1251,10 @@ the first 32 and every 1024th). The 16-bit and 64-bit formats (565, 16-bit
 UNORM and FLOAT: 4, 91, 97) still have a swapchain image but KWin's import of it
 is refused by that same log line; they are not imported.
 
-The console admits at most 320 MiB of live export mappings and preserves a
-64 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
-the mapping until the last producer or consumer reference releases it.
-`gpud venus linear shared_live=… pending=… refused=…` reports total charged
-bytes, in-flight allocation bytes (included in `shared_live`), and
-cumulative refusals. Compare with `flexible_available` in the periodic
-`gpud venus backing` line. A native PS5 run measured one 8 MiB charge per
-1080p image and one 31 MiB charge per 4K image, with zero extra flexible
-charge for the second Vulkan import and CPU borrower. Admission rounds the
-4K charge to 32 MiB. Resize can keep old and new swapchains alive
-concurrently. If admission fails, the allocation returns out-of-device-memory;
-stock Mesa does not retry that swapchain with software presentation.
-Venus submits the native allocation asynchronously. When the blob ioctl
-returns an allocation failure, the renderer retains only the refused ID
-until the guest's `vkFreeMemory`; no native allocation or charge remains.
-
 The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
 unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present
 round trips, a deliberately delayed producer, and the lifetime of two
 overlapping four-image chains. Run at both 1920×1080 and 3840×2160.
-The isolated FreeBSD Lavapipe test imports raw SHM using
-`VK_EXT_external_memory_host`: stock llvmpipe opaque FDs contain a private
-header at byte zero, whereas the PS5 RADV payload starts at byte zero.
-This adapter is not compiled into the PS5 renderer.
-
 ## PS5 guest-rendered scanout image export
 
 Private vtest GET_PARAM `0x10A4` (value 1 = 3D images; 2D dumb scanouts stay
@@ -1289,8 +1297,8 @@ otherwise returns `-EBUSY`. Writer GPU completion and compositor flip
 completion are separate core/presenter fence obligations, not implied by
 export.
 
-Native proof of this exact path is `compositor/tests/zink-export-oracle.c`
-(`ps5wl-zink-export`, E2): a real vrend CLEAR stream into a SCANOUT-bound and a
+The native proof of this path was `compositor/tests/zink-export-oracle.c` (`ps5wl-zink-export`, E2; deleted with the direct-memory
+pool it ran against): a real vrend CLEAR stream into a SCANOUT-bound and a
 plain resource, export refusal for the plain one, descriptor authentication,
 a separate VkDevice importing the compositor's mapping and reading the
 GPU-written pixels in place (and a second frame through the same import),
@@ -2211,9 +2219,9 @@ keeps 1.001x its SPIR-V (`vk_common_CreateShaderModule`) until it is destroyed, 
   `PS5WL_HEAP_ACCOUNTING=0` builds Mesa without the DSO wrappers.
 - Large-block heap (`common/bigheap`): blocks >= 64 KiB (<= 32 MiB, alignment <= 16 KiB) of the executable and, through `ps5wl_malloc & co.` (dynamic
   exports, weak in `deps/mesa/ps5_alloc_dso_wrap.c`), of the Mesa DSOs come from 32 MiB chunks of direct memory (type 12, prot 0x33, the thread-stack
-  mapping), the pool that has ~2.7 GB free, instead of the SDK allocator's domain-0 / flexible memory.  Everything else, and every request it declines
-  (cap `PS5WL_BIGHEAP_MIB` default 1536, `PS5WL_BIGHEAP_RESERVE_MIB` default 1024 of direct memory left to the GPU/guest/stacks, headroom or backend refusal,
-  another thread growing), stays on the SDK allocator; free/realloc/usable_size route by address.  A fully free chunk is returned while the other chunks hold
+  mapping), instead of the SDK allocator's domain-0 / flexible memory.  Its memory is a fixed direct budget of at least 672 MiB, held from right
+  after the RAM donation, then up to 768 MiB of flexible memory it allocates explicitly, then ENOMEM (the former `PS5WL_BIGHEAP_MIB` cap and
+  `PS5WL_BIGHEAP_RESERVE_MIB` reserve are gone); smaller blocks stay on the SDK allocator; free/realloc/usable_size route by address.  A fully free chunk is returned while the other chunks hold
   half a chunk free; the last chunk stays.  `heap-big:` line with the memory sample (chunks, mapped, live, peak, fallbacks by reason).  Host test
   `common/bigheap/test/bigheap.c` (gcc -O2, ASan/UBSan, clang): first fit and coalescing, cap, release, headroom back-off, router semantics (calloc, realloc
   across the threshold, realloc(p,0), aligned entry points), 8-thread stress, ~150-200 ns per big malloc+free pair.  CPU cache attributes of type-12 memory:
@@ -2259,7 +2267,8 @@ allocation + map and `pthread_create`.
 - Mesa's threads already have pooled direct-memory stacks: `u_thread_create` and every `util_queue` thread go through `thrd_create`, which patch 0023 sends to
   `ps5wl_thread_create` (2 MiB direct slots reused after the join); the console ledger shows `direct_slots=141 free=0 pooled_threads=141 fallback=0` during the
   burst (no default-stack fallback).  The only Mesa `pthread_create` calls left are the display-WSI wait/hotplug threads, which a headless gpud never starts.
-- `PS5WL_BIGHEAP_MIN` (64 KiB) kept, cap raised from 1024 to 1536 MiB.  From the pf95b session data: in the session-62 burst (15 new contexts) the anonymous map
+- (Superseded: the heap's memory is now the fixed direct budget plus 768 MiB of explicit flexible memory described above; the cap figures below are the
+  2026-12-18 reasoning.)  `PS5WL_BIGHEAP_MIN` (64 KiB) kept, cap raised from 1024 to 1536 MiB.  From the pf95b session data: in the session-62 burst (15 new contexts) the anonymous map
   grew +539 MiB in regions of 64-256 KiB and +114 MiB in 256 KiB-1 MiB, but only +31 MiB in regions of 16-64 KiB and +10 MiB in the >8 MiB regions that hold the
   small-block arenas (231 -> 241 MiB); malloc_stats inuse grew 233 -> 821 MB.  So at most ~10-40 MB of the ~590 MB burst growth is below 64 KiB: a 32 KiB
   threshold could move part of that, and pays up to 16 KiB of page rounding per block (17% on average for a block of 32-64 KiB, 33% at 48 KiB) plus a run-table
@@ -2422,7 +2431,7 @@ The change (`common/bigheap/ps5wl_slab.{c,h}`, hooked first in `ps5wl_heap_route
 - ownership is by address: the span's 16 KiB page is looked up in a registry (65536 slots since the cap rose to 384 MiB, linear probing, backward-shift deletion, entries written under a lock and read without one, a
   sequence counter makes a reader retry when a removal moved entries), so `free`, `realloc` and `malloc_usable_size` route as the large-block heap's do; a pointer of the SDK allocator or of
   the large-block heap is simply not a slab block.  `usable_size` becomes a lookup instead of an SDK call (the census calls it on every allocation).
-- `PS5WL_SLAB_MIB` (default 384; it was 64 until the BL4 load log showed the layer full after two minutes and 88-100% of small allocations back on the SDK mutex) caps the span memory held at once; 0 turns the layer off; past the cap, or when the SDK refuses a span, the request goes down the old path.  The census
+- The slab's cap is now 640 MiB (it was the `PS5WL_SLAB_MIB` setting, default 384, raised from 64 after the BL4 load log showed the layer full after two minutes and 88-100% of small allocations back on the SDK mutex); it caps the span memory held at once; past the cap, or when the SDK refuses a span, the request goes down the old path.  The census
   report gains a `heap-slab:` line (allocs, frees, spans live/peak/new/released, fallbacks, double frees).
 - Behaviour change to know about: small blocks are reused at once (LIFO per span), like the SDK allocator's; the large-block heap's quarantine does not cover them.  A pointer of ours handed
   to an SDK-internal function that frees or reallocs it (a `getline` buffer made by our `malloc`, say) is now a bad pointer for the SDK allocator at 16 B..2 KiB as it already was at
@@ -2687,7 +2696,7 @@ and-dedupe-bound and gains from the allocator work, not from this.
 **The hang.**  The guest's UE crash context (`Saved/Crashes/UECC-...C159868041EC80D259BD309B2081C029_0000/CrashContext.runtime-xml`): `CrashType=Hang`, `GameThread timed out waiting for RenderThread after 120.00 seconds`, 621 s after start; the
 render thread's stack is a plain `ntdll` wait.  The gpud log: from 2.644 Ms `venus linear shared_live=335544320 refused=35 -> 162` and 160 `venus blob refuse ctx=40 size=33177600 flags=0x3 reason=backing-unavailable status=12` (a 4K image, one per
 0.5 s) with 267 MiB of flexible memory free: `shared_live` was exactly `VENUS_LINEAR_MAX_LIVE` (320 MiB, ten images; nine were live before the game recreated its swapchain), the swapchain recreation never got its images, the main ring went quiet
-from 2.70 Ms (`ring_batches` +0.1 M in six minutes, +6 M before) and Unreal's watchdog ended the run.  The cap is now 480 MiB (the flexible-memory floor, still enforced, is what bounds the images).  Backing the images by balloon runs or direct memory was
+from 2.70 Ms (`ring_batches` +0.1 M in six minutes, +6 M before) and Unreal's watchdog ended the run.  The cap became 480 MiB; since then the cap, the flexible-memory floor and the shared-memory backing itself are gone: the images are guest pages (patches 0199, 0201, 0204).  Backing the images by balloon runs or direct memory was
 examined with BalloonHeapReview and is not sound: a run is 32 MiB of pinned guest RAM per image from a guest the core protects (BL4 runs it at 3.8 GiB, swap-bound: no run would be offered), nothing consumes a run's pointer for the zero-copy window (the
 flexible route hands the compositor an shm fd, the direct route returns -1 for runs) and VideoOut accepting a sub-range of the guest donation was never tried.
 
@@ -2784,29 +2793,6 @@ corr(memory stall, fps) = -0.61 over 63 windows; windows with `pswpout >= 10000`
 
 **Main ring on the SDK heap mutex is a load-phase effect.** `heapmtx` share of the main ring's PC samples: 40-50 % in 660-830 s (compile-heavy, 3-9 slow creates/15 s), 0-1 % from 1050 s on; in the late 3-5 fps windows (1275-1300, 1395-1425, 1530) the main ring is not blocked (`run` 44-92 %, no slow creates): those are the memory stalls above. So the pipeline jobs (0170) help the load, not the steady frame rate; the "minute to catch up" after a load or a fast travel overlaps the cold compile (this session's creates 46 in one 15 s window at 765 s, max 2.6 s) and the swap-in of the new level's pages.
 
-### Why "spill to guest memory" did not engage: what the live collector shows at each guest size (2026-12-19)
-
-The guest's RAM and the GPU's direct memory are one 12.28 GB pool (`pool 12280922112 bytes` in every `BO allocation failed`).  RADV's device-local heap is what the guest's donation leaves: **guest RAM 2880 / 3904 / 4928 / 5952 / 6976 / 8000 / 10048 MiB
-gives `RADV device-local target` 7680 / 6656 / 5632 / 4608 / 3584 / 2560 / 512 MiB** (`override_vram_size` 1.5x that).  The spill is the same pool seen from the other side, so there are exactly two ways to place a buffer when the direct pool is dry:
-the SDK's *flexible* memory (`flexible memory configured=1073741824 available=939524096`: 0.9 GiB, per buffer at most 64 MiB, 128 MiB live, and 256 MiB of it left free for the 4K swapchain images: `radv_ps5_spill_fits`)
-and the guest's balloon (groups of guest RAM the guest gave up).  Nothing else exists, and the balloon is the only one that scales with the guest.  What each log shows:
-
-* **10048 MiB guest, device-local 512 MiB** (collector, session at 5377 s): 14 identical 57,638,912-byte allocations and then 33/67 MB ones fail at once: `radv/ps5: direct alloc bytes=57638912 ... largest=37748736 rc=0x80020023 scatter=0
-  scattered_pieces=0 spilled=0 ... (flexible spill live 0 KiB, 0 total)`, `zink: couldn't allocate memory: heap=4`; the balloon was empty (`QUERY target 0 actual 0`), each allocation made one QUERY and returned (13 extra `ctl op=balloon` calls) and there is no
-  `balloon gave up` line: [INFERENCE] this is the build before Mesa 0128 (the allocator read QUERY once, recorded the demand and returned false; no bounded wait).  The heap snapshot at the same time says `balloon_mib=2560 gtt_mib=2871`: RADV advertised
-  2560 MiB of GTT that the guest had not inflated.  The balloon stood at 544 MiB 200 s later, `lent=9 MiB free_direct=2 MiB`: it works, but only after the failures.
-* **3904 MiB guest, live now** (session at 1687 s): the policy asks `target 0 -> 278528 pages (kept 16384 / kept 0)` every 80 s with `free_direct` 59-92 MiB and 6 contexts; the core refuses because the guest is the thing that is short (MemAvailable 421 MiB of 3835,
-  6 GB of 12 GB swap used, `Out of puff! Can't get 1 pages` from the guest driver); RADV logs `balloon gave up after 609 ms: can lend 0 target 0 lent 0` (8 lines).  The core's protections (cap 25 %, the pressure hold, the AIMD ceiling, the
-  MemAvailable raise guard, soft pressure, the inflation give-up after 2 s) are all designed so that the guest wins, and in a swap-bound guest every one of them is true: **the balloon can never engage exactly when the GPU needs it.**
-* BalloonHeapReview's accounting of the 4096 MiB donation session agrees: a balloon of 0 pages, MemTotal 3835 MiB from boot, the game + Wine + Steam + kwin wanting 8-9 GB.
-
-What changed (untested on the console): gpud flags the balloon TARGET `STARVED` for 60 s after an allocation could not be served, and the core then lets the GPU win (cap 50 %, no hold / ceiling / guard, no soft pressure, no give-up; an OOM kill
-still wins), see docs/PS5_GPU_BALLOON.md in lkl-freebsd; RADV's bounded wait is 12 s with a 4 s stall bound (Mesa 0131, was 3 s / 1.5 s).  What it cannot do: take memory the guest does not have without the guest swapping harder.  A guest with less
-RAM than the game's working set stays slow; the donation size is the lever (3649 MiB of direct memory were free after the 4096 MiB donation).  Not done: a kvmhost test with real Vulkan allocations through Venus (kvmhost has no console GPU, no Venus guest);
-what exists is the host model of the allocator + policy (`deps/mesa/tests/radv-balloon-place.c`), the policy's poll test and the core balloon host tests.  Also seen: the root filesystem of kvmhost is 100 % full (the collector's 21 GB log), which will stop the collector.
-
-**Review of 63d3db1 (the ring's default role is `ccx`, the workers' `auto`) against the live run (2026-12-19).** Kept. Its model (kvmhost, one L3) finds a ring pinned to one SMT pair 0-7 % slower than free and a CCX-sized set equal to free, so the CCX is the safer request for the ring; the console's real cost of crossing a CCX is still unmeasured, and the live log says the ring crossed one in 51 % of its migrations (400-700/s), which a CCX set removes. One gap closed with it: `ccx` had no guess, so a ring whose topology probe failed (the pf166 run's probe found 0 CPUs because every affinity call was refused) got no placement at all, where the pair guess used to give it one. `ccx` without a topology now requests the console's CCX of CPUs 0-7 (`VENUS_PLACE_GUESS_CCX`, the place lines of the BL4 runs give aux 0-7 as CCX 1) less the gated ones, which holds the pairs the workers' guess uses. Nothing of this is placed until the affinity call is accepted (see the raw cpuset fallback above). `tests/venus-place.c` pins the guess.
-
 ## The shader cache database: writes and compaction beside the readers (Mesa 0133, 2026-12-19)
 
 **Finding** (BL4 pf205 capture, PC samples of the Venus main ring). Eleven pipeline creates finished together at 623-640 s with 17.4 s of wall and 0.2 s of CPU each, and 97 % of the ring's samples in that window were in `mesa_db_lock` (called from `mesa_cache_db_read_entry`); in the 797-1037 s block (2 fps, an idle guest) 9 % of the ring's samples were in it too. `mesa_cache_db.c` held the one database mutex across a compaction's whole copy and across every entry write, and the pf205 database had reached its 1 GiB limit. `[C]` for the samples; the compaction as the holder is `[I]` (no sample names the holder).
@@ -2844,31 +2830,12 @@ report, QEMU's `-d guest_errors` log empty; 30 of 30 runs pass.  Mutants run on 
 there at creation): all fail the run; no ensure in `.mmap` survives (the pages exist either way and nothing reads them).  Also: `tests/virtgpu_gemkind_host.c` (the accounting, 6 mutants), `tests/core_gpu_host.py --only virgl_late_backing`.
 Not proven: the virgl (not 2D) path in a real kernel (no virgl on kvmhost: no GPU render node), the LKL/PS5 kernel config (`CONFIG_LKL_PS5_SCANOUT_CONTIG` blocks are untouched dumb-only code), and anything on the console.
 
-## The BL4 session's "hang" at 3462 guest seconds: the guest's shutdown, stalled behind a balloon wait that held the renderer lock (2026-12-19, collector pf95b, log 3661-3675 s)
+## Host test of vrend 0172 with a real GL renderer (`tests/vrend-wait/`, 2026-12-19)
 
-`[C]` unless marked. The user quit at 3661.5 s (`quit prompt confirmed`, `guest shutdown request begin force=0`, the power button sent); the collector log ends at 3675.4 s (03:19:18 UTC) in a `WATCHDOG heartbeat>1s phase=videoout_idle_flip` line cut mid-print, and the guest has refused ssh since: the session ended, it was not a hung game. The guest-side stack that looked like a hang is the shutdown's: hung-task warnings at 5 s and 10 s for `steamwebhelper:2764` (D state), `virtio_gpu_queue_ctrl_sgs` <- `virtio_gpu_queue_fenced_ctrl_buffer` <- `virtio_gpu_object_attach` <- `virtio_gpu_object_create` <- `virtio_gpu_resource_create_ioctl` <- `drm_ioctl` <- `virtio_gpu_pf_ioctl_call` <- `sys_ioctl`, i.e. DRM_IOCTL_VIRTGPU_RESOURCE_CREATE waiting for space in the guest's virtio control queue (the guest said `ctrlq free=28/256`; kwin's pageflip timed out after 3 s and `response 0x1200 (command 0x104)` came back for RESOURCE_FLUSH; `vq dev=16/3 ... owned=113 stuck_ms=2007`: 113 descriptors the host had taken and not completed).
+0172 lets the renderer lock go while one thread sleeps in the driver for a long time; its user now is Mesa 0144's sync waits (a fence or
+semaphore wait of 20 ms and more).  The test stands in for such a wait with a paused allocation.
 
-What the host was doing: three gpud vtest workers entered phase 3 together at 3661.261 s and stayed (13.3 s at the last sample). `fd=105 ctx=15 cmd=24` (a SUBMIT_CMD2 of a **GL** context: `libgallium` Zink frames under `libvulkan`) was inside `radv_AllocateMemory` <- `radv_alloc_memory` <- `radv_bo_create` <- `radv_ps5_counted_bo_create` <- `radv_ps5_memory_alloc_bo` (resolved with the pf205 libvulkan symbols), asleep in a libkernel call, and **held `virgl_lock` for 3.2, 8.3 and 13.3 s** (`stall-sample virgl_lock held_ms= waiting=2 holder=worker fd=105`); `fd=138 ctx=2 cmd=266 (ATTACH_RUNS)` and `fd=96 ctx=11 cmd=24` were waiting for that lock (`gpud_fair_lock`, `_umtx_op` op 8). The stderr of the window shows what the holder was doing: `radv/ps5: balloon gave up after 607 ms: can lend 0 target 0 lent 0`, `direct alloc ... rc=0x80020023 largest=0`, `MESA: error: radv/ps5: BO allocation failed ... sceKernelAllocateDirectMemory ... failed: 0x80020023`, `zink: couldn't allocate memory`, every ~607 ms for the whole window (22 times in 13 s): the browser's GL commands each allocated a texture or buffer, each allocation waited for a balloon that could not inflate (the guest had 3.9 GiB, 6.0 GiB in swap, `Out of puff`; the direct pool of 12.28 GiB had `largest_free` 0-5 MB) and failed, one after the other, **with the global renderer lock held**. A memory wait, not a Venus ring wait and not a lost reply (`gpu vtest stall ... op=0x109 waited_ms=3036` and the 3 s `RESOURCE_CREATE_GLOBAL` slow-requests are the queue behind that lock: `cpu_ns` 6 ms of 3.04 s wall).
-
-The 12 s wait of Mesa 0131 (built after this session) makes the same shape worse: each failing allocation could hold the lock for up to 12 s. **Fix (Mesa 0136, vrend 0172, gpud):** the waiting client keeps its whole wait and no longer holds the lock for it. `radv_ps5_balloon_wait_for` calls optional pause/resume callbacks from its first sleep to the end of the loop; the winsys wires them to gpud's `ps5wl_gpud_renderer_wait_begin/_end` (exported from the executable, weak references in RADV), which, when the calling thread holds `virgl_lock`, call `virgl_renderer_wait_begin()` (new, vrend 0172: the conditions of a native draw span, `vrend_native_begin`: the thread's guest context current and owning its GL context, not ctx0, nothing pending, and the embedder's release hook agreeing, i.e. only on the paths that armed it and with no Venus read lease open) and so release the lock; `_end` retakes it in the lock's FIFO before the thread returns into the GL call it was in. vrend's current-context state is thread local and nothing of vrend runs on the thread in between, the same argument as for a draw; another client can bind only its own context or ctx0 in the gap. A thread that does not hold the lock (a Venus ring thread, or a draw span that already let it go) does nothing; a refused release keeps the wait under the lock as before and is logged (`gpud renderer-wait: lock kept for a balloon wait (refused= released= unheld=)`, 1st, 2nd, 4th ...). The Venus core lock (`control_lock`) is taken only for context create/destroy/close, which do not wait for the balloon, and is not released. `deps/mesa/tests/radv-balloon-wait-lock.c` runs the real wait loop, gpud's real fair lock and the real release logic (`gpu-server/vtest/gpud_renderer_wait.h`) against a modelled vrend and balloon with real threads: while A waits 1.5 s for the balloon, B and C complete 2697 lock sections (0 with the old behaviour or a refused release), A's wait is the whole 1.5 s, demand recorded once, the lock is back with A afterwards and never held by two threads; a give-up returns the lock before the verdict; a thread that does not hold the lock does not take another thread's hold away; clean under TSAN; four mutants (no ownership check, no pause, no resume on the normal exit, none on give-up) killed `[H]`. `[INFERENCE]` that the sleeping libkernel call under `radv_ps5_memory_alloc_bo` is the wait loop's sleep (the stack names the function, not the loop), and that the release point inside Zink's GL call is as safe as a draw's: vrend 0172 is not run on the host (no GL there), the argument is the draw span's. Console only.
-
-## Guest RAM as the GPU's system memory ("GTT"): what exists, what was missing, what was built (2026-12-19)
-
-Ruling: guest RAM and VRAM are the same memory on this platform (one direct pool), so what the pool cannot place belongs in guest RAM, slower, as amdgpu's GTT is system RAM.
-**How guest memory reaches the GPU today.** Venus device memory is executed by the host's RADV from the command ring; a Venus blob is always host-allocated (`HOST3D`; the guest's `blob=0/0/0` counts are guest-backed
-blobs, and the core refuses `MEM_GUEST` / `HOST3D_GUEST`).  So the guest cannot supply pages to one allocation; the only guest -> host page channel is the virtio balloon: the guest inflates 16 KiB groups, the core lends a group (`GET`),
-RADV maps it with `sceKernelMapDirectMemory` (CPU RW + GPU RW, 16 KiB, no contiguity beyond the group) back to back at one GPU address; an exportable blob takes a run (`GET_RUN`, consecutive groups of one donated range).
-**Sony GPU MMU constraints** (docs/PS5_OWNED_PAGE_TABLES.md, PS5_GPU_BALLOON.md): the SDK's map unit is 16 KiB; the grant validates against Sony's own vm map, so a raw-PTE (RAMMAP) window cannot carry GPU memory;
-no physical contiguity beyond a group for a chain; a run needs consecutive groups of one donated range (up to 1 GiB per RADV).  I found no 22 MiB limit.
-**What kept it from engaging:** the core's guest-always-wins guards (cap, hold, ceiling, MemAvailable guard, soft pressure, the inflation give-up: all true at once in a swap-bound guest; STARVED, lkl-freebsd 140e2d3476), the
-driver's allocations (one reclaim pass, `msleep(200)` per failure), the budget (an empty balloon promised nothing, so a title sized its pools from the direct pool), the policy's 250 ms tick.
-**Built** (see docs/PS5_GPU_BALLOON.md "GTT mode"): driver feature `VIRTIO_BALLOON_F_LKL_GTT` (reclaiming 16 KiB-group allocations, no OOM kill, pages stay counted as used RAM; real-kernel QEMU test, `tests/virtio_balloon_gtt_qemu.sh`);
-Mesa 0137 (`ps5wl_radv_balloon_starved_pending`) + gpud (policy polls within 50 ms of a demand); Mesa 0138 (GTT heap = half of the guest's RAM, budget promises all of it not on loan).  Untested on the console; no Venus allocation
-through all layers on kvmhost (no console GPU, no Venus guest).  Not built: a guest-side page provider at `CREATE_BLOB` (Venus never sends guest blobs), and the guest swap cost is the price of every byte the GPU takes from a guest that is short.
-
-### Host test of vrend 0172 with a real GL renderer (`tests/vrend-wait/`, 2026-12-19)
-
-What runs: the real gpud (`gpud-host`, `-Dvirgl_gl=true`, vrend in-process, **with 0172** applied to the virglrenderer tree, `-Dc_link_args=-rdynamic` so the exported wait hooks are in the dynamic symbol table) on Zink over lavapipe; three clients (`client.c`: GLES2, EGL surfaceless, FBO; each frame clears, draws a triangle over the whole target and reads four pixels back against what the frame must give) on Mesa 26.2's virgl driver with the vtest winsys in gpud's dialect (`deps/mesa/conformance-patches/0001`, plus `0002`: each client starts its resource ids at its own base, because clients of one gpud share one id space); and `layer.c`, a Vulkan layer loaded into gpud-host that pauses a `vkAllocateMemory` the way RADV's balloon wait does, through gpud's exported `ps5wl_gpud_renderer_wait_begin/_end`. The layer pauses the first allocation of `--min-bytes` or more (256 KiB) made by a thread that holds the renderer lock at a point where vrend lets it go (`begin()` released it), after B and C are drawing steadily and the layer is armed; client A starts after the arm and its context's first GL calls make the allocation. Which allocations are made under `virgl_lock` is itself a finding: resource creation, transfers and the 4-64 MiB texture, renderbuffer and buffer operations tried were all made by a thread that does **not** hold the lock (`unheld`, gpud's native helpers), the draw/compile spans release it, and the allocations of a new context's first GL calls are the ones made with it held, so that is the point the test pauses. One more allocation at start-up was refused (`refused=1`: held, release not allowed), which is the fallback working.
+What runs: the real gpud (`gpud-host`, `-Dvirgl_gl=true`, vrend in-process, **with 0172** applied to the virglrenderer tree, `-Dc_link_args=-rdynamic` so the exported wait hooks are in the dynamic symbol table) on Zink over lavapipe; three clients (`client.c`: GLES2, EGL surfaceless, FBO; each frame clears, draws a triangle over the whole target and reads four pixels back against what the frame must give) on Mesa 26.2's virgl driver with the vtest winsys in gpud's dialect (`deps/mesa/conformance-patches/0001`, plus `0002`: each client starts its resource ids at its own base, because clients of one gpud share one id space); and `layer.c`, a Vulkan layer loaded into gpud-host that pauses a `vkAllocateMemory` for as long as a long driver wait lasts, through gpud's exported `ps5wl_gpud_renderer_wait_begin/_end`. The layer pauses the first allocation of `--min-bytes` or more (256 KiB) made by a thread that holds the renderer lock at a point where vrend lets it go (`begin()` released it), after B and C are drawing steadily and the layer is armed; client A starts after the arm and its context's first GL calls make the allocation. Which allocations are made under `virgl_lock` is itself a finding: resource creation, transfers and the 4-64 MiB texture, renderbuffer and buffer operations tried were all made by a thread that does **not** hold the lock (`unheld`, gpud's native helpers), the draw/compile spans release it, and the allocations of a new context's first GL calls are the ones made with it held, so that is the point the test pauses. One more allocation at start-up was refused (`refused=1`: held, release not allowed), which is the fallback working.
 
 Results `[H]` (Ryzen 9 5900X, WSL2, Mesa 25.2.8 Zink/lavapipe on the host side, 1500 ms pause, 2 MiB allocation):
 
@@ -2880,30 +2847,6 @@ Results `[H]` (Ryzen 9 5900X, WSL2, Mesa 25.2.8 Zink/lavapipe on the host side, 
 `run.py --tsan` (gpud-host built with `-Db_sanitize=thread`, under `setarch x86_64 -R`) runs twice without a pause (22 distinct reports: Mesa's and lavapipe's own, `virgl_renderer_init`, `thread_sync` of vrend) and once with it: 40 reports, none outside the baseline, none naming the hooks, the fair lock or the native-span functions. A mutant of vrend 0172 whose `virgl_renderer_wait_end` does not retake the lock hangs a client and fails the run. The test checks that the pause is the whole 1500 ms, that the lock was let go (`released=1`), that the others drew, that all pixels are right, and that gpud's log holds no renderer error.
 
 How to build it (nothing of this is in the tree): libepoxy 1.5.10 (`.cache/deps`, meson, `-Dx11=false -Dglx=no`) for the headers; a virglrenderer 1.2.0 tree with `gpu-server/core/patches/*.patch` applied (`-Dvkr_source`); `meson setup <dir> -Dvkr_source=<tree> -Dvirgl_gl=true -Dc_link_args=-rdynamic` in `gpu-server/` with `PKG_CONFIG_PATH` at epoxy and `ninja gpud-host`; Mesa 26.2.0 with the two conformance patches, `-Dgallium-drivers=virgl -Dllvm=disabled -Dplatforms= -Dglx=disabled -Degl=enabled -Dgles2=enabled -Dgbm=disabled -Dglvnd=disabled`, which needs meson >= 1.4 and bison, flex and m4; then `tests/vrend-wait/run.py --gpud ... --virgl-sysroot ... --extra-ld <epoxy lib dir> [--mode control] [--tsan]`. Not covered: the allocation RADV makes in the BL4 stall (a texture in a console GL context under `virgl_lock`) is not what the layer pauses (a 2 MiB allocation of a new context's first calls), and lavapipe is not RADV; the argument that the release point is as safe as a draw's is now backed by this run and by TSAN, not by a console run.
-
-## Why the balloon never carried the GPU: the chain traced against every boot of the collector log (2026-12-19)
-
-The collector log has 96 boots (`RADV device-local target` lines); the launcher's split is `guest RAM + target = 10560 MiB` on every one.  `gpud balloon policy` lines exist only from boot ~79 on, `direct alloc` failures and `balloon gave up` from the 3.9 GiB boots.  By split (all boots of that split):
-
-| guest / device-local target | boots | direct-alloc failures (>= 16 MiB) | policy asked / core kept / guest held (max) | lent (max) | what it was |
-|---|---|---|---|---|---|
-| 2880 / 7680 | 33 | 0 | no policy lines yet | - | the pool covers the game |
-| 3904 / 6656 | 22 | 78 (11) | 1224 / **544** / **0** MiB, 64 x `balloon gave up ... target 0` | 0 | the core's guards refused the raise at the guest's pressure: kept <= 544, the guest never inflated |
-| 4928 / 5632 | 22 | 262 (20) | 1135 / 1135 / 1135 MiB | 59 MiB | **the only split where the balloon moved**: the guest had free memory and page cache; BL4 runs here |
-| 5952 / 4608 | 10 | 53 (9) | 544 / 544 / 272 MiB | 0 | policy asked its standing reserve only (no allocation had failed yet), the guest gave 272 MiB at most |
-| 6976 / 3584, 8000 / 2560 | 1 + 1 | 2 + 8 | 544 / 544 / 0 | 0 | too few boots; failures with a standing reserve of 544 MiB |
-| 10048 / 512 | 2 | 175 (87) | 1222 / 1222 / 1100 MiB | 134 MiB | the balloon inflated 1.1 GiB and lent 134 MiB while 87 buffers of >= 16 MiB failed: the demand outran what the policy / allocator took |
-
-The links, in order from a failed allocation to the crash: (1) RADV recorded the demand and waited 3 s (now 12 s, Mesa 0131); (2) gpud's policy read it at its next 250 ms tick (now 10 ms slices, a poll within 50 ms, Mesa 0137); (3) a clamped raise backed the policy off for up to 80 s and a
-demand did not override it (fixed: ps5_balloon_policy.h); (4) the core refused or kept 0 (hold, ceiling, raise guard, soft pressure, refault rate, the inflation give-up: STARVED, lkl-freebsd 140e2d3476); (5) the guest driver took pages with `__GFP_NORETRY`, one reclaim pass and a 200 ms sleep (GTT mode, 3a5ac64d90); (6) the heap and budget the game saw
-held only what was already inflated (Mesa 0138, 0139); (7) an unpaced starved raise of a guest that had little to give let the driver take every free page and kthreadd's order-3 allocation invoked the OOM killer (found by the VM end-to-end test; the core now paces a starved
-raise by MemAvailable + free swap above a floor).  Not a balloon event: the UE crash dumps (`CrashContext.runtime-xml`, the two newest, 02:32 and 02:54, both at a 3.9 GiB guest) are UE's own hang watchdog (`Hang detected on GameThread`, `GameThread timed out waiting for RenderThread after 120.00 seconds`):
-BL4 was stalled and UE killed it.  The newest boot (5.8 GiB guest) stalled too, with no allocation failure at all, after the first lazy-backing kernel's GL context was quarantined (lkl-freebsd 57f1d1604b fixes that); I did not find what stalled the game in the boots that did not have that.
-
-**End-to-end test** (`scripts/core-balloon-gpu.py` in lkl-freebsd, `lklctl balloon gpu-e2e`, tools/lklctl/balloon_gpu_e2e.c): the real core balloon device (the test owner of the PS5 one), the real guest Linux with the GTT driver in the LKL VM on a native FreeBSD slot, and THIS directory's shipped logic: `ps5_balloon_policy.h`
-(policy), `ps5_balloon_gpud.h` (the TARGET / STARVED glue and the nap gpud.c uses), `ps5_balloon_heap.h` (RADV's take / map / retire) and `radv_ps5_placement.h` (RADV's placement order and bounded wait, taken from the patched Mesa tree by `scripts/balloon-gpu-e2e-headers.py`), over a mock direct pool
-that runs dry and a mock SDK map.  The guest is under memory pressure (a fixture hog).  Control (the STARVED flag off, gpud before the fix): 4 of 6 buffers refused, the core kept 64 MiB of the 1292 MiB asked.  Then every split of the table above, scaled to the VM's RAM, with the same acceptance as the reference 5/6 split.
-Mocked, so not claimed: the console's direct pool and SDK maps, gpud.c's own thread (its loop body is the shared header), RADV's VA bookkeeping around the shared take / map code.
 
 ## The Spotify freeze of 2026-12-19: one GL context in a sync wait held the renderer lock for 13.7 s (collector pf95b, pf199 / pf249, session of 41 minutes, log 2650-2666 s)
 
@@ -2920,7 +2863,7 @@ libvulkan, session 92; 24 s, session 42) and, before the vrend fixes, `eglMakeCu
 Not the same freeze: the two other sessions of the log with `vgpu fences emitted` jumping from 400 to 13 000 a second (sessions 110 and 111) start within seconds of a vkcube run of the
 vkcube investigation of the same evening (a guest process emitting fenced commands in a loop while KWin presents nothing: `gpipe pump writ=0`); no other session has the signature.
 
-Fix: Mesa 0144 (`deps/mesa/README.md`): a sync wait of 20 ms and more lets go of the renderer lock through the balloon wait's hooks.  Gpud logs the releases and the refusals
+Fix: Mesa 0144 (`deps/mesa/README.md`): a sync wait of 20 ms and more lets go of the renderer lock through the renderer-wait hooks of vrend 0172.  Gpud logs the releases and the refusals
 (`gpud renderer-wait:`), RADV says what a wait of 2 s waits for.  What the next log must show after a freeze: `radv/ps5: a wait on 1 sync(s) has lasted ... a signal has not been
 submitted ...` (the cause: a signal nobody submits, with the lock `let go`), no `stall-sample virgl_lock held_ms>5000`, KWin's submits continuing.  If a `lock kept` line comes with it,
 the path did not allow the release (`virgl_unlock_armed` / vrend's conditions) and the lock is still held.
@@ -3163,7 +3106,7 @@ The change:
 - `ps5wl_slab_alloc`: when no span of the class can be made (the cap, the SDK refused one), it takes a block from another shard's span of the class (`span_steal`, one shard lock at a time; the owning shard serves it and takes its free) before returning NULL.  A (class, shard) that holds no span no longer goes to the SDK mutex block by block while other shards' spans of the class have room.
 - The large classes may hold half of the cap (was a quarter); the default cap is 768 MiB (was 384): the registry has 2^17 slots (1 MiB of BSS, 65,536 spans = 1 GiB).  Spans are only held when asked for, and the SDK allocator would hold the same bytes as blocks: the memory the compile needs is what it needs.
 - `heap-slab:` gains `steal=` (blocks served by another shard's span) and `large_kib=` (what the large classes hold, against half of `cap_mib`): the next run reads `fb_cap - steal` as the blocks that still went to the SDK.
-- The cap is a cap, not a reservation: nothing is taken before a block asks for a span (a span is a `memalign` of the SDK allocator at the moment of the request).  That memory is the console's flexible pool (1 GiB in all, shared with the 4K image spill, whose floor is 256 MiB, and the gpud's exportable images, which keep `VENUS_LINEAR_FLEX_FLOOR` = 64 MiB free), and the pf95b replay did take it: `flex_avail` 738 MiB at 5,206 s, 603 MiB at 5,230 s, 643 MiB after (the SDK allocator's own growth under the 300 k fallback blocks; the slab then held 152 -> 177 MiB).  So the cap alone is not the bound: `ps5wl_slab_set_headroom` (called by `alloc_site.c` with `sceKernelAvailableFlexibleMemorySize` and a floor of 384 MiB = the spill's 256 MiB + 128 MiB of margin) makes a new span (not one from the pool of empty ones, which is held already) conditional on the pool staying at or above the floor after it.  A refused span falls to the cross-shard steal and then to the SDK allocator, which was the only path before this change; `heap-slab:` `fb_flex=` counts the refusals; a failed query is not a refusal.  The slab can therefore never be what takes the pool below 384 MiB, let alone 64 MiB; the SDK allocator itself, the spill and the images are bounded as before.  Host test `headroom` (a hook of floor + 6 spans minus the spans held: 5 spans made, the 6th and a 256 KiB one refused, pooled spans reused, 1 MiB under the floor refused, served again with room; the mutants without the hook and without the floor are killed).
+- The cap is a cap, not a reservation: nothing is taken before a block asks for a span (a span is a `memalign` of the SDK allocator at the moment of the request).  That memory is the console's flexible pool (1 GiB in all; at the time shared with the 4K image spill and gpud's exportable images, both since replaced by guest pages, so no floor is kept for them), and the pf95b replay did take it: `flex_avail` 738 MiB at 5,206 s, 603 MiB at 5,230 s, 643 MiB after (the SDK allocator's own growth under the 300 k fallback blocks; the slab then held 152 -> 177 MiB).  So the cap alone is not the bound: `ps5wl_slab_set_headroom` (called by `alloc_site.c` with `sceKernelAvailableFlexibleMemorySize` and a floor of 384 MiB = the spill's 256 MiB + 128 MiB of margin) makes a new span (not one from the pool of empty ones, which is held already) conditional on the pool staying at or above the floor after it.  A refused span falls to the cross-shard steal and then to the SDK allocator, which was the only path before this change; `heap-slab:` `fb_flex=` counts the refusals; a failed query is not a refusal.  The slab can therefore never be what takes the pool below 384 MiB, let alone 64 MiB; the SDK allocator itself, the spill and the images are bounded as before.  Host test `headroom` (a hook of floor + 6 spans minus the spans held: 5 spans made, the 6th and a 256 KiB one refused, pooled spans reused, 1 MiB under the floor refused, served again with room; the mutants without the hook and without the floor are killed).
 
 Host test (`common/bigheap/test/slab.c`, kvmhost, gcc -O2 -Werror, ASan/UBSan clean on the new scenarios): `large-cap` (half), `steal-large` and `steal-small` (one thread fills the cap and frees every other block; 64 live threads each take one block, all served, `steal > 0`), `wave`: one thread leaves every eighth block of ~100 MiB of large blocks (the survivors pin their spans), then 12 threads hold ~14 MiB each of 2.5-56 KiB blocks and churn them 120,000 times.  Result: the SDK allocator is called **1,008 times** (the spans) with the change; with the old behaviour (a quarter of 384 MiB, no steal) **1,062,256 times** (531,128 refusals); with only the quarter (steal on) 715,902 (steal 177,544); with only the steal 1,036 (the 768 MiB cap covering the demand).  Mutants killed: no steal (`steal-large`, `steal-small`), quarter cap at 384 MiB (`wave`, `large-cap`).  Console untested: the check on the next run is `heap-slab:` `fb_cap - steal` near 0, `heap-sdk:` ticks_k growing by a few M instead of ~270 M in a replay, the compile rings' `cpu_us` / `wall_us` (23% before) and the replay's duration (24 s for 12 rings and ~2,300 pipelines; ~96 creates a second before).
 

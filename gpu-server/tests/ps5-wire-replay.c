@@ -739,10 +739,6 @@ int main(int argc, char **argv)
     int rc = ps5wl_gpud_start(&config);
     if (rc) { fprintf(stderr, "gpud start failed: %d\n", rc); close(r.trace); return 1; }
     if (!rc) {
-        rc = ps5wl_gpud_require_virgl();
-        if (rc) fprintf(stderr, "real virgl renderer unavailable: %d\n", rc);
-    }
-    if (!rc) {
         if (profiler_start()) { fputs("SIGPROF unavailable\n", stderr); rc = -1; }
         else r.profile_enabled = true;
     }

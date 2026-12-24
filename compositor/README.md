@@ -334,41 +334,36 @@ The ops that talk to the core are a table (`src/session.h`):
   core host-thread table, forwarding bounded records as `pre-halt` log lines.
   HALT proceeds after a five-second capture deadline even if a core control
   call or the regular diagnostics worker is stuck.
-  Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
-  `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. Extents smaller than 1 GiB use
-  `LKL_RAM_F_KLEAVES` (write-back 2 MiB arena leaves); physically aligned whole
-  1 GiB extents use `LKL_RAM_F_DMAP` after the core switches their initially
-  uncached DMAP leaves to write-back. Old `LKL_RAM_F_LEAVES` is refused.
-  The BOOT default is `N - R` MiB with `-Dboot_reserve_mib=R` (`R=0` by default,
-  nonzero `R` at least 4 MiB and smaller than N); the donated slack backs the
-  PS5 core's private page-table reserve. The desktop installer exposes
-  `DESKTOP_DONATE_MIB`/`DESKTOP_BOOT_MIB`/`DESKTOP_ADAPTIVE`, defaulting to
-  8192/8000/1: eight contiguous, 1 GiB-aligned GiB of 12 GiB direct memory
-  are donated, BOOT receives 8000 MiB, and 192 MiB remains for the core's
-  private page tables. The roughly 4 GiB not donated must also support
-  host RADV BOs, GPUD staging, Venus buffers, and the console's own
-  allocations; donating eleven GiB left too little for GL buffer mapping.
-  The adaptive donor queries available direct memory and retries from the
-  largest attainable whole-GiB count, releasing every failed attempt before
-  DONATE; fewer than two GiB is refused. BOOT uses the **actual** accepted
-  MiB minus the configured reserve if the donor accepts fewer than eight
-  GiB. The session logs the largest 16 KiB-aligned direct-memory free extent
-  immediately after donation and alongside live RADV BO bytes (VRAM/GTT)
-  in its low-rate host-memory sampler. To deliberately choose an older
-  strict fixed-size profile, set both MiB options and `DESKTOP_ADAPTIVE=0`;
-  any physical discontinuity or misalignment fails before DONATE.
-  The installer refuses a nonzero slack smaller than 4 MiB or BOOT larger
-  than donation; adaptive profiles require at least 192 MiB reserve and a
-  2..12 GiB target. The earlier 4096/4032 reserve64 profile uses the same
-  options without adaptive fallback. An explicit native-app
-  `PS5WL_LKL_RAM_MIB` may request less than the computed default, but cannot
-  consume the reserved slack. Failure rolls back without a smaller guest.
+  The guest's RAM is donated by the app (Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate=true`, the
+  default, with `-Ddonate_c=<file>`): at start the compositor measures what the direct-memory pool has
+  free and gives the guest all of it but the host's share, in 2 MiB units of one physically contiguous
+  run (`LKL_RAM_F_DMAP`; the core switches exactly that range to write-back for the guest's lifetime).
+  The process heap (`common/bigheap`) is 1,024 MiB in all (`PS5WL_HOST_HEAP_MIB` in `src/runtime.h`):
+  the title's flexible memory gives what it can of it, measured before the donation and at most 768 MiB
+  (the rest of the 1 GiB partition stays with thread stacks, loaded modules and shared-memory objects),
+  and direct memory holds the rest. The host's share of the direct pool is that direct part, 112 MiB for
+  the compositor and the display (three 32 MiB 4K scanout buffers and 16 MiB for the compositor's own
+  Vulkan device), 112 MiB for the GPU server's thread stacks (224 x 512 KiB) and 64 MiB of slack: with
+  768 MiB from flexible memory that is 544 MiB, so the console's 11,712 MiB pool gives the guest
+  11,168 MiB. The compositor encodes every frame with the sRGB transfer function, so wlroots draws in
+  one pass through the sRGB view of the scanout buffer; its gamma 2.2 default would add a 64 MiB FP16
+  blend image per buffer. Right after the donation, before BOOT, the stacks are reserved and the heap holds its whole budget (what is then
+  free beyond the compositor and the slack). There is one attempt and no smaller retry: if the donation,
+  the stacks or the heap cannot be had, the guest does not start, and the reason goes to the session
+  result (`boot_errno`, `boot_error`), which the launcher shows. Below 2 GiB for the guest the session
+  is refused the same way. The boot recipe keeps the core's page tables, task stacks and disk buffers out
+  of the donation; `PS5WL_LKL_RAM_MIB` may request less guest RAM, within its bounds. GPU buffers are
+  guest pages: the GPU server maps the pages the guest gives it and never allocates memory for the guest.
+  The process heap (`common/bigheap`) never uses the SDK allocator, whose pages are wired from the
+  console's small VM domain 0: blocks of up to 64 KiB come from the slab (spans of at most 640 MiB in
+  all), everything else from the direct budget and then from explicitly mapped flexible memory; when
+  both are full an allocation fails. `-Dsession=true` needs `-Dalloc_census=true`, the
+  build that routes the heap.
   The native PS5 Zink/Gallium renderer is a default-off guest feature until
-  **every** stock desktop GL process uses hardware. In the diagnostic
-  hardware-GL build, the compositor initializes vrend/Zink and verifies both
-  real virgl capsets before guest attach or BOOT. If the native renderer fails,
-  it logs the EGL stage/error and stops without booting a software-only
-  guest. This preflight cannot guarantee that later guest GL contexts succeed.
+  **every** stock desktop GL process uses hardware. No virgl device is required
+  before BOOT: the GPU server's devices take their memory from pool chunks the
+  guest gives after BOOT, and the core runs its virgl gate once the guest has
+  sent its limits. If the GPU server did not start, a hardware-GL guest is not booted.
   Mesa's surfaceless EGL normally retries a no-DRM DRI screen only after
   setting `ForceSoftware`, even when its automatic Zink retry is requested.
   PS5 has no DRM node and builds Zink (over its real RADV), not swrast:
@@ -422,36 +417,23 @@ settings (unlisted keys are left to the BOOT recipe):
 
 | Key | Desktop default | Meaning |
 | --- | --- | --- |
-| `ram.donate_mib` | `5120` | Direct memory to donate, in multiples of 1024 MiB |
-| `ram.boot_slack_mib` | `192` (ceiling) | Keep this much of the donation outside BOOT for hosted page tables.  Unset, the app keeps only what the core's page-table reserve needs, max(96 MiB, 1/64 of the donation) (lkl-freebsd `dfcfde539`), at most 192: a 4 GiB donation boots 4000 MiB of guest RAM instead of 3904 |
-| `ram.adaptive` | `1` | `0` requires the full target; `1` may retry progressively smaller whole-GiB donations down to 2 GiB |
-| `vram.mib` | `4096` | Device-local heap target in MiB |
 | `sock.dir` | `/system_tmp` | Socket directory for `wayland-0`, `ps5wl-gpu-0`, `ps5wl-gpu-lkl` and `pulse/native` |
 | `result.path` | unset | Absolute path to an atomically replaced JSON file containing `last_session` |
 
-With the default donation, BOOT gets 4928 MiB; `ram.mib` or the existing
-`PS5WL_LKL_RAM_MIB` can request less, within the BOOT recipe's bounds. The
-desktop RAM controls require the whole-GiB DMAP build; the small-donation and
-domain-0 bring-up profiles retain their compiled defaults. Flexible memory is
-still 1 GiB. `override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by
-default); it is a ceiling, not a direct-memory reservation. After RAM
-donation, RADV sizes Venus's two static heaps from the direct-pool capacity left
-for the title: device-local keeps the configured target where it fits, and GTT
-advertises the whole capacity, because both draw from the same pool and a fixed
-GTT share (960 MiB) starved games with large upload heaps (Path of Exile 2).
-`VK_EXT_memory_budget` bounds the two together by the real headroom. Heap and
-memory type indices are unchanged (one unified heap made every type
-device-local and broke scanout export). Static sizes do not follow transient
-fragmentation.
+There is no memory split to configure: system RAM and GPU memory are the same
+pool, sized at start from what is free (see the session section above). Old
+configs that still carry `ram.donate_mib`, `ram.adaptive`, `ram.derive` or
+`vram.mib` load; the compositor ignores those keys. `ram.mib` or
+`PS5WL_LKL_RAM_MIB` can request less guest RAM, within the BOOT recipe's
+bounds. The small-donation and domain-0 bring-up test profiles keep their
+compiled sizes.
 
-`VK_EXT_memory_budget` adds the querying Vulkan instance's tracked allocations
-to its share of current headroom without exceeding the advertised heap sizes.
-The `host-memory: direct_largest_free` sample is the largest extent at 16 KiB
-alignment, not the sum of free bytes. An ordinary device-local BO can join
-separate direct extents into one GPU VA mapping when a contiguous allocation
-fails. Scanout requires a physical address and stays contiguous. The
-`radv/ps5: direct alloc` diagnostics give requested bytes, alignment,
-largest free aligned extent and the scatter result.
+A game sees one Vulkan heap, its limit in the guest (the guest kernel sizes it
+from its RAM and tells the GPU server at start); its buffers are guest pages,
+allocated by the guest kernel in the thread that asks, so a request over the
+limit fails at once instead of waiting. The `host-memory: direct_largest_free`
+sample is the largest extent of the direct pool at 16 KiB alignment, not the
+sum of free bytes. Scanout requires a physical address and stays contiguous.
 
 The same 15-second `host-memory:` sampler logs the process's open descriptors
 (`kern.proc.filedesc`; the core and gpud threads share this table):
@@ -476,15 +458,11 @@ The `guest-gpu` record also carries audio counters: compare `snd_tx` with
 `snd_done`/`snd_io_err` for guest buffer progress, and `snd_pa_req` with
 `snd_pa_bytes`, `snd_underflow` and `snd_timeout` for native sound-server progress.
 
-Stock Linux Venus requires `VN_DEBUG=mem_budget` to expose live budgets; for a
-Steam title, use launch option `VN_DEBUG=mem_budget %command%`. Static heap
-reporting and scatter allocation do not require the flag.
-
 `PS5WL_RUNTIME_DIR` overrides `sock.dir`; its parent directory must already
 exist. `PS5WL_LOG_WAIT_MS` optionally delays BOOT for the log reader (default 0).
 The JSON result records `clean`, positive `halt_errno` (zero on success),
 `reason` (e.g. `shutdown`, `forced`, `guest_poweroff` or `startup_error`),
-`donated_mib`, `boot_mib`, `vram_mib` and `override_vram_size_mib`.
+`donated_mib` and `boot_mib`.
 `boot_errno` is the positive errno from `LKL_CTL_BOOT` (zero on success or
 when no BOOT was issued). `boot_error` is the core's failure line from this
 attempt, without the trailing newline, or empty if unavailable. Rootfs

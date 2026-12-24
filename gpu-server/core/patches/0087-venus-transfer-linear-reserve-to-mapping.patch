@@ -1,17 +1,19 @@
 Transfer the charge to the native map at successful blob export; no extra
 fd export is needed. Unexported memory releases its reserve normally.
 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index f701301..3a591ba 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -470,6 +470,7 @@
+@@ -422,6 +422,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
     mem->device = dev;
     mem->might_export = might_export;
-    mem->direct_bo = direct_bo;
 +   mem->linear_map_owns_charge = false;
     mem->shareable_linear = shareable_linear;
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
-@@ -583,7 +584,7 @@
+@@ -535,7 +536,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
  void
  vkr_device_memory_release(struct vkr_device_memory *mem)
  {
@@ -20,7 +22,7 @@ fd export is needed. Unexported memory releases its reserve normally.
        gpud_venus_linear_release(mem->allocation_size);
     if (mem->gbm_bo)
        vkr_gbm_bo_destroy(mem->gbm_bo);
-@@ -720,6 +721,15 @@
+@@ -654,6 +655,15 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
        }
     }
  
@@ -36,12 +38,14 @@ fd export is needed. Unexported memory releases its reserve normally.
     mem->exported = true;
  
     *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 3edc1f2..f0e3404 100644
 --- a/src/venus/vkr_device_memory.h
 +++ b/src/venus/vkr_device_memory.h
-@@ -17,6 +17,7 @@
+@@ -16,6 +16,7 @@ struct vkr_device_memory {
+    struct vkr_device *device;
  
     bool might_export;
-    bool direct_bo;
 +   bool linear_map_owns_charge;
     bool shareable_linear;
  

@@ -5,9 +5,11 @@ Never lend the lock while that context has queries pending: the fence
 poller must read those queries before reporting retirements. Restore
 renderer current-context bookkeeping before resuming vrend work.
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 5468a10..78577bb 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -924,6 +924,7 @@
+@@ -927,6 +927,7 @@ struct vrend_context {
     /* has this ctx gotten an error? */
     bool in_error;
     bool ctx_switch_pending;
@@ -15,7 +17,7 @@ renderer current-context bookkeeping before resuming vrend work.
  
     enum virgl_ctx_errors last_error;
  
-@@ -1587,7 +1588,8 @@
+@@ -1592,7 +1593,8 @@ static void vrend_blocking_pool_fini(void)
  static bool vrend_blocking_begin(struct vrend_blocking_span *span)
  {
     struct vrend_context *cur = vrend_state.current_ctx;
@@ -25,7 +27,7 @@ renderer current-context bookkeeping before resuming vrend work.
        return false;
  
     virgl_gl_context gl;
-@@ -1637,6 +1639,31 @@
+@@ -1644,6 +1646,31 @@ static void vrend_blocking_end(struct vrend_blocking_span *span)
        vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
  }
  
@@ -56,16 +58,16 @@ renderer current-context bookkeeping before resuming vrend work.
 +
  void virgl_renderer_submit_stats_enable(int enable)
  {
-    p_atomic_set(&vrend_stats_enabled, enable);     /* 1: totals, 2: also the per-section split of a draw (vrend_draw_vbo_impl) */
-@@ -6610,6 +6637,7 @@
+    vrend_stats_tsc0 = __builtin_ia32_rdtsc();
+@@ -6801,6 +6828,7 @@ static int vrend_draw_vbo_impl(struct vrend_context *ctx,
+ 
     VREND_SEC(4);      /* index buffer, xfb, primitive restart, indirect buffer binds, advanced blend */
     /* set the vertex state up now on a delay */
 +   struct vrend_context *native = vrend_native_begin(ctx);
     const uint64_t gl_draw_t0 = vrend_stats_now();     /* stats: the glDraw* call itself, apart from vrend's state work before it */
     if (!info->indexed) {
        GLenum mode = info->mode;
-       int count = cso ? cso : info->count;
-@@ -6683,6 +6711,7 @@
+@@ -6874,6 +6902,7 @@ static int vrend_draw_vbo_impl(struct vrend_context *ctx,
        vrend_stats.gl_draw_ns += end - gl_draw_t0;
        vrend_submit_trace_gl(28, "glDraw", gl_draw_t0, end);
     }
@@ -73,7 +75,7 @@ renderer current-context bookkeeping before resuming vrend work.
     if (sec_t)
        sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
  
-@@ -12179,17 +12208,16 @@
+@@ -12384,19 +12413,18 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
     GLuint passed;
     GLuint64 pass64;
  
@@ -96,7 +98,9 @@ renderer current-context bookkeeping before resuming vrend work.
 +   vrend_native_end(native);
 +   return ready != 0;
  }
-@@ -12290,6 +12318,14 @@
+ 
+ static inline void
+@@ -12491,6 +12519,14 @@ static bool vrend_hw_switch_context_with_sub(struct vrend_context *ctx, int sub_
     return true;
  }
  
@@ -111,7 +115,7 @@ renderer current-context bookkeeping before resuming vrend work.
  static void vrend_renderer_check_queries(void)
  {
     list_for_each_entry_safe(struct vrend_query, query, &vrend_state.waiting_query_list, waiting_queries) {
-@@ -12301,7 +12337,7 @@
+@@ -12502,7 +12538,7 @@ static void vrend_renderer_check_queries(void)
           continue;
        }
  
@@ -120,7 +124,7 @@ renderer current-context bookkeeping before resuming vrend work.
     }
  
     atomic_store(&vrend_state.has_waiting_queries,
-@@ -12494,7 +12530,7 @@
+@@ -12695,7 +12731,7 @@ int vrend_create_query(struct vrend_context *ctx, uint32_t handle,
  static void vrend_destroy_query(struct vrend_query *query)
  {
     vrend_resource_reference(&query->res, NULL);
@@ -129,7 +133,7 @@ renderer current-context bookkeeping before resuming vrend work.
     glDeleteQueries(1, &query->id);
     free(query);
  }
-@@ -12516,7 +12552,7 @@
+@@ -12717,7 +12753,7 @@ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
     if (q->index > 0 && !has_feature(feat_transform_feedback3))
        return EINVAL;
  
@@ -138,7 +142,8 @@ renderer current-context bookkeeping before resuming vrend work.
  
     if (q->gltype == GL_TIMESTAMP)
        return 0;
-@@ -12569,7 +12605,8 @@
+@@ -12770,9 +12806,10 @@ int vrend_get_query_result(struct vrend_context *ctx, uint32_t handle,
+ 
     ret = vrend_check_query(q);
     if (ret) {
 -      list_delinit(&q->waiting_queries);
@@ -148,3 +153,4 @@ renderer current-context bookkeeping before resuming vrend work.
 +      ctx->waiting_queries++;
     }
  
+    atomic_store(&vrend_state.has_waiting_queries,

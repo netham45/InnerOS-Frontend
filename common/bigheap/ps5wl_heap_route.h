@@ -16,12 +16,16 @@ int ps5wl_posix_memalign(void **out, size_t alignment, size_t size);
 void *ps5wl_aligned_alloc(size_t alignment, size_t size);
 void *ps5wl_memalign(size_t alignment, size_t size);
 size_t ps5wl_malloc_usable_size(void *ptr);
-void *ps5wl_cxx_new(size_t size);        /* the slab's block of up to 64 KiB or the large-block heap's, NULL when neither serves the request */
-bool ps5wl_free_owned(void *ptr);        /* frees a slab or large-block heap block; false (nothing done) for any other pointer */
+void *ps5wl_cxx_new(size_t size);        /* a block of ours like malloc's; NULL when both page heaps are full */
+bool ps5wl_free_owned(void *ptr);        /* frees a block of ours; false (nothing done) for any other pointer */
 
-/* What reached the SDK allocator (its one mspace mutex) and how long the calls took, by request size: bucket 0 up to 2 KiB (the slab declined: cap or SDK refusal), 1 up to 8 KiB,
- * 2 up to 32 KiB, 3 up to 64 KiB, 4 larger (the large-block heap declined), 5 frees.  ticks are TSC ticks inside __real_*, which include the wait for the mutex; slow counts the calls that
- * took more than PS5WL_ROUTE_SLOW_TICKS (about 100 us at 3.5 GHz).  cxx_declined counts operator new requests the slab declined (they go to the SDK's operator new, untimed). */
+/* Supplied by the embedder (the compositor's alloc_site.c, the host tests): enable the page heaps and the slab.  Called once, by the first allocation, before it is
+ * served; it must not allocate. */
+void ps5wl_heap_route_start(void);
+
+/* What reached the SDK allocator (its one mspace mutex) and how long the calls took: only frees of blocks it made (bucket 5); buckets 0-4 (by request size: up to 2 KiB,
+ * 8 KiB, 32 KiB, 64 KiB, larger) stay empty, nothing is allocated there.  ticks are TSC ticks inside __real_free, which include the wait for the mutex; slow counts the calls that
+ * took more than PS5WL_ROUTE_SLOW_TICKS (about 100 us at 3.5 GHz).  cxx_declined counts operator new requests refused because both page heaps were full. */
 #define PS5WL_ROUTE_BUCKETS 6u
 #define PS5WL_ROUTE_SLOW_TICKS 350000u
 struct ps5wl_route_stats {

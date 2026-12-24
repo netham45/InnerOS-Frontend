@@ -17,9 +17,11 @@ this does not advertise a capability absent from the host renderer.
  src/vrend/vrend_renderer.c | 7 ++++++-
  1 file changed, 6 insertions(+), 1 deletion(-)
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 55f144d..75f12d8 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -12779,7 +12779,12 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_caps *caps)
+@@ -12779,8 +12779,13 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
  
     if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
        const char *vendor = (const char *)glGetString(GL_VENDOR);
@@ -33,5 +35,4 @@ this does not advertise a capability absent from the host renderer.
 +                      (strstr(renderer, "llvmpipe") != NULL) || mesa_zink);
        /*
         * Intel GPUs (aside from Atom, which doesn't expose GL4.5) are cache-coherent.
--- 
-2.45.1
+        * Mesa AMDGPUs use write-combine mappings for coherent/persistent memory (see

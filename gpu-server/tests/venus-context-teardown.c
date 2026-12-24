@@ -17,6 +17,7 @@
 #include "vkr_transport.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -64,7 +65,7 @@ static void object(struct vkr_object *o, VkObjectType type, uint64_t id, uint64_
 struct shared {
     pthread_barrier_t ready, go;
     unsigned rounds;
-    atomic_uint skipped, destroyed;
+    atomic_uint skipped, destroyed, monitors;
 };
 struct job {
     struct shared *shared;
@@ -126,6 +127,24 @@ static struct vkr_context *build_context(uint32_t ctx_id, struct vkr_ring **ring
     return ctx;
 }
 
+/* Threads of the process whose name starts with "vkr-ringmon": the ring monitor(s) (vkr 0207: one for every context). */
+static unsigned ring_monitor_threads(void)
+{
+    unsigned n = 0;
+    DIR *tasks = opendir("/proc/self/task");
+    if (!tasks) return 0;
+    for (struct dirent *t; (t = readdir(tasks)); ) {
+        char path[64], name[32] = "";
+        snprintf(path, sizeof(path), "/proc/self/task/%s/comm", t->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fgets(name, sizeof(name), f) && !strncmp(name, "vkr-ringmon", 11)) n++;
+        fclose(f);
+    }
+    closedir(tasks);
+    return n;
+}
+
 static void *burst_thread(void *arg)
 {
     struct job *job = arg;
@@ -138,6 +157,10 @@ static void *burst_thread(void *arg)
         if (!ctx) {
             pthread_barrier_wait(&job->shared->go);
             continue;
+        }
+        if (job->ctx_id == 100) {                        /* every context of the round is built, each with its ring monitored */
+            const unsigned seen = ring_monitor_threads();
+            if (seen > atomic_load(&job->shared->monitors)) atomic_store(&job->shared->monitors, seen);
         }
         pthread_barrier_wait(&job->shared->go);         /* every context destroyed at once, commands still queued */
         vkr_context_destroy(ctx);
@@ -166,6 +189,10 @@ int main(int argc, char **argv)
         return 77;
     }
     assert(atomic_load(&shared.destroyed) == contexts * rounds);
+    if (atomic_load(&shared.monitors) != 1) {
+        fprintf(stderr, "venus-context-teardown: %u ring monitor threads for %u monitored contexts (want one for all)\n", atomic_load(&shared.monitors), contexts);
+        return 1;
+    }
     printf("venus-context-teardown: %u rounds of %u concurrent context teardowns passed (%u submits ran)\n", rounds, contexts, atomic_load(&submits));
     return 0;
 }

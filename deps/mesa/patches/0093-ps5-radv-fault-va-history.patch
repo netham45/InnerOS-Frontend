@@ -2,9 +2,23 @@ radv/ps5: ps5wl_radv_describe_va, the buffer history of one GPU address. The com
 core's GPU-register reader latches, so a protection fault names the live buffer holding it (or the live neighbours) and the destroyed
 buffers around it with their destruction, retirement and release points.
 
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index 8923b63..8a5bbc1 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -17,6 +17,7 @@
+ 		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
+ 		ps5wl_radv_stall_active;
++		ps5wl_radv_describe_va;
+ 		radv_ps5_cache_profile;
+ 	local:
+ 		*;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 76d5519..e55cd93 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -223,6 +223,59 @@
+@@ -223,6 +223,59 @@ radv_ps5_bofree_stats(uint64_t *total, uint64_t *oldest_age_ns)
     }
     simple_mtx_unlock(&radv_ps5_bofree_lock);
  }
@@ -64,13 +78,3 @@ buffers around it with their destruction, retirement and release points.
  #endif
  
  static VkResult
---- a/src/amd/vulkan/vulkan_ps5.sym
-+++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -28,6 +28,7 @@
- 		ps5wl_radv_shared_map_release;
- 		ps5wl_radv_shared_map_charge;
- 		ps5wl_radv_stall_active;
-+		ps5wl_radv_describe_va;
- 		radv_ps5_cache_profile;
- 	local:
- 		*;

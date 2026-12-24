@@ -1,0 +1,948 @@
+/* SPDX-License-Identifier: MIT */
+/* Guest pages for the GPU: run sets, mappings, the pool-chunk arena, limits and the Zink hand-over (gpud_guest.h, ps5wl_gpu_guest.h). */
+#define _GNU_SOURCE 1
+#include "gpud_guest.h"
+#include "ps5wl_gpu_guest.h"
+#include "ps5wl_gpud.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define EXPORT __attribute__((visibility("default")))
+
+static atomic_uint_fast64_t mapped_bytes;   /* every guest page gpud has mapped: maps and pool chunks */
+
+/* ---- the mapping backend ---- */
+#ifdef PS5WL_PS5
+static struct ps5wl_gpud_guest_ops backend;
+static void *backend_opaque;
+static atomic_bool backend_ready;
+
+int ps5wl_gpud_guest_enable(const struct ps5wl_gpud_guest_ops *ops, void *opaque)
+{
+    if (!ops || !ops->reserve || !ops->map || !ops->unmap || !ops->room) return -EINVAL;
+    if (atomic_load_explicit(&backend_ready, memory_order_acquire)) return -EALREADY;
+    backend = *ops;
+    backend_opaque = opaque;
+    atomic_store_explicit(&backend_ready, true, memory_order_release);
+    return 0;
+}
+
+bool gpud_guest_backend_ready(void)
+{
+    return atomic_load_explicit(&backend_ready, memory_order_acquire);
+}
+
+static int positive(int rc) { return rc < 0 ? -rc : rc; }
+
+static int be_reserve(uint64_t bytes, uint64_t alignment, void **va)
+{
+    if (!gpud_guest_backend_ready()) return ENODEV;
+    *va = NULL;
+    const int rc = positive(backend.reserve(backend_opaque, bytes, alignment, va));
+    return rc ? rc : !*va || ((uintptr_t)*va & (alignment - 1)) ? EPROTO : 0;
+}
+
+static int be_map(void *va, uint64_t addr, uint64_t bytes)
+{
+    return positive(backend.map(backend_opaque, va, addr, bytes));
+}
+
+static int be_unmap(void *va, uint64_t bytes, bool keep)
+{
+    return positive(backend.unmap(backend_opaque, va, bytes, keep));
+}
+
+EXPORT int ps5wl_gpu_map_room(uint64_t bytes)
+{
+    return gpud_guest_backend_ready() && backend.room(backend_opaque, bytes) == 1;
+}
+#else
+/* FreeBSD test bed: the core sends physical addresses; /dev/mem maps them. */
+static int mem_fd = -1;
+static pthread_once_t mem_once = PTHREAD_ONCE_INIT;
+
+static void mem_open(void)
+{
+    const char *path = getenv(GPUD_GUEST_MEM_ENV);
+    mem_fd = open(path && *path ? path : "/dev/mem", O_RDWR | O_CLOEXEC);
+}
+
+bool gpud_guest_backend_ready(void)
+{
+    pthread_once(&mem_once, mem_open);
+    return mem_fd >= 0;
+}
+
+static int be_reserve(uint64_t bytes, uint64_t alignment, void **va)
+{
+    if (!gpud_guest_backend_ready()) return ENODEV;
+    const size_t span = (size_t)(bytes + alignment);
+    char *raw = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return errno;
+    char *base = (char *)(((uintptr_t)raw + alignment - 1) & ~(uintptr_t)(alignment - 1));
+    if (base > raw) munmap(raw, (size_t)(base - raw));
+    munmap(base + bytes, (size_t)(raw + span - (base + bytes)));
+    *va = base;
+    return 0;
+}
+
+static int be_map(void *va, uint64_t addr, uint64_t bytes)
+{
+    void *at = mmap(va, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mem_fd, (off_t)addr);
+    return at == va ? 0 : errno ? errno : EPROTO;
+}
+
+static int be_unmap(void *va, uint64_t bytes, bool keep)
+{
+    if (!keep) return munmap(va, (size_t)bytes) ? errno : 0;
+    void *at = mmap(va, (size_t)bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    return at == va ? 0 : errno;
+}
+
+EXPORT int ps5wl_gpu_map_room(uint64_t bytes)
+{
+    (void)bytes;
+    return 1;
+}
+#endif
+
+/* Runs back to back from va.  On failure everything placed is unmapped again, the failing run included (the backend may have placed part
+ * of it: a run can cross donated extents), and the range stays reserved; EIO = that failed too. */
+static int place_runs(uint8_t *va, const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < nruns; i++) {
+        const int rc = be_map(va + at, runs[i].addr, runs[i].length);
+        if (rc) {
+            if (be_unmap(va, at + runs[i].length, true)) return EIO;
+            return rc == ENOMEM || rc == EINVAL || rc == EFAULT ? ENOMEM : rc;
+        }
+        at += runs[i].length;
+    }
+    return 0;
+}
+
+/* ---- the guest pages handed over: no page twice ----
+ * Every page of a storage, a Venus blob or a pool chunk is the GPU's until its proof; a second hand-over of one of them while it is mapped
+ * is refused (the guest would otherwise free it while the first mapping lives).  Sorted, disjoint [addr, end). */
+struct claim { uint64_t addr, end; };
+static pthread_mutex_t claims_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct claim *claims;
+static size_t claims_n, claims_cap;
+
+/* The first claim whose end lies above addr. Called with claims_lock held. */
+static size_t claim_find(uint64_t addr)
+{
+    size_t lo = 0, hi = claims_n;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (claims[mid].end <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int run_order(const void *a, const void *b)
+{
+    const uint64_t x = ((const struct gpud_guest_run *)a)->addr, y = ((const struct gpud_guest_run *)b)->addr;
+    return x < y ? -1 : x > y;
+}
+
+/* `runs` sorted by address (run_order): one pass over the table from the first of them, O(claims + runs).  A blob of scattered 4 KiB frames is
+ * thousands of runs; removing them one memmove each was quadratic, seconds per blob on the test bed. */
+static void claims_remove(const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    if (!nruns) return;
+    pthread_mutex_lock(&claims_lock);
+    size_t w = claim_find(runs[0].addr), j = 0;
+    for (size_t i = w; i < claims_n; i++) {
+        while (j < nruns && runs[j].addr < claims[i].addr) j++;
+        if (j == nruns) {
+            memmove(claims + w, claims + i, (claims_n - i) * sizeof(*claims));
+            w += claims_n - i;
+            break;
+        }
+        if (runs[j].addr == claims[i].addr) j++;
+        else claims[w++] = claims[i];
+    }
+    claims_n = w;
+    pthread_mutex_unlock(&claims_lock);
+}
+
+/* `runs` sorted by address (run_order).  0, EINVAL (a page is already handed over, or named twice in this set: nothing claimed) or ENOMEM.
+ * The set is checked against the table by binary search and merged into it in one pass from the end, O(claims + runs log claims). */
+static int claims_add(const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    for (uint32_t i = 1; i < nruns; i++)
+        if (runs[i].addr < runs[i - 1].addr + runs[i - 1].length) return EINVAL;
+    pthread_mutex_lock(&claims_lock);
+    int rc = 0;
+    for (uint32_t i = 0; i < nruns && !rc; i++) {
+        const size_t at = claim_find(runs[i].addr);
+        if (at < claims_n && claims[at].addr < runs[i].addr + runs[i].length) rc = EINVAL;
+    }
+    if (!rc && claims_n + nruns > claims_cap) {
+        const size_t cap = (claims_n + nruns) * 2;
+        struct claim *grown = realloc(claims, cap * sizeof(*claims));
+        if (!grown) rc = ENOMEM;
+        else { claims = grown; claims_cap = cap; }
+    }
+    if (!rc) {
+        size_t i = claims_n, j = nruns, k = claims_n + nruns;
+        while (j) {
+            if (i && claims[i - 1].addr > runs[j - 1].addr) claims[--k] = claims[--i];
+            else { --j; claims[--k] = (struct claim){runs[j].addr, runs[j].addr + runs[j].length}; }
+        }
+        claims_n += nruns;
+    }
+    pthread_mutex_unlock(&claims_lock);
+    return rc;
+}
+
+/* ---- run sets on the wire ---- */
+void gpud_guest_runs_reset(struct gpud_guest_runs *rx)
+{
+    free(rx->runs);
+    *rx = (struct gpud_guest_runs){0};
+}
+
+int gpud_guest_runs_add(struct gpud_guest_runs *rx, const uint32_t *w, uint32_t n)
+{
+    if (n < 3) goto invalid;
+    const uint32_t total = w[0], start = w[1], count = w[2];
+    if (!count || count > GPUD_GUEST_RUNS_CHUNK || n != 3 + 3 * count || !total || total > GPUD_GUEST_MAX_RUNS)
+        goto invalid;
+    if (!start) {
+        gpud_guest_runs_reset(rx);
+        rx->runs = malloc(sizeof(*rx->runs) * total);
+        if (!rx->runs) return ENOMEM;
+        rx->total = total;
+    } else if (!rx->runs || total != rx->total || start != rx->have) {
+        goto invalid;
+    }
+    if (count > rx->total - rx->have) goto invalid;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t *r = w + 3 + 3 * i;
+        const uint64_t addr = r[0] | (uint64_t)r[1] << 32, length = r[2];
+        if (!length || (addr | length) & (GPUD_GUEST_RUN_UNIT - 1) || addr > UINT64_MAX - length) goto invalid;
+        rx->runs[rx->have + i] = (struct gpud_guest_run){addr, length};
+    }
+    rx->have += count;
+    return rx->have == rx->total ? 0 : EINPROGRESS;
+invalid:
+    gpud_guest_runs_reset(rx);
+    return EINVAL;
+}
+
+static int runs_bytes(const struct gpud_guest_run *runs, uint32_t nruns, uint64_t *bytes)
+{
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < nruns; i++) {
+        if (runs[i].length > (UINT64_C(1) << 40) - total) return EINVAL;
+        total += runs[i].length;
+    }
+    *bytes = total;
+    return nruns && total ? 0 : EINVAL;
+}
+
+/* ---- mappings ---- */
+struct gpud_guest_map {
+    struct gpud_guest_map *parent;   /* a child view (gpud_guest_map_child): no mapping of its own */
+    void *va;
+    uint64_t bytes;
+    void *base;           /* the reservation va lies in, and its size (va - base: the first run's offset into its 2 MiB block) */
+    uint64_t reserved;
+    struct gpud_guest_run *claimed;  /* the runs handed over (claims_add), in address order, released when the pages are unmapped; NULL: a window */
+    uint32_t nclaimed;
+    bool gl;              /* counted in gl_bytes */
+    atomic_uint holds;
+    atomic_uint refs;     /* the holds together count once, plus one per observer */
+    atomic_int state;
+};
+
+static atomic_uint_fast64_t gl_bytes;
+static atomic_uint creating;   /* maps and chunks being placed: GUEST_PAGES_RELEASE must not report their bytes as settled */
+
+/* ---- the GPU's imports of mapped pages ----
+ * munmap clears the GPU's translations but does not wait for the GPU's accesses in flight, so a mapping may go only once every GPU queue
+ * that could reach it has passed the work submitted before its memory was freed.  RADV reports each host-pointer BO it creates over a
+ * mapping (ps5wl_host_pointer_imported, inside vkAllocateMemory) and its retirement once the queue's marker passed the free
+ * (ps5wl_host_pointer_retired); each such BO holds the mapping in between.  A lost queue never retires, so its pages are never proved free.
+ * Venus memory and Zink's guest storage both go this way. */
+static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct gpud_guest_map **live;          /* mappings by va (sorted) */
+static size_t live_n, live_cap;
+struct gpu_import { const void *va; uint64_t bytes; struct gpud_guest_map *map; unsigned count; };
+static struct gpu_import *imports;            /* by va, bytes (sorted) */
+static size_t imports_n, imports_cap;
+
+static bool grow(void **array, size_t *cap, size_t need, size_t size)
+{
+    if (need <= *cap) return true;
+    const size_t next = need * 2;
+    void *grown = realloc(*array, next * size);
+    if (!grown) return false;
+    *array = grown;
+    *cap = next;
+    return true;
+}
+
+/* The first live mapping whose va is above `va`.  Called with imports_lock held. */
+static size_t live_after(const void *va)
+{
+    size_t lo = 0, hi = live_n;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if ((uintptr_t)live[mid]->va <= (uintptr_t)va) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static bool live_add(struct gpud_guest_map *map)
+{
+    pthread_mutex_lock(&imports_lock);
+    const bool ok = grow((void **)&live, &live_cap, live_n + 1, sizeof(*live));
+    if (ok) {
+        const size_t at = live_after(map->va);
+        memmove(live + at + 1, live + at, (live_n - at) * sizeof(*live));
+        live[at] = map;
+        live_n++;
+    }
+    pthread_mutex_unlock(&imports_lock);
+    return ok;
+}
+
+static void live_remove(struct gpud_guest_map *map)
+{
+    pthread_mutex_lock(&imports_lock);
+    const size_t at = live_after(map->va);
+    if (at && live[at - 1] == map) {
+        memmove(live + at - 1, live + at, (live_n - at) * sizeof(*live));
+        live_n--;
+    }
+    pthread_mutex_unlock(&imports_lock);
+}
+
+/* The import record of (va, bytes), or where it goes.  Called with imports_lock held. */
+static size_t import_find(const void *va, uint64_t bytes)
+{
+    size_t lo = 0, hi = imports_n;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const struct gpu_import *it = &imports[mid];
+        if ((uintptr_t)it->va < (uintptr_t)va || (it->va == va && it->bytes < bytes)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+EXPORT void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes)
+{
+    pthread_mutex_lock(&imports_lock);
+    const size_t at = live_after(pointer);
+    struct gpud_guest_map *map = at ? live[at - 1] : NULL;
+    if (map && (uintptr_t)pointer - (uintptr_t)map->va + bytes <= map->bytes && gpud_guest_map_try_hold(map)) {
+        const size_t i = import_find(pointer, bytes);
+        if (i < imports_n && imports[i].va == pointer && imports[i].bytes == bytes) {
+            imports[i].count++;          /* one hold per BO: the same range imported again */
+        } else if (grow((void **)&imports, &imports_cap, imports_n + 1, sizeof(*imports))) {
+            memmove(imports + i + 1, imports + i, (imports_n - i) * sizeof(*imports));
+            imports[i] = (struct gpu_import){pointer, bytes, map, 1};
+            imports_n++;
+        } else {
+            /* no record: the pages could never be proved free, so they never are (the hold stays, the mapping is never unmapped) */
+        }
+    }
+    pthread_mutex_unlock(&imports_lock);
+}
+
+EXPORT void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes)
+{
+    struct gpud_guest_map *map = NULL;
+    pthread_mutex_lock(&imports_lock);
+    const size_t i = import_find(pointer, bytes);
+    if (i < imports_n && imports[i].va == pointer && imports[i].bytes == bytes) {
+        map = imports[i].map;
+        if (!--imports[i].count) {
+            memmove(imports + i, imports + i + 1, (imports_n - i - 1) * sizeof(*imports));
+            imports_n--;
+        }
+    }
+    pthread_mutex_unlock(&imports_lock);
+    if (map) gpud_guest_map_drop(map);
+}
+
+/* Maps of 2 MiB or more lie at a VA congruent to their first run's guest offset modulo 2 MiB: the guest's large blocks are 2 MiB aligned, so
+ * VA and memory line up and the GPU and the console's page tables use 2 MiB leaves (one table page per 2 MiB otherwise, from the system's
+ * fixed pool).  Smaller ones at 64 KiB, the alignment of every tiled image layout of this GPU. */
+#define MAP_ALIGN_LARGE (UINT64_C(2) << 20)
+#define MAP_ALIGN (UINT64_C(64) << 10)
+
+int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, struct gpud_guest_map **out)
+{
+    *out = NULL;
+    uint64_t bytes;
+    int rc = runs_bytes(runs, nruns, &bytes);
+    if (rc) return rc;
+    struct gpud_guest_map *map = calloc(1, sizeof(*map));
+    struct gpud_guest_run *claimed = claim ? malloc(nruns * sizeof(*claimed)) : NULL;
+    if (!map || (claim && !claimed)) {
+        free(map);
+        free(claimed);
+        return ENOMEM;
+    }
+    if (claim) {   /* the claims and their release take the runs in address order */
+        memcpy(claimed, runs, nruns * sizeof(*claimed));
+        qsort(claimed, nruns, sizeof(*claimed), run_order);
+    }
+    rc = claim ? claims_add(claimed, nruns) : 0;
+    if (rc) {
+        free(map);
+        free(claimed);
+        return rc;
+    }
+    atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
+    const bool large = bytes >= MAP_ALIGN_LARGE;
+    const uint64_t lead = large ? runs[0].addr & (MAP_ALIGN_LARGE - 1) : 0;
+    map->reserved = bytes + lead;
+    rc = be_reserve(map->reserved, large ? MAP_ALIGN_LARGE : MAP_ALIGN, &map->base);
+    if (rc) {
+        rc = rc == ENODEV ? ENODEV : ENOMEM;
+    } else {
+        map->va = (uint8_t *)map->base + lead;
+        /* counted before the first page is placed: a release that reads 0 bytes can never race a mapping in progress */
+        atomic_fetch_add_explicit(&mapped_bytes, bytes, memory_order_relaxed);
+        rc = place_runs(map->va, runs, nruns);
+        if (rc && rc != EIO) {
+            if (be_unmap(map->base, map->reserved, false)) rc = EIO;
+            else atomic_fetch_sub_explicit(&mapped_bytes, bytes, memory_order_relaxed);
+        }
+        map->bytes = bytes;
+        if (!rc && !live_add(map)) {
+            rc = be_unmap(map->base, map->reserved, false) ? EIO : ENOMEM;
+            if (rc == ENOMEM) atomic_fetch_sub_explicit(&mapped_bytes, bytes, memory_order_relaxed);
+        }
+    }
+    atomic_fetch_sub_explicit(&creating, 1, memory_order_acq_rel);
+    if (rc) {
+        /* EIO: stuck, the pages stay counted as mapped and stay claimed (never reused) */
+        if (claim && rc != EIO) claims_remove(claimed, nruns);
+        free(map);
+        free(claimed);
+        return rc;
+    }
+    if (claim) {
+        map->claimed = claimed;
+        map->nclaimed = nruns;
+    }
+    atomic_init(&map->holds, 1);
+    atomic_init(&map->refs, 1);
+    atomic_init(&map->state, GPUD_GUEST_MAPPED);
+    *out = map;
+    return 0;
+}
+
+int gpud_guest_map_child(struct gpud_guest_map *parent, struct gpud_guest_map **out)
+{
+    *out = NULL;
+    if (!gpud_guest_map_try_hold(parent)) return ENOENT;
+    struct gpud_guest_map *map = calloc(1, sizeof(*map));
+    if (!map) {
+        gpud_guest_map_drop(parent);
+        return ENOMEM;
+    }
+    map->parent = parent;
+    map->va = parent->va;
+    map->bytes = parent->bytes;
+    atomic_init(&map->holds, 1);
+    atomic_init(&map->refs, 1);
+    atomic_init(&map->state, GPUD_GUEST_MAPPED);
+    *out = map;
+    return 0;
+}
+
+void *gpud_guest_map_va(const struct gpud_guest_map *map) { return map->va; }
+uint64_t gpud_guest_map_bytes(const struct gpud_guest_map *map) { return map->bytes; }
+
+void gpud_guest_map_hold(struct gpud_guest_map *map)
+{
+    atomic_fetch_add_explicit(&map->holds, 1, memory_order_relaxed);
+}
+
+bool gpud_guest_map_try_hold(struct gpud_guest_map *map)
+{
+    unsigned holds = atomic_load_explicit(&map->holds, memory_order_relaxed);
+    while (holds && !atomic_compare_exchange_weak_explicit(&map->holds, &holds, holds + 1,
+                                                           memory_order_acquire, memory_order_relaxed)) {}
+    return holds != 0;
+}
+
+static void map_put(struct gpud_guest_map *map)
+{
+    if (atomic_fetch_sub_explicit(&map->refs, 1, memory_order_acq_rel) == 1) {
+        free(map->claimed);
+        free(map);
+    }
+}
+
+int gpud_guest_map_drop(struct gpud_guest_map *map)
+{
+    if (atomic_fetch_sub_explicit(&map->holds, 1, memory_order_acq_rel) != 1)
+        return 0;
+    bool unmapped;
+    if (map->parent) {
+        unmapped = !gpud_guest_map_drop(map->parent);
+    } else {
+        live_remove(map);
+        unmapped = !be_unmap(map->base, map->reserved, false);
+        if (unmapped) {
+            atomic_fetch_sub_explicit(&mapped_bytes, map->bytes, memory_order_relaxed);
+            if (map->gl) atomic_fetch_sub_explicit(&gl_bytes, map->bytes, memory_order_relaxed);
+            if (map->claimed) claims_remove(map->claimed, map->nclaimed);
+        }
+    }
+    atomic_store_explicit(&map->state, unmapped ? GPUD_GUEST_UNMAPPED : GPUD_GUEST_UNMAP_FAILED, memory_order_release);
+    map_put(map);
+    return unmapped ? 0 : EIO;
+}
+
+void gpud_guest_map_observe(struct gpud_guest_map *map)
+{
+    atomic_fetch_add_explicit(&map->refs, 1, memory_order_relaxed);
+}
+
+enum gpud_guest_map_state gpud_guest_map_state(const struct gpud_guest_map *map)
+{
+    return atomic_load_explicit(&map->state, memory_order_acquire);
+}
+
+void gpud_guest_map_unobserve(struct gpud_guest_map *map)
+{
+    map_put(map);
+}
+
+uint64_t gpud_guest_mapped_bytes(void)
+{
+    return atomic_load_explicit(&mapped_bytes, memory_order_relaxed);
+}
+
+void gpud_guest_map_set_gl(struct gpud_guest_map *map)
+{
+    if (map->gl || map->parent) return;
+    map->gl = true;
+    atomic_fetch_add_explicit(&gl_bytes, map->bytes, memory_order_relaxed);
+}
+
+uint64_t gpud_guest_gl_bytes(void)
+{
+    return atomic_load_explicit(&gl_bytes, memory_order_relaxed);
+}
+
+bool gpud_guest_changing(void)
+{
+    return atomic_load_explicit(&creating, memory_order_acquire) != 0;
+}
+
+/* ---- the arena over the pool chunks ----
+ * Any chunk index may be given while free and taken back while empty; allocations never span a missing chunk.  The arena wants the chunks
+ * that hold allocations plus ARENA_SLACK empty ones, and, after an allocation failed for want of a free run, enough more for that request
+ * until one succeeds. */
+#define ARENA_CHUNKS 256u                                        /* 16 GiB of VA: more than the console has */
+#define ARENA_GRANULE (UINT64_C(64) << 10)
+#define CHUNK_GRANULES (unsigned)(GPUD_GUEST_CHUNK / ARENA_GRANULE)
+#define ARENA_WORDS (ARENA_CHUNKS * CHUNK_GRANULES / 64u)
+#define ARENA_INITIAL 4u
+#define ARENA_SLACK 3u                                           /* 192 MiB of empty chunks */
+#define ARENA_WAIT_MS 2000u                                      /* a growth wait on the asking client's own thread */
+
+static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t arena_wanted_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t arena_grown_cond = PTHREAD_COND_INITIALIZER;
+static uint8_t *arena_base;
+static bool chunk_present[ARENA_CHUNKS];    /* mapped and allocatable */
+static struct gpud_guest_run *chunk_runs[ARENA_CHUNKS];
+static uint32_t chunk_nruns[ARENA_CHUNKS];
+static uint32_t arena_present;
+static bool arena_changing;          /* a GIVE or TAKE is mapping outside the lock */
+static bool arena_stuck;             /* a chunk's pages could not be unmapped: no chunk is given or taken again */
+static uint32_t arena_wanted = ARENA_INITIAL;
+static uint32_t arena_demand;        /* chunks a failed request needs beyond the present ones, until an allocation succeeds */
+static uint64_t arena_bits[ARENA_WORDS];
+static uint32_t chunk_used[ARENA_CHUNKS];   /* granules allocated in each chunk */
+static uint64_t arena_used;                  /* granules allocated */
+
+/* Called with arena_lock held.  Raising follows the need at once; lowering only by more than one chunk, so one allocation at a chunk's
+ * edge does not give and take a chunk on every call. */
+static void arena_update_wanted(void)
+{
+    uint32_t busy = 0;
+    for (uint32_t i = 0; i < ARENA_CHUNKS; i++) busy += chunk_present[i] && chunk_used[i];
+    uint32_t want = busy + ARENA_SLACK;
+    if (want < ARENA_INITIAL) want = ARENA_INITIAL;
+    if (arena_demand && arena_present + arena_demand > want) want = arena_present + arena_demand;
+    if (want > ARENA_CHUNKS) want = ARENA_CHUNKS;
+    if (want > arena_wanted || want + 1 < arena_wanted) {
+        arena_wanted = want;
+        pthread_cond_broadcast(&arena_wanted_cond);
+    }
+}
+
+/* Called with arena_lock held. */
+static int arena_reserve(void)
+{
+    if (arena_base) return 0;
+    void *base = NULL;
+    /* chunk-aligned: an allocation's alignment inside the arena is its VA alignment */
+    const int rc = be_reserve((uint64_t)ARENA_CHUNKS * GPUD_GUEST_CHUNK, GPUD_GUEST_CHUNK, &base);
+    if (!rc) arena_base = base;
+    return rc == ENODEV || !rc ? rc : ENOMEM;
+}
+
+uint32_t gpud_guest_pool_wanted(void)
+{
+    pthread_mutex_lock(&arena_lock);
+    const uint32_t wanted = arena_wanted;
+    pthread_mutex_unlock(&arena_lock);
+    return wanted;
+}
+
+static struct timespec deadline_in(unsigned ms)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    return until;
+}
+
+uint32_t gpud_guest_pool_wait_wanted(uint32_t seen, unsigned timeout_ms, bool *settled)
+{
+    const struct timespec until = deadline_in(timeout_ms);
+    pthread_mutex_lock(&arena_lock);
+    int rc = 0;
+    while (arena_wanted == seen && !rc)
+        rc = pthread_cond_timedwait(&arena_wanted_cond, &arena_lock, &until);
+    const uint32_t wanted = arena_wanted;
+    *settled = arena_present == wanted || arena_stuck;
+    pthread_mutex_unlock(&arena_lock);
+    return wanted;
+}
+
+int gpud_guest_pool_give(uint32_t index, const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    uint64_t bytes;
+    if (index >= ARENA_CHUNKS || runs_bytes(runs, nruns, &bytes) || bytes != GPUD_GUEST_CHUNK) return EINVAL;
+    struct gpud_guest_run *copy = malloc(nruns * sizeof(*copy));
+    if (!copy) return ENOMEM;
+    memcpy(copy, runs, nruns * sizeof(*copy));
+    qsort(copy, nruns, sizeof(*copy), run_order);   /* the claims and their release take the runs in address order */
+    pthread_mutex_lock(&arena_lock);
+    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : chunk_present[index] ? EINVAL : arena_reserve();
+    if (!rc) rc = claims_add(copy, nruns);
+    if (!rc) arena_changing = true;
+    uint8_t *at = arena_base + (uint64_t)index * GPUD_GUEST_CHUNK;
+    pthread_mutex_unlock(&arena_lock);
+    if (rc) {
+        free(copy);
+        return rc;
+    }
+    atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&mapped_bytes, GPUD_GUEST_CHUNK, memory_order_relaxed);   /* before the first page is placed */
+    rc = place_runs(at, runs, nruns);
+    if (rc && rc != EIO) {
+        atomic_fetch_sub_explicit(&mapped_bytes, GPUD_GUEST_CHUNK, memory_order_relaxed);
+        claims_remove(copy, nruns);
+    }
+    pthread_mutex_lock(&arena_lock);
+    arena_changing = false;
+    atomic_fetch_sub_explicit(&creating, 1, memory_order_acq_rel);
+    if (!rc) {
+        chunk_present[index] = true;
+        chunk_runs[index] = copy;
+        chunk_nruns[index] = nruns;
+        copy = NULL;
+        arena_present++;
+        pthread_cond_broadcast(&arena_grown_cond);
+    } else if (rc == EIO) {
+        arena_stuck = true;    /* the chunk's pages stay counted and claimed */
+    }
+    arena_update_wanted();
+    pthread_mutex_unlock(&arena_lock);
+    free(copy);
+    return rc;
+}
+
+int gpud_guest_pool_take(uint32_t index)
+{
+    if (index >= ARENA_CHUNKS) return EINVAL;
+    pthread_mutex_lock(&arena_lock);
+    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : !chunk_present[index] ? EINVAL : chunk_used[index] ? EBUSY : 0;
+    if (!rc) {
+        chunk_present[index] = false;     /* no allocation can reach it any more */
+        arena_present--;
+        arena_changing = true;
+    }
+    uint8_t *at = arena_base + (uint64_t)index * GPUD_GUEST_CHUNK;
+    pthread_mutex_unlock(&arena_lock);
+    if (rc) return rc;
+    rc = be_unmap(at, GPUD_GUEST_CHUNK, true) ? EIO : 0;
+    pthread_mutex_lock(&arena_lock);
+    arena_changing = false;
+    if (rc) {
+        arena_stuck = true;   /* the chunk stays mapped (out of the arena) */
+    } else {
+        atomic_fetch_sub_explicit(&mapped_bytes, GPUD_GUEST_CHUNK, memory_order_relaxed);
+        claims_remove(chunk_runs[index], chunk_nruns[index]);
+        free(chunk_runs[index]);
+        chunk_runs[index] = NULL;
+    }
+    arena_update_wanted();
+    pthread_mutex_unlock(&arena_lock);
+    return rc;
+}
+
+static bool arena_bit(uint64_t g) { return arena_bits[g / 64] >> (g % 64) & 1; }
+
+/* The last granule in [from, to) that is allocated or in a missing chunk, or `to` when all are free. */
+static uint64_t arena_last_blocked(uint64_t from, uint64_t to)
+{
+    uint64_t g = to;
+    while (g > from) {
+        const uint64_t chunk = (g - 1) / CHUNK_GRANULES;
+        if (!chunk_present[chunk]) return g - 1;
+        if (!(g % 64) && g - 64 >= from && !arena_bits[g / 64 - 1]) {
+            g -= 64;
+            continue;
+        }
+        --g;
+        if (arena_bit(g)) return g;
+    }
+    return to;
+}
+
+static void arena_mark(uint64_t first, uint64_t count, bool used)
+{
+    for (uint64_t g = first; g < first + count; g++) {
+        if (used) {
+            arena_bits[g / 64] |= UINT64_C(1) << (g % 64);
+            chunk_used[g / CHUNK_GRANULES]++;
+        } else {
+            arena_bits[g / 64] &= ~(UINT64_C(1) << (g % 64));
+            chunk_used[g / CHUNK_GRANULES]--;
+        }
+    }
+    if (used) arena_used += count;
+    else arena_used -= count;
+}
+
+/* Called with arena_lock held: the first fit, or UINT64_MAX. */
+static uint64_t arena_fit(uint64_t need, uint64_t step)
+{
+    const uint64_t limit = (uint64_t)ARENA_CHUNKS * CHUNK_GRANULES;
+    for (uint64_t g = 0; g + need <= limit; ) {
+        const uint64_t blocked = arena_last_blocked(g, g + need);
+        if (blocked == g + need) return g;
+        g = (blocked + step) / step * step;
+    }
+    return UINT64_MAX;
+}
+
+static _Thread_local unsigned arena_wait_scope;
+
+void gpud_guest_arena_wait_scope(bool enter)
+{
+    arena_wait_scope += enter ? 1u : -1u;
+}
+
+EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
+{
+    if (!va || !size || size > (uint64_t)ARENA_CHUNKS * GPUD_GUEST_CHUNK || (align & (align - 1)))
+        return EINVAL;
+    if (align < ARENA_GRANULE) align = ARENA_GRANULE;
+    if (align > GPUD_GUEST_CHUNK) return EINVAL;
+    const uint64_t need = (size + ARENA_GRANULE - 1) / ARENA_GRANULE, step = align / ARENA_GRANULE;
+    const struct timespec until = deadline_in(ARENA_WAIT_MS);
+    pthread_mutex_lock(&arena_lock);
+    uint64_t found = arena_fit(need, step);
+    int rc = 0;
+    while (found == UINT64_MAX && !rc) {
+        /* The guest is asked for enough new chunks for this request (and one for alignment and holes), now. */
+        const uint32_t more = (uint32_t)((need + CHUNK_GRANULES - 1) / CHUNK_GRANULES) + 1;
+        if (more > arena_demand) arena_demand = more;
+        arena_update_wanted();
+        /* Only a client's own thread waits for them (gpud_guest_arena_wait_scope), bounded; a shared thread fails at once. */
+        if (!arena_wait_scope) break;
+        rc = pthread_cond_timedwait(&arena_grown_cond, &arena_lock, &until);
+        found = arena_fit(need, step);
+    }
+    if (found != UINT64_MAX) {
+        arena_mark(found, need, true);
+        arena_demand = 0;
+        *va = arena_base + found * ARENA_GRANULE;
+    }
+    arena_update_wanted();
+    pthread_mutex_unlock(&arena_lock);
+    return found == UINT64_MAX ? ENOMEM : 0;
+}
+
+EXPORT void ps5wl_arena_free(void *va, uint64_t size)
+{
+    if (!va || !size) return;
+    const uint64_t count = (size + ARENA_GRANULE - 1) / ARENA_GRANULE;
+    pthread_mutex_lock(&arena_lock);
+    const uintptr_t base = (uintptr_t)arena_base, at = (uintptr_t)va;
+    if (base && at >= base && !((at - base) % ARENA_GRANULE) &&
+        (at - base) / ARENA_GRANULE + count <= (uint64_t)ARENA_CHUNKS * CHUNK_GRANULES)
+        arena_mark((at - base) / ARENA_GRANULE, count, false);
+    arena_update_wanted();
+    pthread_mutex_unlock(&arena_lock);
+}
+
+/* ---- a Venus device's own memory ----
+ * Blocks of HOST_LARGE or more come from the arena (guest pages, charged to the guest while the game holds them), smaller ones from the heap.
+ * A large block the arena cannot give fails: there is no heap fallback for one.  Each block has a header just below it. */
+#define HOST_LARGE (UINT64_C(64) << 10)
+struct host_block {
+    void *base;        /* what was allocated */
+    uint64_t total;    /* its size */
+    uint64_t user;     /* the size asked for */
+    uint64_t arena;    /* 1: from the arena */
+};
+
+static void *host_place(void *base, uint64_t total, size_t size, size_t align, bool arena)
+{
+    uint8_t *ptr = (uint8_t *)(((uintptr_t)base + sizeof(struct host_block) + align - 1) & ~(uintptr_t)(align - 1));
+    struct host_block *h = (struct host_block *)ptr - 1;
+    *h = (struct host_block){base, total, size, arena};
+    return ptr;
+}
+
+void *gpud_guest_host_alloc(size_t size, size_t align)
+{
+    if (!size || (align & (align - 1))) return NULL;
+    if (align < sizeof(void *) * 2) align = sizeof(void *) * 2;
+    const uint64_t total = (uint64_t)size + sizeof(struct host_block) + align;
+    if (size >= HOST_LARGE) {
+        void *va;
+        return ps5wl_arena_alloc(total, align, &va) ? NULL : host_place(va, total, size, align, true);
+    }
+    void *base = malloc((size_t)total);
+    return base ? host_place(base, total, size, align, false) : NULL;
+}
+
+void gpud_guest_host_free(void *ptr)
+{
+    if (!ptr) return;
+    const struct host_block h = ((struct host_block *)ptr)[-1];
+    if (h.arena) ps5wl_arena_free(h.base, h.total);
+    else free(h.base);
+}
+
+void *gpud_guest_host_realloc(void *ptr, size_t size, size_t align)
+{
+    if (!ptr) return gpud_guest_host_alloc(size, align);
+    if (!size) {
+        gpud_guest_host_free(ptr);
+        return NULL;
+    }
+    void *grown = gpud_guest_host_alloc(size, align);
+    if (!grown) return NULL;
+    const uint64_t user = ((struct host_block *)ptr)[-1].user;
+    memcpy(grown, ptr, (size_t)(user < size ? user : size));
+    gpud_guest_host_free(ptr);
+    return grown;
+}
+
+static _Thread_local unsigned device_scope;
+
+void gpud_guest_device_scope(bool enter)
+{
+    device_scope += enter ? 1u : -1u;
+}
+
+EXPORT int ps5wl_arena_device(void)
+{
+    return device_scope != 0;
+}
+
+/* ---- limits ---- */
+static atomic_uint_fast64_t game_heap, gl_vram;
+static atomic_bool limits_known;
+
+void gpud_guest_set_limits(uint64_t heap, uint64_t vram)
+{
+    atomic_store_explicit(&game_heap, heap, memory_order_relaxed);
+    atomic_store_explicit(&gl_vram, vram, memory_order_relaxed);
+    atomic_store_explicit(&limits_known, true, memory_order_release);
+}
+
+bool gpud_guest_limits(uint64_t *heap, uint64_t *vram)
+{
+    if (!atomic_load_explicit(&limits_known, memory_order_acquire)) return false;
+    if (heap) *heap = atomic_load_explicit(&game_heap, memory_order_relaxed);
+    if (vram) *vram = atomic_load_explicit(&gl_vram, memory_order_relaxed);
+    return true;
+}
+
+/* ---- the Zink hand-over ---- */
+static _Thread_local struct { void *va; uint64_t bytes; bool armed, taken; } storage;
+static _Thread_local struct { uint64_t bytes, alignment; bool armed, hit; } probe;
+
+void gpud_guest_storage_begin(void *va, uint64_t bytes)
+{
+    storage.va = va;
+    storage.bytes = bytes;
+    storage.armed = true;
+    storage.taken = false;
+}
+
+bool gpud_guest_storage_end(void)
+{
+    const bool taken = storage.taken;
+    storage.armed = storage.taken = false;
+    return taken;
+}
+
+void gpud_guest_probe_begin(void)
+{
+    probe.armed = true;
+    probe.hit = false;
+    probe.bytes = probe.alignment = 0;
+}
+
+bool gpud_guest_probe_end(uint64_t *bytes, uint64_t *alignment)
+{
+    const bool hit = probe.hit;
+    *bytes = probe.bytes;
+    *alignment = probe.alignment;
+    probe.armed = probe.hit = false;
+    return hit;
+}
+
+EXPORT int ps5wl_storage_take(void **va, uint64_t *bytes)
+{
+    if (!storage.armed || storage.taken) return 0;
+    storage.taken = true;
+    *va = storage.va;
+    *bytes = storage.bytes;
+    return 1;
+}
+
+EXPORT int ps5wl_storage_probe(uint64_t required_bytes, uint64_t alignment)
+{
+    if (!probe.armed || probe.hit) return 0;
+    probe.hit = true;
+    probe.bytes = required_bytes;
+    probe.alignment = alignment;
+    return 1;
+}

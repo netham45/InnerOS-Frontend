@@ -1,0 +1,388 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: a Venus blob over guest pages is a GL texture over the same pages
+
+A Venus blob whose memory is guest pages (VIRGL_RESOURCE_GUEST_PAGES) can be imported for virgl contexts
+(virgl_renderer_resource_import_guest_pages): the renderer's resource holds the embedder's mapping through virgl_guest_pages_ops, and so does
+every texture vrend makes over it at SET_TYPE, until it is destroyed.  On the PS5 the texture is bound to the pages themselves: the GL driver
+takes them as the texture's memory (ps5wl_storage_take, a host-pointer import) and the linear layout is checked as for the SHM alias.  Elsewhere
+the texture is uploaded from the mapped pages at each use, as SHM blobs are.  The producer wait names the blob by its id instead of an fd
+(vrend_renderer_set_venus_wait), since guest pages have none.
+---
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index e616712..81cb357 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -44,8 +44,10 @@ virgl_resource_destroy(struct virgl_resource *res)
+ {
+    if (res->pipe_resource)
+       pipe_callbacks.unref(res->pipe_resource, pipe_callbacks.data);
+-   if ((res->fd_type != VIRGL_RESOURCE_FD_INVALID) &&
+-       (res->fd_type != VIRGL_RESOURCE_OPAQUE_HANDLE))
++   if (res->fd_type == VIRGL_RESOURCE_GUEST_PAGES)
++      res->guest_ops->release(res->guest_cookie);
++   else if ((res->fd_type != VIRGL_RESOURCE_FD_INVALID) &&
++            (res->fd_type != VIRGL_RESOURCE_OPAQUE_HANDLE))
+       close(res->fd);
+ 
+    free(res);
+@@ -140,6 +142,23 @@ virgl_resource_create_from_pipe(uint32_t res_id,
+    return res;
+ }
+ 
++struct virgl_resource *
++virgl_resource_create_from_guest_pages(uint32_t res_id, void *va, uint64_t size,
++                                       const struct virgl_guest_pages_ops *ops, void *cookie)
++{
++   struct virgl_resource *res = virgl_resource_create(res_id);
++   if (!res)
++      return NULL;
++   ops->hold(cookie);
++   res->fd_type = VIRGL_RESOURCE_GUEST_PAGES;
++   res->fd = -1;
++   res->mapped = va;
++   res->map_size = size;
++   res->guest_ops = ops;
++   res->guest_cookie = cookie;
++   return res;
++}
++
+ struct virgl_resource *
+ virgl_resource_create_from_fd(uint32_t res_id,
+                               enum virgl_resource_fd_type fd_type,
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 89f3474..4571194 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -55,6 +55,12 @@ enum virgl_resource_fd_type {
+    VIRGL_RESOURCE_FD_INVALID = -1,
+ };
+ 
++/* ps5wl: guest pages the embedder mapped (VIRGL_RESOURCE_GUEST_PAGES): every holder of `cookie` keeps them mapped */
++struct virgl_guest_pages_ops {
++   void (*hold)(void *cookie);
++   void (*release)(void *cookie);
++};
++
+ struct virgl_resource_vulkan_info {
+    uint8_t device_uuid[16];
+    uint8_t driver_uuid[16];
+@@ -104,6 +110,10 @@ struct virgl_resource {
+    uint64_t map_size;
+    void *mapped;
+ 
++   /* VIRGL_RESOURCE_GUEST_PAGES: mapped is the pages' VA, held through guest_ops until the resource is destroyed */
++   const struct virgl_guest_pages_ops *guest_ops;
++   void *guest_cookie;
++
+    struct virgl_resource_vulkan_info vulkan_info;
+ 
+    void *private_data;
+@@ -140,6 +150,10 @@ virgl_resource_create_from_pipe(uint32_t res_id,
+                                 const struct iovec *iov,
+                                 int iov_count);
+ 
++struct virgl_resource *
++virgl_resource_create_from_guest_pages(uint32_t res_id, void *va, uint64_t size,
++                                       const struct virgl_guest_pages_ops *ops, void *cookie);
++
+ struct virgl_resource *
+ virgl_resource_create_from_fd(uint32_t res_id,
+                               enum virgl_resource_fd_type fd_type,
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 9dfc199..8c38871 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -198,8 +198,8 @@ struct virgl_renderer_detached_resource *virgl_renderer_take_detached_resource(u
+    struct virgl_resource *res = virgl_resource_lookup(id);
+    /* Per-context attachment tables must no longer name the object. An
+     * outstanding native binding owns a separate pipe_resource reference. */
+-   if (!res || res->iov || res->mapped ||
+-       (res->fd_type != VIRGL_RESOURCE_FD_SHM &&
++   if (!res || res->iov || (res->mapped && res->fd_type != VIRGL_RESOURCE_GUEST_PAGES) ||
++       (res->fd_type != VIRGL_RESOURCE_FD_SHM && res->fd_type != VIRGL_RESOURCE_GUEST_PAGES &&
+         (res->fd_type != VIRGL_RESOURCE_FD_INVALID || !res->pipe_resource)))
+       return NULL;
+    return (struct virgl_renderer_detached_resource *)virgl_resource_take(id);
+@@ -1765,6 +1765,18 @@ virgl_renderer_resource_import_blob(const struct virgl_renderer_resource_import_
+    return 0;
+ }
+ 
++int
++virgl_renderer_resource_import_guest_pages(uint32_t res_handle, void *va, uint64_t size,
++                                           const struct virgl_guest_pages_ops *ops, void *cookie)
++{
++   TRACE_FUNC();
++   if (!res_handle || !va || !size || !ops || !ops->hold || !ops->release)
++      return -EINVAL;
++   if (virgl_resource_lookup(res_handle))
++      return -EINVAL;
++   return virgl_resource_create_from_guest_pages(res_handle, va, size, ops, cookie) ? 0 : -ENOMEM;
++}
++
+ int
+ virgl_renderer_export_fence(uint64_t client_fence_id, int *fd)
+ {
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 02d7884..6571f4c 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -544,6 +544,12 @@ VIRGL_EXPORT void virgl_renderer_wait_end(void);
+  * reserve this context's backing closure. Registered at initialization. */
+ VIRGL_EXPORT void virgl_renderer_set_exclusive_native_hook(bool (*exclusive)(void));
+ 
++/* ps5wl: a Venus blob over guest pages the embedder mapped (va, size), imported for virgl contexts: a GL texture aliases the same pages once the guest
++ * sets its type.  ops->hold(cookie) is taken now and by every texture made over the pages; each holder calls ops->release(cookie) when it is gone. */
++struct virgl_guest_pages_ops;
++VIRGL_EXPORT int virgl_renderer_resource_import_guest_pages(uint32_t res_handle, void *va, uint64_t size,
++                                                            const struct virgl_guest_pages_ops *ops, void *cookie);
++
+ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
+ 
+ #define VIRGL_RENDERER_MAP_CACHE_MASK      0x0f
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 1c696a2..7f21880 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -44,6 +44,7 @@
+ #endif
+ #include <pthread.h>
+ #include "gpud_shm.h"
++#include "gpud_guest.h"
+ #if PS5WL_PF
+ #include "pf.h"
+ #endif
+@@ -5369,7 +5370,22 @@ static int vrend_venus_clear(struct vrend_resource *gr)
+ }
+ #endif
+ 
+-static int (*venus_wait_producer)(int fd);
++/* A Venus blob a virgl context imported: shared memory, or guest pages gpud mapped. */
++static inline bool vrend_venus_blob(const struct virgl_resource *res)
++{
++   return res->fd_type == VIRGL_RESOURCE_FD_SHM || res->fd_type == VIRGL_RESOURCE_GUEST_PAGES;
++}
++
++/* The texture over guest pages holds them for its life (released in vrend_renderer_resource_destroy). */
++static void vrend_venus_hold_guest(struct vrend_resource *gr, const struct virgl_resource *res)
++{
++   gr->venus_guest_id = res->res_id;
++   gr->venus_guest_ops = res->guest_ops;
++   gr->venus_guest_cookie = res->guest_cookie;
++   res->guest_ops->hold(res->guest_cookie);
++}
++
++static int (*venus_wait_producer)(int fd, uint32_t guest_id);
+ static void (*venus_release_producer)(void);
+ static _Thread_local bool venus_read_lease;
+ #if PS5WL_PF
+@@ -5377,7 +5393,7 @@ static _Thread_local uint64_t venus_lease_start;
+ #endif
+ static _Thread_local uint64_t venus_lease_bytes;
+ 
+-void vrend_renderer_set_venus_wait(int (*wait)(int fd))
++void vrend_renderer_set_venus_wait(int (*wait)(int fd, uint32_t guest_id))
+ {
+    venus_wait_producer = wait;
+ }
+@@ -5438,8 +5454,8 @@ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource
+                   gr->base.width0 * (uint64_t)gr->base.height0 * 4, 0);
+       return EINVAL;
+    }
+-   const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
+-      venus_wait_producer(gr->venus_fd) : -ENOSYS;
++   const int wait = venus_wait_producer && (gr->venus_fd >= 0 || gr->venus_guest_id) ?
++      venus_wait_producer(gr->venus_fd, gr->venus_guest_id) : -ENOSYS;
+    if (wait) {
+       virgl_warn("venus linear alias refused: producer fence wait rc=%d\n", wait);
+       VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
+@@ -11405,6 +11421,8 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+       gpud_shared_map_release(res->venus_map_hold);
+    if (res->venus_imported && res->venus_fd >= 0)
+       close(res->venus_fd);
++   if (res->venus_guest_ops)
++      res->venus_guest_ops->release(res->venus_guest_cookie);
+ #endif
+ 
+    if (res->rbo_id) {
+@@ -16571,8 +16589,10 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+        args->plane_count != 1 || args->width == 0 || args->height == 0 ||
+        args->width > 8192 || args->height > 8192 ||
+        (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
+-        args->modifier != UINT64_MAX) || res->fd < 0 || res->map_size == 0)
++        args->modifier != UINT64_MAX) || (res->fd < 0 && res->fd_type != VIRGL_RESOURCE_GUEST_PAGES) ||
++       res->map_size == 0)
+       return vrend_venus_alias_refuse(ctx, args, "unsupported image or GL extension", EOPNOTSUPP);
++   const bool guest = res->fd_type == VIRGL_RESOURCE_GUEST_PAGES;
+ 
+    const struct vkr_alias_format *format = vkr_alias_format(args->format);
+    if (!format) {
+@@ -16590,21 +16610,48 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    struct vrend_resource *gr = vrend_resource_create(create_args);
+    if (!gr)
+       return vrend_venus_alias_refuse(ctx, args, "resource allocation", ENOMEM);
+-   gr->venus_fd = dup(res->fd);
+-   if (gr->venus_fd < 0) {
++   gr->venus_fd = guest ? -1 : dup(res->fd);
++   if (guest) {
++      vrend_venus_hold_guest(gr, res);   /* the producer is named by the blob's id; the destructor releases the pages */
++   } else if (gr->venus_fd < 0) {
+       const int error = errno;
+       vrend_renderer_resource_destroy(gr);
+       return vrend_venus_alias_refuse(ctx, args, "producer fence fd duplication", error);
+    }
+    gr->venus_imported = true; /* destructor owns the wait fd on all later paths */
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+-   int fd = dup(res->fd);
++   int fd = guest ? -1 : dup(res->fd);
+    int ret = EOPNOTSUPP;
+    const char *why = NULL; /* set once the refusal has been logged with its numbers */
+    GLenum glerr = GL_NO_ERROR;
+    const char *step = "no GL context or fd";
+-   if (fd < 0 || eglGetCurrentContext() == EGL_NO_CONTEXT)
++   if ((!guest && fd < 0) || eglGetCurrentContext() == EGL_NO_CONTEXT)
+       goto fail;
++   if (guest) {
++      /* The GL driver binds the texture's memory to the guest's pages themselves (ps5wl_storage_take, a host-pointer import): the
++       * same pages the Venus producer renders to. */
++      step = "glTexStorage2D over the guest pages";
++      glGenTextures(1, &gr->gl_id);
++      if (!gr->gl_id)
++         goto fail;
++      gr->target = GL_TEXTURE_2D;
++      gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
++      glBindTexture(GL_TEXTURE_2D, gr->gl_id);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
++      gpud_guest_storage_begin(res->mapped, res->map_size);
++      glTexStorage2D(GL_TEXTURE_2D, 1, format->gl_internal, args->width, args->height);
++      const bool taken = gpud_guest_storage_end();
++      if (format->alpha_one)
++         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
++      glBindTexture(GL_TEXTURE_2D, 0);
++      if ((glerr = glGetError()) != GL_NO_ERROR)
++         goto fail;
++      if (!taken) {
++         step = "the GL driver did not take the guest pages";
++         goto fail;
++      }
++      goto bound;
++   }
+    step = "glCreateMemoryObjectsEXT";
+    glCreateMemoryObjectsEXT(1, &gr->memobj);
+    if (!gr->memobj || (glerr = glGetError()) != GL_NO_ERROR)
+@@ -16634,6 +16681,7 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    if ((glerr = glGetError()) != GL_NO_ERROR)
+       goto fail;
+ 
++bound:;
+    typedef int (*query_fn)(EGLDisplay, EGLContext,
+                             struct mesa_glinterop_export_in *,
+                             struct mesa_glinterop_export_out *);
+@@ -16747,18 +16795,20 @@ vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+    span = (uint64_t)(args->height - 1) * stride + (uint64_t)args->width * 4;
+    mapped = (uint64_t)args->plane_offsets[0] + span;
+    texture_bytes = (uint64_t)args->width * args->height * 4;
++   const bool guest = res->fd_type == VIRGL_RESOURCE_GUEST_PAGES;
+    if (span > VENUS_IMAGE_LIMIT || mapped > VENUS_IMAGE_LIMIT ||
+-       mapped > res->map_size || res->fd < 0)
++       mapped > res->map_size || (!guest && res->fd < 0))
+       goto fallback;
+    if (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
+        args->modifier != UINT64_MAX) {
+       reason = "nonlinear-modifier";
+       goto fallback;
+    }
+-   const void *shared_map = NULL;
+-   void *hold = gpud_shared_map_retain(res->fd, mapped, &shared_map);
++   /* guest pages are mapped already: the upload reads them in place */
++   const void *shared_map = guest ? res->mapped : NULL;
++   void *hold = guest ? NULL : gpud_shared_map_retain(res->fd, mapped, &shared_map);
+    if (!hold) {
+-      if (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size)
++      if (!guest && (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size))
+          goto fallback;
+       const size_t limit = VENUS_IMPORT_LIMIT;
+       size_t live = atomic_load(&venus_import_bytes);
+@@ -16779,8 +16829,10 @@ vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+    }
+    gr->venus_map_hold = hold;
+    gr->venus_map = shared_map;
+-   gr->venus_fd = hold ? -1 : dup(res->fd);
+-   if (!hold && gr->venus_fd < 0) {
++   gr->venus_fd = hold || guest ? -1 : dup(res->fd);
++   if (guest)
++      vrend_venus_hold_guest(gr, res);
++   if (!hold && !guest && gr->venus_fd < 0) {
+       vrend_renderer_resource_destroy(gr);
+       reason = "fd-dup";
+       goto fallback;
+@@ -16901,7 +16953,7 @@ vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx, uint32_t res_id,
+       if (untyped)
+          res = untyped->resource;
+    }
+-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM)
++   if (!res || !vrend_venus_blob(res))
+       return NULL;
+ #ifdef PS5WL_PS5
+    /* A failed real alias must never become a cleared placeholder texture. */
+@@ -16939,13 +16991,13 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+    if (ctx->untyped_resource_cache &&
+        ctx->untyped_resource_cache->res_id == res_id) {
+       res = ctx->untyped_resource_cache;
+-      if (res->fd_type != VIRGL_RESOURCE_FD_SHM)
++      if (!vrend_venus_blob(res))
+          ctx->untyped_resource_cache = NULL;
+    } else {
+       untyped = vrend_renderer_find_untyped_resource(ctx, res_id);
+       if (untyped) {
+          res = untyped->resource;
+-         if (res->fd_type != VIRGL_RESOURCE_FD_SHM) {
++         if (!vrend_venus_blob(res)) {
+             list_del(&untyped->head);
+             free(untyped);
+             untyped = NULL;
+@@ -16961,7 +17013,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_id);
+       return EINVAL;
+    }
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->pipe_resource) {
++   if (vrend_venus_blob(res) && res->pipe_resource) {
+       /* A second virgl context may attach an already typed Venus blob. */
+ #ifdef PS5WL_PS5
+       if (!vrend_venus_attach_typed(ctx, res, untyped))
+@@ -16989,7 +17041,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       };
+       struct vrend_resource *gr;
+ 
+-      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++      if (vrend_venus_blob(res)) {
+ #ifdef PS5WL_PS5
+          const int ret = vrend_venus_import_alias(ctx, res, args, &create_args, &gr);
+          if (ret)
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 6692683..8e4fbc6 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -128,6 +128,10 @@ struct vrend_resource {
+    uint64_t venus_last_submit;
+    uint32_t venus_stride;
+    int venus_fd;
++   /* a Venus blob over guest pages (VIRGL_RESOURCE_GUEST_PAGES): its id names the producer, the pages stay held while the texture lives */
++   uint32_t venus_guest_id;
++   const struct virgl_guest_pages_ops *venus_guest_ops;
++   void *venus_guest_cookie;
+    bool venus_imported;
+    bool venus_shared;
+    bool venus_swap_rb; /* linear alias: the GL texture names red and blue the other way round (sampler exchanges) */
+diff --git a/src/vrend/vrend_winsys.h b/src/vrend/vrend_winsys.h
+index 1f103d5..161ede4 100644
+--- a/src/vrend/vrend_winsys.h
++++ b/src/vrend/vrend_winsys.h
+@@ -66,7 +66,7 @@ int vrend_winsys_get_fd_for_texture2(uint32_t tex_id, int *fd, int *stride, int
+ 
+ uint32_t vrend_winsys_query_video_memory(void);
+ bool vrend_winsys_different_gpu(void);
+-void vrend_renderer_set_venus_wait(int (*wait)(int fd));
++void vrend_renderer_set_venus_wait(int (*wait)(int fd, uint32_t guest_id));
+ void vrend_renderer_set_venus_release(void (*release)(void));
+ void vrend_renderer_venus_lease_close(void);
+ 

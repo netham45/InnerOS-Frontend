@@ -117,6 +117,12 @@ int ps5wl_session_virgl_enabled(void);
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
+/* The process heap's direct budget, held for the rest of the process, and what the title's flexible memory can give the heap now (what it already holds and what
+ * is still available; compositor/src/backend/ps5/alloc_site.c). */
+int ps5wl_host_heap_hold(uint64_t bytes);
+uint64_t ps5wl_host_heap_flexible_bytes(void);
+/* gpud's thread stacks, all of them at once (ps5wl_gpud.h, which the boot recipe test build leaves out). */
+int ps5wl_gpud_reserve_stacks(void);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -2185,12 +2191,6 @@ static void host_memory_sample(void) {
 	host_memory_basic();
 	if (ps5wl_gpud_log_venus_backing)
 		ps5wl_gpud_log_venus_backing();
-#ifdef LKL_DMEMPOOL_QUERY_BO
-	struct lkl_ctl_dmempool_args bo = { .size = sizeof(bo), .cmd = LKL_DMEMPOOL_QUERY_BO };
-	if (!ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &bo))
-		wlr_log(WLR_INFO, "host-memory: venus_direct_bytes=%llu registrations=%u mapped=%u",
-				(unsigned long long)bo.pool_bytes, bo.npools, bo.nslots);
-#endif
 	{
 		static uint64_t (*total_free)(int *);
 		static bool resolved;
@@ -2840,6 +2840,8 @@ int32_t sceKernelMunmap(void *address, size_t length);
  * allocation mixed into the preferred contiguous donor. */
 #define PS5WL_DONOR_HIGH_START (4ll << 30)
 static int64_t donation_search_start = PS5WL_DONOR_HIGH_START;
+/* The heap's direct part (runtime.h ps5wl_heap_direct_mib), fixed with the DMAP donation and held right after it. */
+static unsigned heap_direct_mib;
 #if defined(PS5WL_DONATION_WINDOWED)
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
 #define PS5WL_MAP_FIXED 0x10
@@ -2883,85 +2885,91 @@ static const struct ps5wl_dmem_ops donate_ops = {
 };
 static struct ps5wl_donation donation;
 
-#if !defined(PS5WL_DONATION_WINDOWED)
-static int ps5_donate_adaptive(unsigned target_mib) {
-	const int64_t starts[] = { PS5WL_DONOR_HIGH_START, 0 };
-	if (ps5wl_runtime.derive_ram) {
-		target_mib = ps5wl_guest_ram_gib((uint64_t)sceKernelGetDirectMemorySize(), ps5wl_runtime.vram_mib) * 1024;
-		wlr_log(WLR_INFO, "session: guest RAM derived: pool=%llu MiB vram=%u MiB -> %u MiB",
-				(unsigned long long)((uint64_t)sceKernelGetDirectMemorySize() >> 20), ps5wl_runtime.vram_mib, target_mib);
-	}
-	unsigned capacity[2] = { target_mib / 1024, target_mib / 1024 };
-	const unsigned requested = target_mib / 1024;
-	int rc = -ENOMEM;
+/* A refusal before BOOT: the reason goes to the session result (boot_errno, boot_error), where the launcher shows it, and to the log.  Returns -err. */
+static int refuse_boot(int err, const char *fmt, ...) {
+	va_list ap;
 
-	for (unsigned range = 0; range < 2; range++) {
-		size_t available = 0;
-		int64_t first = -1;
-		int query_rc = -ENOMEM;
+	va_start(ap, fmt);
+	vsnprintf(ps5wl_boot_error, sizeof(ps5wl_boot_error), fmt, ap);
+	va_end(ap);
+	ps5wl_boot_errno = err;
+	wlr_log(WLR_ERROR, "session: %s", ps5wl_boot_error);
+	return -err;
+}
 
-		if (starts[range] < sceKernelGetDirectMemorySize())
-			query_rc = sceKernelAvailableDirectMemorySize(starts[range],
-					sceKernelGetDirectMemorySize(), 1ull << 30, &first, &available);
-		if (query_rc == 0 && available / (1ull << 30) < capacity[range])
-			capacity[range] = available / (1ull << 30);
-		if (starts[range] >= sceKernelGetDirectMemorySize())
-			capacity[range] = 0;
-		wlr_log(WLR_INFO, "session: whole-GiB direct-memory query range=%s rc=0x%x start=0x%llx available=%zu MiB; target=%u GiB",
-				range ? "full-pool fallback" : "preferred >=4GiB",
-				(unsigned)query_rc, (unsigned long long)(uint64_t)first,
-				available >> 20, capacity[range]);
-	}
-	if (requested < 2) {
-		wlr_log(WLR_ERROR, "session: adaptive donor needs at least two whole contiguous GiB");
-		return -ENOMEM;
-	}
-	for (unsigned n = requested; n >= 2; n--) {
-		for (unsigned range = 0; range < 2; range++) {
-			if (n > capacity[range])
-				continue;
-			donation_search_start = starts[range];
-			rc = ps5wl_donation_alloc(&donate_ops, &donation, n * 1024, 1024);
-			if (rc == 0)
-				goto retained; /* all GiB aligned/contiguous; nothing donated yet */
-			if (rc != -ENOMEM)
-				return rc;
-		}
-		if (n > 2)
-			wlr_log(WLR_INFO, "session: %u GiB unavailable in both ranges before DONATE; all partial extents released, retrying %u GiB",
-					n, n - 1);
-	}
-	wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
-	return -ENOMEM;
+/* Bytes free in [start, end): the free run the SDK reports there, plus what is free on either side of it. */
+static uint64_t direct_free_bytes(int64_t start, int64_t end, unsigned depth) {
+	int64_t at = -1;
+	size_t bytes = 0;
+	if (start >= end || depth > 8 || sceKernelAvailableDirectMemorySize(start, end, 16384, &at, &bytes) != 0 ||
+			at < start || at >= end || !bytes)
+		return 0;
+	if ((uint64_t)bytes > (uint64_t)(end - at))
+		bytes = (size_t)(end - at);
+	return bytes + direct_free_bytes(start, at, depth + 1) + direct_free_bytes(at + (int64_t)bytes, end, depth + 1);
+}
 
-retained:;
-	/* The boot recipe says how much of the donation BOOT hands the guest (the rest holds the core's page tables, task stacks and frame table), and refuses one too small for them. */
+#if defined(PS5WL_DONATION_DMAP)
+/* The largest free run of [start, end) that starts on a 2 MiB boundary: its start and its bytes. */
+static void direct_largest_run(int64_t start, int64_t end, unsigned depth, int64_t *best_at, uint64_t *best_bytes) {
+	int64_t at = -1;
+	size_t bytes = 0;
+	if (start >= end || depth > 8 || sceKernelAvailableDirectMemorySize(start, end, PS5WL_DMEM_ALIGN, &at, &bytes) != 0 ||
+			at < start || at >= end || (at & (int64_t)(PS5WL_DMEM_ALIGN - 1)) || !bytes)
+		return;
+	if ((uint64_t)bytes > (uint64_t)(end - at))
+		bytes = (size_t)(end - at);
+	if (bytes > *best_bytes) {
+		*best_at = at;
+		*best_bytes = bytes;
+	}
+	direct_largest_run(start, at, depth + 1, best_at, best_bytes);
+	direct_largest_run(at + (int64_t)bytes, end, depth + 1, best_at, best_bytes);
+}
+
+/* The guest gets everything that is free in the pool at start except the host's share (runtime.h: PS5WL_HOST_FIXED_MIB and the heap's direct part), in 2 MiB
+ * units of one free run (what the DMAP view takes).  Below the guest's minimum the session does not start, and the reason reaches the launcher. */
+static int ps5_donate_dmap(void) {
+	const int64_t pool = sceKernelGetDirectMemorySize();
+	const uint64_t free_bytes = pool > 0 ? direct_free_bytes(0, pool, 0) : 0;
+	int64_t run_at = -1;
+	uint64_t run_bytes = 0;
+	if (pool > 0)
+		direct_largest_run(0, pool, 0, &run_at, &run_bytes);
+	heap_direct_mib = ps5wl_heap_direct_mib(ps5wl_host_heap_flexible_bytes());
+	const unsigned mib = ps5wl_donation_mib(free_bytes, run_bytes, heap_direct_mib);
+	int rc;
+
+	if (mib < PS5WL_GUEST_RAM_MIN_GIB * 1024)
+		return refuse_boot(ENOMEM, "Not enough free console memory for Linux: %llu MiB free (largest free run %llu MiB), Linux needs %u GiB beside the %u MiB the host keeps. "
+				"Close other apps or restart the console.", (unsigned long long)(free_bytes >> 20), (unsigned long long)(run_bytes >> 20),
+				PS5WL_GUEST_RAM_MIN_GIB, PS5WL_HOST_FIXED_MIB + heap_direct_mib);
+	donation_search_start = run_at;
+	rc = ps5wl_donation_alloc(&donate_ops, &donation, mib, 1024); /* one contiguous run of GiB extents and the rest; nothing donated yet */
+	if (rc)
+		return refuse_boot(-rc, "Could not reserve %u MiB of console memory for Linux (%llu MiB free, rc=%d). Close other apps or restart the console.",
+				mib, (unsigned long long)(free_bytes >> 20), rc);
+	/* The boot recipe says how much of the donation BOOT hands the guest (the rest holds the core's page tables, task stacks and disk buffers), and refuses one too small for them. */
 	uint64_t guest_bytes = 0;
 	rc = ps5wl_session_guest_ram_bytes((unsigned)(donation.total >> 20), &guest_bytes);
 	if (rc) {
-		wlr_log(WLR_ERROR, "session: the boot recipe refuses a %llu MiB donation (rc=%d); releasing all extents",
-				(unsigned long long)(donation.total >> 20), rc);
 		(void)ps5wl_donation_release(&donate_ops, &donation);
-		return rc;
+		return refuse_boot(-rc, "The boot recipe refuses a %llu MiB donation for Linux (rc=%d).", (unsigned long long)(donation.total >> 20), rc);
 	}
-	wlr_log(WLR_INFO, "session: adaptive donor retained %u contiguous whole GiB; BOOT %llu MiB, %llu MiB kept for the core",
+	wlr_log(WLR_INFO, "session: donor retained %u contiguous extents; BOOT %llu MiB, %llu MiB kept for the core",
 			donation.n, (unsigned long long)(guest_bytes >> 20), (unsigned long long)((donation.total - guest_bytes) >> 20));
 	return 0;
 }
 #endif
 
-static void ps5_set_radv_ram_donation(uint64_t bytes) {
-	void (*set_donated)(uint64_t) = (void (*)(uint64_t))dlsym(RTLD_DEFAULT,
-			"ps5wl_radv_memory_donated");
-	if (set_donated)
-		set_donated(bytes);
-}
-
 static int ps5_donate_ram(void *ctx) {
 	(void)ctx;
-	const unsigned target = ps5wl_runtime.donate_mib;
 	int rc;
-	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
+#if defined(PS5WL_DONATION_DMAP)
+	rc = ps5_donate_dmap();
+#else
+	const unsigned target = PS5WL_DONATE_MIB;
+	wlr_log(WLR_INFO, "session: allocating %u MiB donation in %u MiB extents (%s VA)",
 			target, (unsigned)PS5WL_DONATE_EXTENT_MIB,
 #if defined(PS5WL_DONATION_WINDOWED)
 			"reused window");
@@ -2974,29 +2982,24 @@ static int ps5_donate_ram(void *ctx) {
 		rc = ps5wl_donation_alloc_window(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
 	}
 #else
-			ps5wl_runtime.adaptive ? "mapped extents; adaptive whole GiB" : "mapped extents");
-	if (ps5wl_runtime.adaptive)
-		rc = ps5_donate_adaptive(target);
-	else {
-		donation_search_start = PS5WL_DONOR_HIGH_START;
-		rc = donation_search_start < sceKernelGetDirectMemorySize() ?
-			ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB) : -ENOMEM;
-		if (rc == -ENOMEM) {
-			wlr_log(WLR_INFO, "session: preferred >=4GiB range cannot satisfy %u MiB; retrying original full-pool search", target);
-			donation_search_start = 0;
-			rc = ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
-		}
+			"mapped extents");
+	donation_search_start = PS5WL_DONOR_HIGH_START;
+	rc = donation_search_start < sceKernelGetDirectMemorySize() ?
+		ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB) : -ENOMEM;
+	if (rc == -ENOMEM) {
+		wlr_log(WLR_INFO, "session: preferred >=4GiB range cannot satisfy %u MiB; retrying original full-pool search", target);
+		donation_search_start = 0;
+		rc = ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
 	}
+#endif
 #endif
 	if (rc < 0)
 		return rc;
-	wlr_log(WLR_INFO, "session: donor range selected=%s search_start=0x%llx first_offset=0x%llx donor_mib=%llu requested_mib=%u reason=%s",
+	wlr_log(WLR_INFO, "session: donor range selected=%s search_start=0x%llx first_offset=0x%llx donor_mib=%llu",
 			donation_search_start ? "preferred >=4GiB" : "full-pool fallback",
 			(unsigned long long)(uint64_t)donation_search_start,
 			(unsigned long long)(uint64_t)donation.ext[0].phys,
-			(unsigned long long)(donation.total >> 20), target,
-			donation_search_start ? "preferred range satisfied this contiguous size" :
-			"preferred range could not satisfy this contiguous size");
+			(unsigned long long)(donation.total >> 20));
 #if defined(PS5WL_DONATION_DMAP)
 	rc = ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_DMAP);
 #else
@@ -3004,7 +3007,6 @@ static int ps5_donate_ram(void *ctx) {
 #endif
 	if (!rc) {
 		ps5wl_donated_mib = (unsigned)(donation.total >> 20);
-		ps5_set_radv_ram_donation(donation.total);
 		int64_t free_start = -1;
 		size_t largest_free = 0;
 		int64_t pool = sceKernelGetDirectMemorySize();
@@ -3029,8 +3031,6 @@ static int ps5_ram_return(void *ctx) {
 		return rc;
 	wlr_log(WLR_INFO, "session: donated native mappings release begin");
 	rc = ps5wl_donation_release(&donate_ops, &donation);
-	if (!rc)
-		ps5_set_radv_ram_donation(0);
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
 	return rc;
 }
@@ -3085,15 +3085,25 @@ static int ps5_boot(void *ctx) {
 	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
 	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
 	 * is never a software-GL fallback or a preflight on the main loop. */
+	/* The host's fixed parts are taken right after the donation, before anything else can: gpud's thread stacks and the process heap's direct budget, which is
+	 * what the whole-GiB donation left beyond the host's other parts.  The guest does not start without them. */
+	rc = ps5wl_gpud_reserve_stacks();
+	if (rc)
+		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %u MiB of console memory for the GPU server's threads (rc=%d). Close other apps or restart the console.",
+				PS5WL_HOST_STACKS_MIB, rc);
+	const int64_t pool = sceKernelGetDirectMemorySize();
+	const uint64_t heap_bytes = ps5wl_host_heap_bytes(pool > 0 ? direct_free_bytes(0, pool, 0) : 0, heap_direct_mib);
+	rc = ps5wl_host_heap_hold(heap_bytes);
+	if (rc)
+		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %llu MiB of console memory for the GPU server's heap (rc=%d). Close other apps or restart the console.",
+				(unsigned long long)(heap_bytes >> 20), rc);
+	/* gpud's guest-page mapping backend (session_ps5_dumb.c): every GPU buffer, the arena and 2D scanouts are SDK views of the donated pages,
+	 * so the guest does not start without it.  A later session only refreshes the extents. */
+	rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
+	if (rc)
+		return refuse_boot(rc < 0 ? -rc : EIO, "The GPU could not be given access to Linux's memory (rc=%d).", rc);
 	if (ps5wl_session_virgl_enabled()) {
 		int preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
-		if (!preflight_rc) {
-			/* 2D (dumb) scanouts: SDK views of the donated pages. A refusal
-			 * leaves 0x10A4 at 1 (3D only): 2D shows no output, never a copy. */
-			int dumb_rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
-			if (dumb_rc)
-				wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", dumb_rc);
-		}
 		if (preflight_rc) {
 			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight could not start rc=%d; refusing guest BOOT",
 				preflight_rc);

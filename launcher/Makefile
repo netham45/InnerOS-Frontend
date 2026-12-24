@@ -101,34 +101,12 @@ ps5wl-install.elf ps5wl-uninstall.elf: FORCE
 	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) DESKTOP_SESSION=$(DESKTOP_SESSION) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) GPU_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) GPU_LOG_FWD=$(GPU_LOG_FWD) GPU_CAPTURE=$(GPU_CAPTURE) ZC_TRACE=$(ZC_TRACE) DISPLAY_PIPE=$(DISPLAY_PIPE) GPU_RADV_DEBUG='$(GPU_RADV_DEBUG)' GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
-# the session payload with matched donation/BOOT sizes before packaging it.
-# The PS5 host RADV, Zink, virgl staging and Venus share the direct-memory
-# pool with guest RAM. Keep a 192 MiB core page-table reserve inside the guest
-# donation and leave roughly 4 GiB of direct memory for host GPU allocations.
-# Override BOTH sizes for a deliberate alternative desktop RAM profile.
-DESKTOP_DONATE_MIB ?= 5120
-DESKTOP_BOOT_MIB ?= 4928
-DESKTOP_ADAPTIVE ?= 1
+# the session payload (with the RAM donation: at start the guest gets the direct
+# pool less the host's fixed share, compositor/src/runtime.h) before packaging it.
 .PHONY: ps5wl-install-desktop.elf
 ps5wl-install-desktop.elf:
-	@set -eu; donate='$(DESKTOP_DONATE_MIB)'; boot='$(DESKTOP_BOOT_MIB)'; \
-	case "$$donate:$$boot" in *[!0-9:]*|:*|*:) echo "desktop RAM sizes must be positive integer MiB" >&2; exit 2;; esac; \
-	if [ "$$donate" -lt 1024 ] || [ "$$donate" -gt 16384 ] || [ $$((donate % 1024)) -ne 0 ] || \
-	   [ "$$boot" -lt 16 ] || [ "$$boot" -gt "$$donate" ]; then \
-		echo "desktop RAM: require 1..16 whole GiB donated and BOOT between 16 MiB and donation" >&2; exit 2; \
-	fi; \
-	reserve=$$((donate - boot)); \
-	if [ "$$reserve" -ne 0 ] && { [ "$$reserve" -lt 4 ] || [ "$$reserve" -gt 1024 ]; }; then \
-		echo "desktop RAM: donation minus BOOT must be 0 or 4..1024 MiB (L0 reserve)" >&2; exit 2; \
-	fi; \
-	if [ '$(DESKTOP_ADAPTIVE)' != 0 ] && [ '$(DESKTOP_ADAPTIVE)' != 1 ]; then \
-		echo "desktop adaptive donor must be 0 or 1" >&2; exit 2; \
-	fi; \
-	if [ '$(DESKTOP_ADAPTIVE)' = 1 ] && { [ "$$donate" -lt 2048 ] || [ "$$donate" -gt 12288 ] || [ "$$reserve" -lt 192 ]; }; then \
-		echo "desktop adaptive donor needs 2..12 GiB target and at least 192 MiB reserved" >&2; exit 2; \
-	fi; \
-	echo "desktop RAM: donate $$donate MiB as 1 GiB extents, BOOT $$boot MiB, reserve $$reserve MiB"; \
-	PS5WL_RADV_DEBUG='$(GPU_RADV_DEBUG)' PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_DISPLAY_PIPE=$$( [ '$(DISPLAY_PIPE)' = 1 ] && echo true || echo false ) PS5WL_ALLOC_CENSUS=$$( [ '$(ALLOC_CENSUS)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_POWER_TRACE=$$( [ '$(POWER_TRACE)' = 1 ] && echo true || echo false ) PS5WL_FLIP_TIMING=$$( [ '$(FLIP_TIMING)' = 1 ] && echo true || echo false ) PS5WL_IDLE_FLIP_LEAD_US=$(IDLE_FLIP_LEAD_US) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_GPUD_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) PS5WL_GPUD_LOG_FWD=$(GPU_LOG_FWD) PS5WL_GPUD_CAPTURE=$(GPU_CAPTURE) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
+	@set -eu; \
+	PS5WL_RADV_DEBUG='$(GPU_RADV_DEBUG)' PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_DISPLAY_PIPE=$$( [ '$(DISPLAY_PIPE)' = 1 ] && echo true || echo false ) PS5WL_ALLOC_CENSUS=$$( [ '$(ALLOC_CENSUS)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_POWER_TRACE=$$( [ '$(POWER_TRACE)' = 1 ] && echo true || echo false ) PS5WL_FLIP_TIMING=$$( [ '$(FLIP_TIMING)' = 1 ] && echo true || echo false ) PS5WL_IDLE_FLIP_LEAD_US=$(IDLE_FLIP_LEAD_US) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_GPUD_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) PS5WL_GPUD_LOG_FWD=$(GPU_LOG_FWD) PS5WL_GPUD_CAPTURE=$(GPU_CAPTURE) PS5WL_SESSION=true $(REPO)/compositor/build.sh ps5; \
 	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) GPU_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) GPU_LOG_FWD=$(GPU_LOG_FWD) GPU_CAPTURE=$(GPU_CAPTURE) ZC_TRACE=$(ZC_TRACE) DISPLAY_PIPE=$(DISPLAY_PIPE) GPU_RADV_DEBUG='$(GPU_RADV_DEBUG)' GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
 	cp ps5wl-install.elf $@
 	@# The sub-make runs in the container, where only explicit arguments arrive: refuse an installer that embeds other files than requested.

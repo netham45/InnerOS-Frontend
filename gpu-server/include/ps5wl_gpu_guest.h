@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef PS5WL_GPU_GUEST_H
+#define PS5WL_GPU_GUEST_H
+/* gpud <-> Mesa (PS5 RADV winsys and Zink; the FreeBSD test bed's Zink too).  Exported by gpud; Mesa declares the same prototypes as
+ * weak symbols.  Memory behind these calls is guest Linux pages the guest gave or attached; gpud never waits for memory. */
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 0 or errno.  64 KiB granularity inside the guest's pool chunks (one contiguous VA range across present chunks); thread safe.  A request
+ * no free run fits asks the guest for its size at once; it waits for it (at most 2 s) only on a client's own thread, never on a shared one.
+ * The range is CPU and GPU read/write, not cleared. */
+int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va);
+void ps5wl_arena_free(void *va, uint64_t size);
+/* Asked by the winsys at device creation, on the creating thread: 1 = every allocation of that device comes from the arena (gpud's
+ * devices), 0 = host direct memory (the compositor). */
+int ps5wl_arena_device(void);
+/* Thread local: 1 = (*va, *bytes) is the guest storage the next image/buffer memory must be bound to; the call consumes it. */
+int ps5wl_storage_take(void **va, uint64_t *bytes);
+/* Thread local: 1 = a size probe is running: the resource being created needs a dedicated allocation of required_bytes at alignment;
+ * create nothing.  The call consumes the probe. */
+int ps5wl_storage_probe(uint64_t required_bytes, uint64_t alignment);
+/* RADV: a host-pointer BO over [pointer, pointer + bytes) was created (inside vkAllocateMemory, once it succeeded), and, exactly once per
+ * such BO, it was retired: the GPU queue passed the work submitted before its memory was freed (never after a lost queue).  gpud keeps the
+ * pages mapped in between; pointers that are not guest mappings are ignored.  Any thread, no RADV lock held. */
+void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes);
+/* 1 = map: the system's page tables keep their floor after a mapping of `bytes`; 0 = refuse it (out of device memory).  RADV asks before
+ * each mapping it makes at an address of its own (32-bit window and capture/replay aliases of arena buffers). */
+int ps5wl_gpu_map_room(uint64_t bytes);
+void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

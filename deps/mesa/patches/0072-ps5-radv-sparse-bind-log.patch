@@ -3,38 +3,8 @@ radv/ps5: log every sparse bind, piece and unbind, and each sparse queue submiss
 Borderlands 4 dies around its first large sparse batch; the stream must show what each
 bind maps (VA, length, backing BO physical/pieces/kind) and when the batch starts and ends.
 
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -334,6 +334,8 @@
-               (uint64_t)(uintptr_t)at, len, (uint64_t)physical, PRT_PROTECTION, (uint32_t)rc);
-       return prt_fail("bind piece", rc);
-    }
-+   prt_log("piece va=0x%016" PRIx64 " len=0x%" PRIx64 " phys=0x%016" PRIx64 " rc=0",
-+           (uint64_t)(uintptr_t)at, len, (uint64_t)physical);
-    prt_residency((uint64_t)(uintptr_t)at, len, true);
-    return true;
- }
-@@ -347,6 +349,12 @@
-    const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
-                       len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
-    bool ok = valid;
-+   prt_log("bind #%" PRIuFAST64 " va=0x%016" PRIx64 " len=0x%" PRIx64 " bo_cpu=0x%016" PRIx64 " bo_bytes=0x%" PRIx64
-+           " off=0x%" PRIx64 " bo_phys=0x%016" PRIx64 " pieces=%u shared=%d window=%d balloon=%u valid=%d",
-+           atomic_load_explicit(&bind_attempts, memory_order_relaxed), va, len,
-+           bo ? (uint64_t)(uintptr_t)bo->cpu : 0, bo ? bo->bytes : 0, off, bo ? (uint64_t)bo->physical : 0,
-+           bo ? bo->piece_count : 0, bo ? (int)bo->shared : -1, bo ? (int)bo->window_replay : -1,
-+           bo ? bo->balloon_count : 0, (int)valid);
-    if (ok) {
-       struct prt_map_data map = {va};
-       if (bo->piece_count)
-@@ -411,6 +419,7 @@
-    } else {
-       atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
-    }
-+   prt_log("unbind va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
-    prt_record(false, va, len, rc);
-    prt_changed();
-    prt_summary(false);
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index adc17dc..4d76764 100644
 --- a/src/amd/vulkan/radv_queue.c
 +++ b/src/amd/vulkan/radv_queue.c
 @@ -9,6 +9,9 @@
@@ -47,7 +17,7 @@ bind maps (VA, length, backing BO physical/pieces/kind) and when the batch start
  #if defined(__PROSPERO__) && PS5WL_PF
  #include "radv_instance.h"
  #include "winsys/ps5/radv_ps5_pf.h"
-@@ -194,6 +197,20 @@
+@@ -194,6 +197,20 @@ radv_queue_submit_bind_sparse_memory(struct radv_device *device, struct vk_queue
  {
     const struct radv_physical_device *pdev = radv_device_physical(device);
  
@@ -68,7 +38,7 @@ bind maps (VA, length, backing BO physical/pieces/kind) and when the batch start
     /* Where a bind changes the mappings at once, the work the waits stand for
      * must be done with the old ones first. */
     if (pdev->info.has_sparse_cpu_binds && submission->wait_count &&
-@@ -221,6 +238,10 @@
+@@ -221,6 +238,10 @@ radv_queue_submit_bind_sparse_memory(struct radv_device *device, struct vk_queue
           return result;
     }
  
@@ -79,3 +49,36 @@ bind maps (VA, length, backing BO physical/pieces/kind) and when the batch start
     return VK_SUCCESS;
  }
  
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+index 162d935..5c7f17d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -334,6 +334,8 @@ prt_map_piece(void *data, uint64_t offset, uint64_t len, int64_t physical)
+               (uint64_t)(uintptr_t)at, len, (uint64_t)physical, PRT_PROTECTION, (uint32_t)rc);
+       return prt_fail("bind piece", rc);
+    }
++   prt_log("piece va=0x%016" PRIx64 " len=0x%" PRIx64 " phys=0x%016" PRIx64 " rc=0",
++           (uint64_t)(uintptr_t)at, len, (uint64_t)physical);
+    prt_residency((uint64_t)(uintptr_t)at, len, true);
+    return true;
+ }
+@@ -347,6 +349,11 @@ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint6
+    const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
+                       len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
+    bool ok = valid;
++   prt_log("bind #%" PRIuFAST64 " va=0x%016" PRIx64 " len=0x%" PRIx64 " bo_cpu=0x%016" PRIx64 " bo_bytes=0x%" PRIx64
++           " off=0x%" PRIx64 " bo_phys=0x%016" PRIx64 " pieces=%u shared=%d window=%d valid=%d",
++           atomic_load_explicit(&bind_attempts, memory_order_relaxed), va, len,
++           bo ? (uint64_t)(uintptr_t)bo->cpu : 0, bo ? bo->bytes : 0, off, bo ? (uint64_t)bo->physical : 0,
++           bo ? bo->piece_count : 0, bo ? (int)bo->shared : -1, bo ? (int)bo->window_replay : -1, (int)valid);
+    if (ok) {
+       struct prt_map_data map = {va};
+       if (bo->piece_count)
+@@ -411,6 +418,7 @@ ps5_prt_unmap_to_prt(void *address, uint64_t len)
+    } else {
+       atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
+    }
++   prt_log("unbind va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
+    prt_record(false, va, len, rc);
+    prt_changed();
+    prt_summary(false);

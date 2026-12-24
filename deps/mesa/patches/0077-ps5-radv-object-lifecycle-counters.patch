@@ -6,132 +6,23 @@ deferred-free backlog and the wait on it (queue_defer_bo waits with no
 timeout), the syncfd list (live, oldest age). ps5wl_radv_obj_state().
 Diagnostics only.
 ---
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
-@@ -82,4 +82,17 @@
-    ps5m_add(&s->hist[us < 100 ? 0 : us < 1000 ? 1 : us < 20000 ? 2 : 3], 1);
- }
- 
-+/* RV1: object lifecycles. A kind whose created count runs away from its destroyed count across game launches is the leak. */
-+struct ps5m_obj_stat {
-+   uint64_t dev_c, dev_d; /* RADV devices (winsyses) */
-+   uint64_t bo_c, bo_d, bo_fail; /* buffers, every kind (sparse, imported, exported); bo_fail: create or import refused */
-+   uint64_t sync_c, sync_d;
-+   /* The deferred-free backlog's stall: queue_defer_bo waits for the GPU with no timeout while the backlog is over its cap. */
-+   uint64_t defer_waits, defer_wait_us_sum, defer_wait_us_max;
-+   int32_t defer_waiting;
-+   uint32_t pad;
-+   uint64_t defer_wait_since_ns;
-+};
-+extern struct ps5m_obj_stat ps5m_obj;
-+
- #endif /* RADV_PS5_METRICS_H */
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -281,6 +281,9 @@
- /* SC1: one line per memory call that moved since the previous call of this function:
-  * "sce call=map|alloc|reserve|munmap|release|mprotect|avail|zeroflush n= fail= us_sum= us_max= hist=lt100us/lt1ms/lt20ms/ge20ms infl=n[@age_ms]". */
- __attribute__((visibility("default"))) int ps5wl_radv_sce_state(char *out, size_t size);
-+/* RV1: "obj radv_dev=created/destroyed bo=created/destroyed/fail sync=created/destroyed defer=count/MiB
-+ * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
-+__attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
- 
- void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
- void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -19,6 +19,7 @@
- #include <inttypes.h>
- #include <stdlib.h>
- #include <string.h>
-+#include "ps5_syncfd.h"
- 
- #include "addrlib/inc/addrtypes.h"
- #include "addrlib/src/amdgpu_asic_addr.h"
-@@ -375,8 +376,19 @@
-                         queue->deferred_bytes > RADV_PS5_DEFERRED_MAX_BYTES;
-       const uint64_t oldest = queue->deferred_first ? queue->deferred_first->retire_seq : 0;
-       simple_mtx_unlock(&queue->deferred_lock);
--      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) ||
--          !radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
-+      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
-+         break;
-+      /* RV1: the wait has no timeout; a backlog the GPU never retires stops here, with the thread's age visible in the beacon. */
-+      const uint64_t wait_started = os_time_get_nano();
-+      if (__atomic_fetch_add(&ps5m_obj.defer_waiting, 1, __ATOMIC_RELAXED) == 0)
-+         ps5m_store(&ps5m_obj.defer_wait_since_ns, wait_started);
-+      const bool waited = radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE);
-+      const uint64_t wait_us = (os_time_get_nano() - wait_started) / 1000;
-+      __atomic_fetch_sub(&ps5m_obj.defer_waiting, 1, __ATOMIC_RELAXED);
-+      ps5m_add(&ps5m_obj.defer_waits, 1);
-+      ps5m_add(&ps5m_obj.defer_wait_us_sum, wait_us);
-+      ps5m_max(&ps5m_obj.defer_wait_us_max, wait_us);
-+      if (!waited)
-          break;
-       radv_ps5_queue_reap_bos(queue);
-    }
-@@ -912,6 +924,7 @@
-    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
-       if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
-          radv_ps5_devices[i] = NULL;
-+   ps5m_add(&ps5m_obj.dev_d, 1);
-    simple_mtx_unlock(&radv_ps5_devices_lock);
-    free(rws);
- }
-@@ -960,6 +973,7 @@
- /* ------------------------------------------------------------------ metrics (PR1, SC1, RV1, GQ1) */
- 
- struct ps5m_sce_stat ps5m_sce[PS5M_SCE_COUNT];
-+struct ps5m_obj_stat ps5m_obj;
- 
- static size_t PRINTFLIKE(4, 5)
- ps5m_append(char *out, size_t size, size_t used, const char *format, ...)
-@@ -1006,6 +1020,30 @@
-    return lines;
- }
- 
-+__attribute__((visibility("default"))) int
-+ps5wl_radv_obj_state(char *out, size_t size)
-+{
-+   if (!size)
-+      return 0;
-+   const struct radv_ps5_queue *const queue = __atomic_load_n(&radv_ps5_queue_instance, __ATOMIC_ACQUIRE);
-+   uint64_t syncfd[4] = {0};
-+   ps5wl_ps5_syncfd_state(syncfd);
-+   char waiting[32] = "0";
-+   const int32_t waiters = ps5m_load(&ps5m_obj.defer_waiting);
-+   if (waiters > 0)
-+      snprintf(waiting, sizeof(waiting), "%d@%" PRIu64, waiters,
-+               (ps5m_now_ns() - ps5m_load(&ps5m_obj.defer_wait_since_ns)) / UINT64_C(1000000));
-+   snprintf(out, size, "obj radv_dev=%" PRIu64 "/%" PRIu64 " bo=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " sync=%" PRIu64 "/%" PRIu64
-+            " defer=%u/%" PRIu64 " defer_wait=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " waiting=%s syncfd=%" PRIu64 "/%" PRIu64
-+            " syncfd_created=%" PRIu64 " syncfd_late=%" PRIu64,
-+            ps5m_load(&ps5m_obj.dev_c), ps5m_load(&ps5m_obj.dev_d), ps5m_load(&ps5m_obj.bo_c), ps5m_load(&ps5m_obj.bo_d),
-+            ps5m_load(&ps5m_obj.bo_fail), ps5m_load(&ps5m_obj.sync_c), ps5m_load(&ps5m_obj.sync_d),
-+            queue ? ps5m_load(&queue->deferred_count) : 0u, queue ? ps5m_load(&queue->deferred_bytes) >> 20 : 0,
-+            ps5m_load(&ps5m_obj.defer_waits), ps5m_load(&ps5m_obj.defer_wait_us_max), ps5m_load(&ps5m_obj.defer_wait_us_sum),
-+            waiting, syncfd[0], syncfd[1], syncfd[2], syncfd[3]);
-+   return 1;
-+}
-+
- 
- static int
- radv_ps5_winsys_get_fd(struct radeon_winsys *rws)
-@@ -1058,6 +1096,7 @@
-    radv_ps5_pf_init_queue(queue);
- #endif
-    ws->created_ms = os_time_get_nano() / 1000000;
-+   ps5m_add(&ps5m_obj.dev_c, 1);
-    simple_mtx_lock(&radv_ps5_devices_lock);
-    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
-       if (!radv_ps5_devices[i]) {
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_bo.c src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index 3672df0..f61bca9 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -11,6 +11,7 @@
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_prt_state;
+ 		ps5wl_radv_sce_state;
++		ps5wl_radv_obj_state;
+ 		ps5wl_radv_direct_free_total;
+ 		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 6c537a9..1e4285a 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -673,22 +673,71 @@
+@@ -590,22 +590,71 @@ radv_ps5_pf_bo_from_ptr(struct radeon_winsys *ws, void *ptr, uint64_t size, unsi
  
  #endif
  
@@ -211,10 +102,33 @@ diff --git src/amd/vulkan/winsys/ps5/radv_ps5_bo.c src/amd/vulkan/winsys/ps5/rad
  #endif
     ws->base.buffer_unmap = radv_ps5_buffer_unmap;
     ws->base.buffer_get_fd = radv_ps5_buffer_get_fd;
-diff --git src/amd/vulkan/winsys/ps5/radv_ps5_sync.c src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+index 831f3f7..56a0ca0 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+@@ -82,4 +82,17 @@ ps5m_sce_end(enum ps5m_sce_call id, uint64_t t0, int32_t rc)
+    ps5m_add(&s->hist[us < 100 ? 0 : us < 1000 ? 1 : us < 20000 ? 2 : 3], 1);
+ }
+ 
++/* RV1: object lifecycles. A kind whose created count runs away from its destroyed count across game launches is the leak. */
++struct ps5m_obj_stat {
++   uint64_t dev_c, dev_d; /* RADV devices (winsyses) */
++   uint64_t bo_c, bo_d, bo_fail; /* buffers, every kind (sparse, imported, exported); bo_fail: create or import refused */
++   uint64_t sync_c, sync_d;
++   /* The deferred-free backlog's stall: queue_defer_bo waits for the GPU with no timeout while the backlog is over its cap. */
++   uint64_t defer_waits, defer_wait_us_sum, defer_wait_us_max;
++   int32_t defer_waiting;
++   uint32_t pad;
++   uint64_t defer_wait_since_ns;
++};
++extern struct ps5m_obj_stat ps5m_obj;
++
+ #endif /* RADV_PS5_METRICS_H */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index 1776820..7c723a1 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
-@@ -76,6 +76,7 @@
+@@ -76,6 +76,7 @@ radv_ps5_sync_init(struct vk_device *device, struct vk_sync *vk_sync, uint64_t i
     sync->seq = 0;
     sync->imported_fd = -1;
     sync->exports = NULL;
@@ -222,7 +136,7 @@ diff --git src/amd/vulkan/winsys/ps5/radv_ps5_sync.c src/amd/vulkan/winsys/ps5/r
     return VK_SUCCESS;
  }
  
-@@ -83,6 +84,7 @@
+@@ -83,6 +84,7 @@ static void
  radv_ps5_sync_finish(struct vk_device *device, struct vk_sync *vk_sync)
  {
     (void)device;
@@ -230,14 +144,106 @@ diff --git src/amd/vulkan/winsys/ps5/radv_ps5_sync.c src/amd/vulkan/winsys/ps5/r
     struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
     mtx_lock(&queue->sync_lock);
     struct radv_ps5_sync *const sync = radv_ps5_sync(vk_sync);
-diff --git src/amd/vulkan/vulkan_ps5.sym src/amd/vulkan/vulkan_ps5.sym
---- a/src/amd/vulkan/vulkan_ps5.sym
-+++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -11,6 +11,7 @@
- 		ps5wl_radv_memory_by_device;
- 		ps5wl_radv_prt_state;
- 		ps5wl_radv_sce_state;
-+		ps5wl_radv_obj_state;
- 		ps5wl_radv_memory_donated;
- 		ps5wl_radv_balloon_set_ctl;
- 		ps5wl_radv_balloon_lent_bytes;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 81bf3cd..d0cd845 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -19,6 +19,7 @@
+ #include <inttypes.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include "ps5_syncfd.h"
+ 
+ #include "addrlib/inc/addrtypes.h"
+ #include "addrlib/src/amdgpu_asic_addr.h"
+@@ -322,8 +323,19 @@ radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
+                         queue->deferred_bytes > RADV_PS5_DEFERRED_MAX_BYTES;
+       const uint64_t oldest = queue->deferred_first ? queue->deferred_first->retire_seq : 0;
+       simple_mtx_unlock(&queue->deferred_lock);
+-      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) ||
+-          !radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
++         break;
++      /* RV1: the wait has no timeout; a backlog the GPU never retires stops here, with the thread's age visible in the beacon. */
++      const uint64_t wait_started = os_time_get_nano();
++      if (__atomic_fetch_add(&ps5m_obj.defer_waiting, 1, __ATOMIC_RELAXED) == 0)
++         ps5m_store(&ps5m_obj.defer_wait_since_ns, wait_started);
++      const bool waited = radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE);
++      const uint64_t wait_us = (os_time_get_nano() - wait_started) / 1000;
++      __atomic_fetch_sub(&ps5m_obj.defer_waiting, 1, __ATOMIC_RELAXED);
++      ps5m_add(&ps5m_obj.defer_waits, 1);
++      ps5m_add(&ps5m_obj.defer_wait_us_sum, wait_us);
++      ps5m_max(&ps5m_obj.defer_wait_us_max, wait_us);
++      if (!waited)
+          break;
+       radv_ps5_queue_reap_bos(queue);
+    }
+@@ -859,6 +871,7 @@ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
+       if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
+          radv_ps5_devices[i] = NULL;
++   ps5m_add(&ps5m_obj.dev_d, 1);
+    simple_mtx_unlock(&radv_ps5_devices_lock);
+    free(rws);
+ }
+@@ -907,6 +920,7 @@ ps5wl_radv_memory_by_device(char *out, size_t size)
+ /* ------------------------------------------------------------------ metrics (PR1, SC1, RV1, GQ1) */
+ 
+ struct ps5m_sce_stat ps5m_sce[PS5M_SCE_COUNT];
++struct ps5m_obj_stat ps5m_obj;
+ 
+ static size_t PRINTFLIKE(4, 5)
+ ps5m_append(char *out, size_t size, size_t used, const char *format, ...)
+@@ -953,6 +967,30 @@ ps5wl_radv_sce_state(char *out, size_t size)
+    return lines;
+ }
+ 
++__attribute__((visibility("default"))) int
++ps5wl_radv_obj_state(char *out, size_t size)
++{
++   if (!size)
++      return 0;
++   const struct radv_ps5_queue *const queue = __atomic_load_n(&radv_ps5_queue_instance, __ATOMIC_ACQUIRE);
++   uint64_t syncfd[4] = {0};
++   ps5wl_ps5_syncfd_state(syncfd);
++   char waiting[32] = "0";
++   const int32_t waiters = ps5m_load(&ps5m_obj.defer_waiting);
++   if (waiters > 0)
++      snprintf(waiting, sizeof(waiting), "%d@%" PRIu64, waiters,
++               (ps5m_now_ns() - ps5m_load(&ps5m_obj.defer_wait_since_ns)) / UINT64_C(1000000));
++   snprintf(out, size, "obj radv_dev=%" PRIu64 "/%" PRIu64 " bo=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " sync=%" PRIu64 "/%" PRIu64
++            " defer=%u/%" PRIu64 " defer_wait=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " waiting=%s syncfd=%" PRIu64 "/%" PRIu64
++            " syncfd_created=%" PRIu64 " syncfd_late=%" PRIu64,
++            ps5m_load(&ps5m_obj.dev_c), ps5m_load(&ps5m_obj.dev_d), ps5m_load(&ps5m_obj.bo_c), ps5m_load(&ps5m_obj.bo_d),
++            ps5m_load(&ps5m_obj.bo_fail), ps5m_load(&ps5m_obj.sync_c), ps5m_load(&ps5m_obj.sync_d),
++            queue ? ps5m_load(&queue->deferred_count) : 0u, queue ? ps5m_load(&queue->deferred_bytes) >> 20 : 0,
++            ps5m_load(&ps5m_obj.defer_waits), ps5m_load(&ps5m_obj.defer_wait_us_max), ps5m_load(&ps5m_obj.defer_wait_us_sum),
++            waiting, syncfd[0], syncfd[1], syncfd[2], syncfd[3]);
++   return 1;
++}
++
+ 
+ static int
+ radv_ps5_winsys_get_fd(struct radeon_winsys *rws)
+@@ -1005,6 +1043,7 @@ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uin
+    radv_ps5_pf_init_queue(queue);
+ #endif
+    ws->created_ms = os_time_get_nano() / 1000000;
++   ps5m_add(&ps5m_obj.dev_c, 1);
+    simple_mtx_lock(&radv_ps5_devices_lock);
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
+       if (!radv_ps5_devices[i]) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 9f92d5b..4cd3040 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -270,6 +270,9 @@ __attribute__((visibility("default"))) int ps5wl_radv_prt_state(char *out, size_
+ /* SC1: one line per memory call that moved since the previous call of this function:
+  * "sce call=map|alloc|reserve|munmap|release|mprotect|avail|zeroflush n= fail= us_sum= us_max= hist=lt100us/lt1ms/lt20ms/ge20ms infl=n[@age_ms]". */
+ __attribute__((visibility("default"))) int ps5wl_radv_sce_state(char *out, size_t size);
++/* RV1: "obj radv_dev=created/destroyed bo=created/destroyed/fail sync=created/destroyed defer=count/MiB
++ * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
++__attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);

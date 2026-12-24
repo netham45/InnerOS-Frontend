@@ -43,6 +43,8 @@ enum {
     /* Snapshot bytes allowed in flight. A job larger than this runs inline. */
     VENUS_STREAMS_MAX_BYTES = 16u << 20,
     VENUS_STREAMS_MAX_JOB_BYTES = 1u << 20,
+    /* A job slot keeps its payload buffer for the next job up to this size; a larger one is freed once its job ran. */
+    VENUS_STREAMS_KEEP_BYTES = 64u << 10,
 };
 
 /* Runs on a worker. `payload` is what the producer wrote after reserve. The

@@ -9,10 +9,11 @@ wait on the process queue until the marker passes the last submission;
 a lost queue keeps them. The TF ring cache is invalidated with its BO
 and on device teardown, and ring-programming failures mark the queue lost.
 ---
-diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-10 00:42:56.718153125 +0000
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-10 00:43:01.710256735 +0000
-@@ -61,6 +61,7 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index e6ed32b..1bb626d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -61,6 +61,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
           return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
        }
        bo->ws = ws;
@@ -20,7 +21,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/r
        bo->flags = flags;
        bo->sparse = true;
        bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
-@@ -101,6 +102,7 @@
+@@ -101,6 +102,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
        return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     bo->ws = ws;
@@ -28,17 +29,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/r
     bo->flags = flags;
     bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
     bo->base.size = size;
-@@ -179,8 +181,7 @@
- static void
- radv_ps5_direct_free(struct radv_ps5_bo *bo)
- {
--   radv_ps5_memory_free(&bo->memory);
--   free(bo);
-+   radv_ps5_queue_defer_bo(bo->queue, bo);
- }
- 
- void
-@@ -227,8 +228,8 @@
+@@ -147,8 +149,8 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
     if (!bo)
        return;
     if (bo->sparse) {
@@ -49,7 +40,17 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/r
        return;
     }
     /* The application's memory stays its own. */
-@@ -345,12 +346,14 @@
+@@ -171,8 +173,7 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
+    if (bo->placed)
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+-   radv_ps5_memory_free(&bo->memory);
+-   free(bo);
++   radv_ps5_queue_defer_bo(bo->queue, bo);
+ }
+ 
+ static void *
+@@ -263,12 +264,14 @@ radv_ps5_buffer_from_fd(struct radeon_winsys *rws, int fd, unsigned priority, st
     }
     bo->ws = ws;
     bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
@@ -64,7 +65,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/r
     p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
     if (alloc_size)
        *alloc_size = bo->memory.bytes;
-@@ -407,9 +410,18 @@
+@@ -325,9 +328,18 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
     struct radv_ps5_bo *const range = radv_ps5_bo(parent);
     if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
        return VK_ERROR_UNKNOWN;
@@ -83,10 +84,11 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/r
     if (!done)
        fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
                (void *)at);
-diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-10 00:42:56.720153167 +0000
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-10 00:43:01.710256735 +0000
-@@ -940,6 +940,10 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 701af37..78a77cc 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -907,6 +907,10 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
        return result;
  
     simple_mtx_lock(&queue->submit_lock);
@@ -97,7 +99,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/r
  #if defined(__PROSPERO__) && PS5WL_PF
     const uint64_t pf_locked = pf.t0 ? radv_ps5_pf_now() : 0;
     if (pf.t0)
-@@ -947,22 +951,30 @@
+@@ -914,22 +918,30 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
  #endif
     /* AGC owns the tessellation factor ring's registers: the ring is handed to
      * it, after the GPU has finished with the one it held. */
@@ -134,7 +136,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/r
     }
     /* The off-chip ring RADV allocated holds as many workgroups as its
      * OFFCHIP_BUFFERING names; AGC starts with its own. */
-@@ -970,10 +982,18 @@
+@@ -937,10 +949,18 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
        const uint32_t param = ctx->ws->info.hs_offchip_param;
        const int set = radv_ps5_set_hs_offchip_param(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
                                                      G_03093C_OFFCHIP_BUFFERING_GFX103(param));
@@ -154,18 +156,24 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/r
     if (submit->cs_count == 0) {
        /* Nothing for the GPU: the signals follow what was submitted before. */
        const uint64_t last = queue->submitted_seq;
-diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index ef45930..1776820 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
-@@ -206,1 +206,3 @@
--         return VK_SUCCESS;
+@@ -203,6 +203,8 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
+       }
+       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
+          mtx_unlock(&queue->sync_lock);
 +         /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
 +         radv_ps5_queue_reap_bos(queue);
-+         return VK_SUCCESS;
-diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:42:56.720153167 +0000
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:43:01.710256735 +0000
-@@ -87,6 +87,7 @@
+          return VK_SUCCESS;
+       }
+       const uint64_t now = os_time_get_nano();
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index f28a495..0d08972 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -87,6 +87,7 @@ radv_ps5_queue_create(void)
     queue->marker = (volatile uint32_t *)queue->marker_memory.cpu;
     *queue->marker = 0;
     radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
@@ -173,7 +181,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
     simple_mtx_init(&queue->submit_lock, mtx_plain);
     mtx_init(&queue->sync_lock, mtx_plain);
     cnd_init(&queue->sync_cond);
-@@ -100,6 +101,115 @@
+@@ -100,6 +101,115 @@ radv_ps5_queue_get(void)
     call_once(&radv_ps5_queue_once, radv_ps5_queue_create);
     return radv_ps5_queue_instance;
  }
@@ -289,7 +297,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
  
  uint64_t
  radv_ps5_queue_poll(struct radv_ps5_queue *queue)
-@@ -176,7 +285,7 @@
+@@ -176,7 +286,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
           last = completed;
           progress_at = now;
        } else if (now - progress_at > RADV_PS5_STALL_NS) {
@@ -298,12 +306,18 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
           fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %u s\n", seq,
                   completed, (unsigned)(RADV_PS5_STALL_NS / 1000000000));
           return false;
-@@ -568,1 +677,3 @@
+@@ -564,7 +674,9 @@ radv_ps5_ctx_wait_idle(struct radeon_winsys_ctx *rctx, enum amd_ip_type ip_type,
+    (void)ip_type;
+    (void)ring_index;
+    struct radv_ps5_queue *const queue = ((struct radv_ps5_ctx *)rctx)->ws->queue;
 -   return radv_ps5_queue_wait_seq(queue, p_atomic_read(&queue->submitted_seq), OS_TIMEOUT_INFINITE);
 +   const bool idle = radv_ps5_queue_wait_seq(queue, p_atomic_read(&queue->submitted_seq), OS_TIMEOUT_INFINITE);
 +   radv_ps5_queue_reap_bos(queue);
 +   return idle;
-@@ -584,9 +695,14 @@
+ }
+ 
+ static int
+@@ -584,9 +696,14 @@ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
  {
     struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
     simple_mtx_lock(&queue->submit_lock);
@@ -319,7 +333,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
     simple_mtx_lock(&radv_ps5_devices_lock);
     for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
        if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
-@@ -677,6 +793,9 @@
+@@ -677,6 +794,9 @@ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uin
     ws->debug_flags = debug_flags;
     ws->perftest_flags = perftest_flags;
     ws->queue = queue;
@@ -329,10 +343,11 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
  #if defined(__PROSPERO__) && PS5WL_PF
     radv_ps5_pf_init_queue(queue);
  #endif
-diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-10 00:42:56.720153167 +0000
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-10 00:43:01.711256756 +0000
-@@ -56,6 +56,13 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 742b951..181d44d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -56,6 +56,13 @@ struct radv_ps5_queue {
     /* Written under submit_lock (submitted) or atomically (completed). */
     uint64_t submitted_seq;
     uint64_t completed_seq;
@@ -346,7 +361,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/p
  
     /* The tessellation factor ring AGC holds, and whether it holds RADV's
      * off-chip parameter (submit_lock). */
-@@ -70,8 +77,9 @@
+@@ -70,8 +77,9 @@ struct radv_ps5_queue {
  
  /* The process's queue, created by the first winsys; NULL if it cannot be. */
  struct radv_ps5_queue *radv_ps5_queue_get(void);
@@ -358,7 +373,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/p
  void radv_ps5_queue_retire(struct radv_ps5_queue *queue);
  
  /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
-@@ -107,6 +115,7 @@
+@@ -107,6 +115,7 @@ radv_ps5_winsys(struct radeon_winsys *base)
  struct radv_ps5_bo {
     struct radeon_winsys_bo base;
     struct radv_ps5_winsys *ws;
@@ -366,17 +381,18 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/p
     struct radv_ps5_memory memory;
     enum radeon_bo_flag flags;
     struct radeon_bo_metadata metadata;
-@@ -126,6 +135,9 @@
-    unsigned direct_refs;
-    bool (*direct_release)(uint64_t);
-    struct radv_ps5_bo *direct_next;
+@@ -119,6 +128,10 @@ struct radv_ps5_bo {
+    /* Host memory the application owns (buffer_from_ptr), which the buffer
+     * does not free. */
+    bool imported;
++
 +   uint64_t retire_seq;
 +   struct radv_ps5_bo *retire_next;
 +   bool retire_sparse;
  };
  
  static inline struct radv_ps5_bo *
-@@ -189,6 +201,12 @@
+@@ -182,6 +195,12 @@ uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
  /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
   * clock); false on timeout. */
  bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);

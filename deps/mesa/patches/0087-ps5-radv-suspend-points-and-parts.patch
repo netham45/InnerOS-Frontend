@@ -41,6 +41,7 @@ GPU stopped; the stall record carries the part counts. The beacon's gpuq line ga
 backlog= counters. The submissions window's suspend_ms counts the suspend points of both callers.
 ---
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 7b63aae..7fefffa 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 @@ -6,6 +6,7 @@
@@ -63,7 +64,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  
  static bool
  radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
-@@ -753,6 +755,7 @@
+@@ -753,6 +755,7 @@ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
        if (oldest->seq > completed)
           break;
        radv_ps5_memory_free(&oldest->dedicated);
@@ -71,7 +72,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        queue->in_flight_first = (queue->in_flight_first + 1) % RADV_PS5_MAX_IN_FLIGHT;
        queue->in_flight_count--;
     }
-@@ -785,14 +788,37 @@
+@@ -785,14 +788,37 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq,
        *retry = true;
        return NULL;
     }
@@ -110,7 +111,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        return (uint32_t *)claim->dedicated.cpu;
     }
  
-@@ -828,8 +854,9 @@
+@@ -828,8 +854,9 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq,
      * record; rebuild it in place at the end of the list. */
     struct radv_ps5_in_flight *const slot =
        &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
@@ -121,7 +122,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     queue->ring_head = end;
     return (uint32_t *)queue->ring.cpu + start;
  }
-@@ -954,6 +981,64 @@
+@@ -954,6 +981,64 @@ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
     radv_ps5_submit_window.window_start = now;
  }
  
@@ -186,7 +187,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  static VkResult
  radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
                     const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
-@@ -1097,41 +1182,30 @@
+@@ -1097,41 +1182,30 @@ retry:
        }
     }
  
@@ -240,7 +241,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
                         (pf_first = atomic_load_explicit(&pf_head, memory_order_relaxed)) + pf_parts -
                         atomic_load_explicit(&pf_tail, memory_order_acquire) <= RADV_PS5_PF_SLOTS;
     if (pf_gpu)
-@@ -1225,15 +1299,22 @@
+@@ -1225,15 +1299,22 @@ retry:
     __atomic_store_n(&stall->sparse_seen, __atomic_load_n(&ctx->ws->sparse_seen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_store_n(&stall->words, (const uint32_t *)words, __ATOMIC_RELAXED);
     __atomic_store_n(&stall->count, count, __ATOMIC_RELAXED);
@@ -264,7 +265,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     const bool keep_lock = parts > ARRAY_SIZE(local_starts);
     const uint32_t *part_starts = util_dynarray_begin(starts);
     if (!keep_lock) {
-@@ -1258,18 +1339,22 @@
+@@ -1258,18 +1339,22 @@ retry:
     if (!keep_lock)
        simple_mtx_unlock(&queue->submit_lock);
     radv_ps5_queue_agc_begin(queue, ticket);
@@ -297,7 +298,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     radv_ps5_queue_agc_end(queue, ticket);
     if (keep_lock)
        simple_mtx_unlock(&queue->submit_lock);
-@@ -1283,7 +1368,7 @@
+@@ -1283,7 +1368,7 @@ retry:
     }
  #endif
     if (submitted != 0) {
@@ -307,9 +308,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     }
     ctx->queue_used[submit->ip_type][submit->queue_index] = true;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+index 274e940..5a84ab8 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
-@@ -100,6 +100,9 @@
+@@ -100,6 +100,9 @@ struct ps5m_gq_stat {
     uint64_t agc_n, agc_fail, agc_rc, agc_us_max; /* sceAgcDriverSubmitDcb: calls, nonzero results, last nonzero result, slowest */
     uint64_t kick_n, kick_coalesced, kick_us_max; /* sceAgcSuspendPoint made by the kick thread, submissions that shared one, slowest */
     uint64_t occ[5]; /* GPU queue depth (submitted - completed) at each ps5wl_radv_queue_state call: 0, 1-3, 4-15, 16-255, 256+ */
@@ -320,9 +322,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h b/src/amd/vulkan/winsy
  extern struct ps5m_gq_stat ps5m_gq;
  
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
+index 7cd67e2..88d0db0 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
-@@ -44,8 +44,9 @@
+@@ -44,8 +44,9 @@ bool radv_ps5_pf_sample_contains(uint64_t ns);
  struct radv_ps5_pf_span radv_ps5_pf_begin(uint64_t tsc, uint64_t now, bool comp);
  bool radv_ps5_pf_is_comp(const struct radv_device *device);
  void radv_ps5_pf_init_queue(struct radv_ps5_queue *queue);
@@ -334,9 +337,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h b/src/amd/vulkan/winsys/ps5
  static inline void
  radv_ps5_pf_emit(struct radv_ps5_pf_span span, uint32_t kind, uint64_t t0, uint64_t t1,
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 4f9fdfe..073c104 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -1441,11 +1441,42 @@
+@@ -1053,11 +1053,42 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
   * thread's. */
  static uint64_t radv_ps5_submit_ns[3];
  
@@ -380,7 +384,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
  static mtx_t radv_ps5_kick_lock;
  static cnd_t radv_ps5_kick_wanted;
  static bool radv_ps5_kick_pending;
-@@ -1482,9 +1513,8 @@
+@@ -1094,9 +1125,8 @@ radv_ps5_kick_body(void *unused)
  #endif
        mtx_unlock(&radv_ps5_kick_lock);
        const uint64_t started = os_time_get_nano();
@@ -391,7 +395,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
        ps5m_add(&ps5m_gq.kick_n, 1);
        ps5m_max(&ps5m_gq.kick_us_max, (stopped - started) / 1000);
  #if defined(__PROSPERO__) && PS5WL_PF
-@@ -1517,17 +1547,17 @@
+@@ -1129,17 +1159,17 @@ radv_ps5_kick_start(void)
        thrd_detach(thread);
  }
  
@@ -414,7 +418,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
  #endif
     const uint64_t started = os_time_get_nano();
     radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
-@@ -1557,6 +1587,13 @@
+@@ -1169,6 +1199,13 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
  #endif
        return result;
     }
@@ -428,7 +432,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
     mtx_lock(&radv_ps5_kick_lock);
  #if defined(__PROSPERO__) && PS5WL_PF
-@@ -1583,20 +1620,34 @@
+@@ -1195,19 +1232,33 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
     return 0;
  }
  
@@ -456,18 +460,17 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +#else
 +   return radv_ps5_submit_words(words, count, false);
 +#endif
- }
++}
 +
 +#if defined(__PROSPERO__) && PS5WL_PF
 +int
 +radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span, uint64_t id, unsigned part, bool kick)
 +{
 +   return radv_ps5_submit_words(words, count, span, id, part, kick);
-+}
+ }
  #endif
  
- void
-@@ -2008,6 +2059,26 @@
+@@ -1606,6 +1657,26 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
     return 0;
  }
  
@@ -495,9 +498,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
  radv_ps5_submit_times(uint64_t times[3])
  {
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 70cd4e9..60ecc96 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -182,6 +182,20 @@
+@@ -157,6 +157,20 @@ void radv_ps5_cpu_flush(const void *address, size_t bytes);
   * marker once they have run; the host model writes it at once. */
  int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value);
  
@@ -518,111 +522,9 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/wins
  /* The nanoseconds radv_ps5_submit spent since the last call, in the cache
   * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
   * submit lock held, as radv_ps5_submit is). */
-diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -140,6 +140,11 @@
-    }
-    radv_ps5_stall_emit(&env, "radv/ps5: stall submission seq=%" PRIu64 " words=%p count=%u %s", oldest_seq, (const void *)words, count,
-                        in_ring ? "ring" : "dedicated");
-+   /* Where the submission's AGC calls are: a part not yet issued, or a suspend point that does not return (it sleeps until the GPU has
-+    * reached the one before it), means the CPU side is waiting for the GPU, not the other way round. backlog is the words in flight. */
-+   radv_ps5_stall_emit(&env, "radv/ps5: stall agc parts=%u issued=%u sp_age_ms=%" PRIu64 " backlog_words=%" PRIu64,
-+                       __atomic_load_n(&entry->parts, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED),
-+                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000), __atomic_load_n(&queue->in_flight_words, __ATOMIC_RELAXED));
-    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
-     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
-    radv_ps5_stall_emit(&env,
-@@ -190,8 +195,11 @@
-                                     .user = &out,
-                                     .sleep_us = radv_ps5_stall_sleep,
-                                     .progress = radv_ps5_stall_progress_token};
--   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64, oldest_seq,
--                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq));
-+   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64
-+                       " parts=%u/%u sp_age_ms=%" PRIu64, oldest_seq,
-+                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq),
-+                       __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts, __ATOMIC_RELAXED),
-+                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000));
-    radv_ps5_stall_recheck(&env, words, count);
- }
- 
-@@ -1238,12 +1246,17 @@
-    ps5m_add(&ps5m_gq.occ[depth == 0 ? 0 : depth < 4 ? 1 : depth < 16 ? 2 : depth < 256 ? 3 : 4], 1);
-    snprintf(out, size, "gpuq sub=%" PRIu64 " done=%" PRIu64 " infl=%" PRIu64 " oldest_ms=%" PRIu64 " ring_head=%u defer=%u/%" PRIu64
-             " agc=%" PRIu64 "/%" PRIu64 "/0x%" PRIx64 "/%" PRIu64 " kick=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " lost=%d"
--            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
-+            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
-+            " sp=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " parts=%" PRIu64 "/%" PRIu64 "/%" PRIu64
-+            " backlog=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
-             submitted, completed, depth, oldest_ms, ring_head, defer_count, defer_bytes >> 20,
-             ps5m_load(&ps5m_gq.agc_n), ps5m_load(&ps5m_gq.agc_fail), ps5m_load(&ps5m_gq.agc_rc), ps5m_load(&ps5m_gq.agc_us_max),
-             ps5m_load(&ps5m_gq.kick_n), ps5m_load(&ps5m_gq.kick_coalesced), ps5m_load(&ps5m_gq.kick_us_max), lost,
-             ps5m_load(&ps5m_gq.occ[0]), ps5m_load(&ps5m_gq.occ[1]), ps5m_load(&ps5m_gq.occ[2]), ps5m_load(&ps5m_gq.occ[3]),
--            ps5m_load(&ps5m_gq.occ[4]));
-+            ps5m_load(&ps5m_gq.occ[4]),
-+            ps5m_load(&ps5m_gq.sp_n), ps5m_load(&ps5m_gq.sp_fail), ps5m_load(&ps5m_gq.sp_us_max),
-+            ps5m_load(&ps5m_gq.split_n), ps5m_load(&ps5m_gq.parts_n), ps5m_load(&ps5m_gq.oversize_n),
-+            ps5m_load(&ps5m_gq.backlog_waits), ps5m_load(&ps5m_gq.backlog_us_sum), ps5m_load(&ps5m_gq.backlog_us_max));
-    return 1;
- }
- 
-diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -25,8 +25,8 @@
- /* The ring the submissions' words are copied into (a PM4 INDIRECT_BUFFER into
-  * title memory faulted the GPU, PS5_Vulkan B8). A submission's words go to the
-  * GPU as one AGC submission, or several in order when they are too many for
-- * one (radv_ps5_cs.c). The ring is large enough for most; a larger one gets a
-- * buffer of its own. */
-+ * one or for the system to wait for (radv_ps5_cs.c, radv_ps5_suspend.h). The
-+ * ring is large enough for most; a larger one gets a buffer of its own. */
- #define RADV_PS5_RING_BYTES (UINT64_C(16) << 20)
- #define RADV_PS5_RING_WORDS ((uint32_t)(RADV_PS5_RING_BYTES / 4))
- #define RADV_PS5_MAX_IN_FLIGHT 4096
-@@ -36,6 +36,8 @@
-    /* Words [start, end) of the ring, or a buffer of its own. */
-    uint32_t start;
-    uint32_t end;
-+   /* Every word the submission carries (the ring range's size, or the dedicated buffer's). */
-+   uint32_t words;
-    struct radv_ps5_memory dedicated;
- };
- #ifdef __PROSPERO__
-@@ -48,6 +50,9 @@
-    /* The submission's words in the ring (or its dedicated buffer, which dies when the GPU completes it) and their count. */
-    const uint32_t *words;
-    uint32_t count;
-+   /* The AGC submissions the words go to, and how many of them AGC has taken (the rest are waiting for a suspend
-+    * point or for the graphics ring). */
-+   uint32_t parts, parts_issued;
- };
- #endif
- 
-@@ -64,6 +69,8 @@
-    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
-    uint32_t in_flight_first;
-    uint32_t in_flight_count;
-+   /* The words of in_flight, to keep the work waiting behind the last suspend point short (radv_ps5_suspend.h). */
-+   uint64_t in_flight_words;
- #ifdef __PROSPERO__
-    struct radv_ps5_stall_record stall[RADV_PS5_MAX_IN_FLIGHT];
- #endif
-@@ -315,7 +322,10 @@
-  * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
- __attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
- /* GQ1: "gpuq sub= done= infl= oldest_ms= ring_head= defer=count/MiB agc=n/fail/last_rc/us_max kick=n/coalesced/us_max lost=0|1
-- * occ=d0/d1-3/d4-15/d16-255/d256+" (one line; occ counts this function's calls by queue depth). */
-+ * occ=d0/d1-3/d4-15/d16-255/d256+ sp=n/fail/us_max parts=split_submissions/parts/oversize_units backlog=waits/us_sum/us_max" (one line;
-+ * occ counts this function's calls by queue depth; sp: the suspend points made between the parts of a submission, parts: submissions
-+ * of more than one AGC submission, those AGC submissions, units larger than RADV_PS5_SUSPEND_PART_DW; backlog: claims that waited
-+ * for the GPU, RADV_PS5_BACKLOG_MAX_DW). */
- __attribute__((visibility("default"))) int ps5wl_radv_queue_state(char *out, size_t size);
- 
- void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
 new file mode 100644
+index 0000000..7a427bc
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
 @@ -0,0 +1,150 @@
@@ -776,3 +678,108 @@ new file mode 100644
 +}
 +
 +#endif /* RADV_PS5_SUSPEND_H */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index baad91b..880941e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -140,6 +140,11 @@ radv_ps5_stall_dump_submission(struct radv_ps5_queue *queue, uint64_t oldest_seq
+    }
+    radv_ps5_stall_emit(&env, "radv/ps5: stall submission seq=%" PRIu64 " words=%p count=%u %s", oldest_seq, (const void *)words, count,
+                        in_ring ? "ring" : "dedicated");
++   /* Where the submission's AGC calls are: a part not yet issued, or a suspend point that does not return (it sleeps until the GPU has
++    * reached the one before it), means the CPU side is waiting for the GPU, not the other way round. backlog is the words in flight. */
++   radv_ps5_stall_emit(&env, "radv/ps5: stall agc parts=%u issued=%u sp_age_ms=%" PRIu64 " backlog_words=%" PRIu64,
++                       __atomic_load_n(&entry->parts, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED),
++                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000), __atomic_load_n(&queue->in_flight_words, __ATOMIC_RELAXED));
+    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
+     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
+    radv_ps5_stall_emit(&env,
+@@ -190,8 +195,11 @@ radv_ps5_stall_recheck_submission(struct radv_ps5_queue *queue, uint64_t oldest_
+                                     .user = &out,
+                                     .sleep_us = radv_ps5_stall_sleep,
+                                     .progress = radv_ps5_stall_progress_token};
+-   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64, oldest_seq,
+-                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq));
++   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64
++                       " parts=%u/%u sp_age_ms=%" PRIu64, oldest_seq,
++                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq),
++                       __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts, __ATOMIC_RELAXED),
++                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000));
+    radv_ps5_stall_recheck(&env, words, count);
+ }
+ 
+@@ -1185,12 +1193,17 @@ ps5wl_radv_queue_state(char *out, size_t size)
+    ps5m_add(&ps5m_gq.occ[depth == 0 ? 0 : depth < 4 ? 1 : depth < 16 ? 2 : depth < 256 ? 3 : 4], 1);
+    snprintf(out, size, "gpuq sub=%" PRIu64 " done=%" PRIu64 " infl=%" PRIu64 " oldest_ms=%" PRIu64 " ring_head=%u defer=%u/%" PRIu64
+             " agc=%" PRIu64 "/%" PRIu64 "/0x%" PRIx64 "/%" PRIu64 " kick=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " lost=%d"
+-            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
++            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
++            " sp=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " parts=%" PRIu64 "/%" PRIu64 "/%" PRIu64
++            " backlog=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+             submitted, completed, depth, oldest_ms, ring_head, defer_count, defer_bytes >> 20,
+             ps5m_load(&ps5m_gq.agc_n), ps5m_load(&ps5m_gq.agc_fail), ps5m_load(&ps5m_gq.agc_rc), ps5m_load(&ps5m_gq.agc_us_max),
+             ps5m_load(&ps5m_gq.kick_n), ps5m_load(&ps5m_gq.kick_coalesced), ps5m_load(&ps5m_gq.kick_us_max), lost,
+             ps5m_load(&ps5m_gq.occ[0]), ps5m_load(&ps5m_gq.occ[1]), ps5m_load(&ps5m_gq.occ[2]), ps5m_load(&ps5m_gq.occ[3]),
+-            ps5m_load(&ps5m_gq.occ[4]));
++            ps5m_load(&ps5m_gq.occ[4]),
++            ps5m_load(&ps5m_gq.sp_n), ps5m_load(&ps5m_gq.sp_fail), ps5m_load(&ps5m_gq.sp_us_max),
++            ps5m_load(&ps5m_gq.split_n), ps5m_load(&ps5m_gq.parts_n), ps5m_load(&ps5m_gq.oversize_n),
++            ps5m_load(&ps5m_gq.backlog_waits), ps5m_load(&ps5m_gq.backlog_us_sum), ps5m_load(&ps5m_gq.backlog_us_max));
+    return 1;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 8af7f73..8ccb323 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -24,8 +24,8 @@
+ /* The ring the submissions' words are copied into (a PM4 INDIRECT_BUFFER into
+  * title memory faulted the GPU, PS5_Vulkan B8). A submission's words go to the
+  * GPU as one AGC submission, or several in order when they are too many for
+- * one (radv_ps5_cs.c). The ring is large enough for most; a larger one gets a
+- * buffer of its own. */
++ * one or for the system to wait for (radv_ps5_cs.c, radv_ps5_suspend.h). The
++ * ring is large enough for most; a larger one gets a buffer of its own. */
+ #define RADV_PS5_RING_BYTES (UINT64_C(16) << 20)
+ #define RADV_PS5_RING_WORDS ((uint32_t)(RADV_PS5_RING_BYTES / 4))
+ #define RADV_PS5_MAX_IN_FLIGHT 4096
+@@ -35,6 +35,8 @@ struct radv_ps5_in_flight {
+    /* Words [start, end) of the ring, or a buffer of its own. */
+    uint32_t start;
+    uint32_t end;
++   /* Every word the submission carries (the ring range's size, or the dedicated buffer's). */
++   uint32_t words;
+    struct radv_ps5_memory dedicated;
+ };
+ #ifdef __PROSPERO__
+@@ -47,6 +49,9 @@ struct radv_ps5_stall_record {
+    /* The submission's words in the ring (or its dedicated buffer, which dies when the GPU completes it) and their count. */
+    const uint32_t *words;
+    uint32_t count;
++   /* The AGC submissions the words go to, and how many of them AGC has taken (the rest are waiting for a suspend
++    * point or for the graphics ring). */
++   uint32_t parts, parts_issued;
+ };
+ #endif
+ 
+@@ -63,6 +68,8 @@ struct radv_ps5_queue {
+    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
+    uint32_t in_flight_first;
+    uint32_t in_flight_count;
++   /* The words of in_flight, to keep the work waiting behind the last suspend point short (radv_ps5_suspend.h). */
++   uint64_t in_flight_words;
+ #ifdef __PROSPERO__
+    struct radv_ps5_stall_record stall[RADV_PS5_MAX_IN_FLIGHT];
+ #endif
+@@ -304,7 +311,10 @@ __attribute__((visibility("default"))) int ps5wl_radv_sce_state(char *out, size_
+  * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
+ __attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
+ /* GQ1: "gpuq sub= done= infl= oldest_ms= ring_head= defer=count/MiB agc=n/fail/last_rc/us_max kick=n/coalesced/us_max lost=0|1
+- * occ=d0/d1-3/d4-15/d16-255/d256+" (one line; occ counts this function's calls by queue depth). */
++ * occ=d0/d1-3/d4-15/d16-255/d256+ sp=n/fail/us_max parts=split_submissions/parts/oversize_units backlog=waits/us_sum/us_max" (one line;
++ * occ counts this function's calls by queue depth; sp: the suspend points made between the parts of a submission, parts: submissions
++ * of more than one AGC submission, those AGC submissions, units larger than RADV_PS5_SUSPEND_PART_DW; backlog: claims that waited
++ * for the GPU, RADV_PS5_BACKLOG_MAX_DW). */
+ __attribute__((visibility("default"))) int ps5wl_radv_queue_state(char *out, size_t size);
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);

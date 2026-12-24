@@ -1,6 +1,8 @@
 From: ps5wl contributors
 Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
 
+diff --git a/server/render_context.c b/server/render_context.c
+index b44b5b5..9246873 100644
 --- a/server/render_context.c
 +++ b/server/render_context.c
 @@ -11,6 +11,7 @@
@@ -11,7 +13,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  
  void
  render_context_update_timeline(struct render_context *ctx,
-@@ -103,22 +104,35 @@
+@@ -103,22 +104,35 @@ render_context_dispatch_create_resource(struct render_context *ctx,
                                          UNUSED const int *fds,
                                          UNUSED int fd_count)
  {
@@ -57,7 +59,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     return ok;
  }
  
-@@ -252,6 +266,7 @@
+@@ -252,6 +266,7 @@ render_context_fini(struct render_context *ctx)
  {
     /* destroy the context first to join its sync threads and ring threads */
     render_state_destroy_context(ctx->ctx_id);
@@ -65,7 +67,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  
     if (ctx->shmem_ptr)
        munmap(ctx->shmem_ptr, ctx->shmem_size);
-@@ -287,6 +302,7 @@
+@@ -287,6 +302,7 @@ render_context_set_thread_name(uint32_t ctx_id, UNUSED const char *ctx_name)
  #pragma GCC diagnostic pop
  
     u_thread_setname(thread_name);
@@ -73,9 +75,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  }
  
  static const char *ctx_name_expansions[] = {
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
+index 72240dc..e99e3b3 100644
 --- a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
-@@ -692,7 +692,7 @@
+@@ -692,7 +692,7 @@ static void (*const vn_dispatch_table[331])(struct vn_dispatch_context *ctx, VkC
      [VK_COMMAND_TYPE_vkCopyMemoryToImageMESA_EXT] = vn_dispatch_vkCopyMemoryToImageMESA,
  };
  
@@ -84,7 +88,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  {
      VkCommandTypeEXT cmd_type;
      VkCommandFlagsEXT cmd_flags;
-@@ -709,6 +709,7 @@
+@@ -709,6 +709,7 @@ static inline void vn_dispatch_command(struct vn_dispatch_context *ctx)
  
      if (vn_cs_decoder_get_fatal(ctx->decoder))
          vn_dispatch_debug_log(ctx, "%s resulted in CS error", vn_dispatch_command_name(cmd_type));
@@ -92,6 +96,8 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  }
  
  #endif /* VN_PROTOCOL_RENDERER_DISPATCHES_H */
+diff --git a/src/venus/vkr_allocator.c b/src/venus/vkr_allocator.c
+index ed25083..6bb1ccf 100644
 --- a/src/venus/vkr_allocator.c
 +++ b/src/venus/vkr_allocator.c
 @@ -22,6 +22,8 @@
@@ -103,7 +109,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  #include "vkr_allocator.h"
  
  #include <errno.h>
-@@ -141,7 +143,7 @@
+@@ -141,7 +143,7 @@ vkr_allocator_allocate_memory(struct virgl_resource *res)
     };
  
     VkDeviceMemory mem_handle;
@@ -112,9 +118,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
        close(fd);
        return NULL;
     }
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index e309d76..7e19a6b 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -259,7 +259,7 @@
+@@ -259,7 +259,7 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
  {
     assert(!vkr_context_get_resource(ctx, res_id));
  
@@ -123,7 +131,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     if (mmap_ptr == MAP_FAILED)
        return false;
  
-@@ -280,11 +280,11 @@
+@@ -280,11 +280,11 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
  {
     assert(!vkr_context_get_resource(ctx, res_id));
  
@@ -137,6 +145,8 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     if (mmap_ptr == MAP_FAILED) {
        close(fd);
        return false;
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index c72c5cc..a1fd13e 100644
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
 @@ -7,6 +7,7 @@
@@ -147,9 +157,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  
  /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
   * the guest driver encodes an uninitialized value).  In practice, the largest
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index e70538f..153be20 100644
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
-@@ -319,7 +319,7 @@
+@@ -326,7 +326,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
  
     /* only wait if on workder thread to prepare for vk obj cleanup */
     if (ctx->on_worker_thread) {
@@ -158,9 +170,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
        if (result != VK_SUCCESS)
           vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
     }
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index bd92ff4..4c7d60b 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -87,7 +87,7 @@
+@@ -87,7 +87,7 @@ vkr_udmabuf_get_fd_info_from_allocation_info(struct vkr_physical_device *physica
        .flags = UDMABUF_FLAGS_CLOEXEC,
        .size = size,
     };
@@ -169,7 +183,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     if (udmabuf_fd < 0) {
        vkr_log("ioctl UDMABUF_CREATE failed (%s)", strerror(errno));
        goto fail;
-@@ -453,8 +453,8 @@
+@@ -453,8 +453,8 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
        .memoryTypeBits = 0,
     };
     vn_replace_vkGetMemoryResourcePropertiesMESA_args_handle(args);
@@ -180,7 +194,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     if (args->ret != VK_SUCCESS)
        return;
  
-@@ -586,7 +586,7 @@
+@@ -586,7 +586,7 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
           .memory = mem->base.handle.device_memory,
           .handleType = handle_type,
        };
@@ -189,9 +203,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
        if (ret != VK_SUCCESS) {
           vkr_log("mem fd export failed (vk ret %d)", ret);
           return false;
+diff --git a/src/venus/vkr_device_object.py b/src/venus/vkr_device_object.py
+index 27a98d0..1ce0a71 100644
 --- a/src/venus/vkr_device_object.py
 +++ b/src/venus/vkr_device_object.py
-@@ -18,8 +18,7 @@
+@@ -18,8 +18,7 @@ vkr_{create_func_name}_create_driver_handle(
  
     /* handles in args are replaced */
     vn_replace_{create_cmd}_args_handle(args);
@@ -201,7 +217,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     return args->ret;
  }}
  '''
-@@ -308,6 +307,14 @@
+@@ -309,6 +308,14 @@ def apply_variant(json_obj, json_variant):
          tmp_obj[key] = val
      return tmp_obj
  
@@ -216,7 +232,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  def simple_object_generator(json_obj):
      '''Generate functions for a simple object.
  
-@@ -331,7 +338,7 @@
+@@ -332,7 +339,7 @@ def simple_object_generator(json_obj):
      '''
      contents = ''
  
@@ -225,7 +241,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
      contents += SIMPLE_OBJECT_CREATE_TEMPL.format(**json_obj)
      contents += SIMPLE_OBJECT_CREATE_AND_ADD_TEMPL.format(**json_obj)
  
-@@ -340,7 +347,7 @@
+@@ -341,7 +348,7 @@ def simple_object_generator(json_obj):
  
      for json_variant in json_obj['variants']:
          tmp_obj = apply_variant(json_obj, json_variant)
@@ -234,10 +250,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
          contents += SIMPLE_OBJECT_CREATE_TEMPL.format(**tmp_obj)
          contents += SIMPLE_OBJECT_CREATE_AND_ADD_TEMPL.format(**tmp_obj)
  
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 61b94be..0001f63 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
-@@ -90,8 +90,8 @@
-    if (!sync)
+@@ -91,7 +91,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
        return false;
  
     mtx_lock(&queue->vk_mutex);
@@ -246,8 +263,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     mtx_unlock(&queue->vk_mutex);
  
     if (result == VK_ERROR_DEVICE_LOST) {
-@@ -375,9 +375,9 @@
- 
+@@ -376,8 +376,8 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueSubmit_args_handle(args);
  
     mtx_lock(&queue->vk_mutex);
@@ -258,8 +274,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     mtx_unlock(&queue->vk_mutex);
  }
  
-@@ -391,9 +391,9 @@
- 
+@@ -392,8 +392,8 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueBindSparse_args_handle(args);
  
     mtx_lock(&queue->vk_mutex);
@@ -270,8 +285,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     mtx_unlock(&queue->vk_mutex);
  }
  
-@@ -416,9 +416,9 @@
- 
+@@ -417,8 +417,8 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueSubmit2_args_handle(args);
  
     mtx_lock(&queue->vk_mutex);
@@ -282,7 +296,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     mtx_unlock(&queue->vk_mutex);
  }
  
-@@ -466,8 +466,9 @@
+@@ -466,8 +466,9 @@ vkr_dispatch_vkWaitForFences(UNUSED struct vn_dispatch_context *dispatch,
     struct vn_device_proc_table *vk = &dev->proc_table;
  
     vn_replace_vkWaitForFences_args_handle(args);
@@ -294,7 +308,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  }
  
  static void
-@@ -529,7 +530,7 @@
+@@ -529,7 +530,7 @@ vkr_dispatch_vkWaitSemaphores(UNUSED struct vn_dispatch_context *dispatch,
     struct vn_device_proc_table *vk = &dev->proc_table;
  
     vn_replace_vkWaitSemaphores_args_handle(args);
@@ -303,9 +317,11 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  }
  
  static void
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index c4944e6..3e752ad 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -206,10 +206,8 @@
+@@ -206,10 +206,8 @@ vkr_ring_relax(uint32_t *iter)
  }
  
  static bool
@@ -318,7 +334,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  {
     struct vkr_cs_decoder *dec = &ring->decoder;
     if (vkr_cs_decoder_get_fatal(dec)) {
-@@ -220,7 +218,8 @@
+@@ -220,7 +218,8 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
     vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
  
     while (vkr_cs_decoder_has_command(dec)) {
@@ -328,7 +344,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
        if (vkr_cs_decoder_get_fatal(dec)) {
           vkr_log("ring_submit_cmd: vn_dispatch_command failed");
  
-@@ -231,6 +230,12 @@
+@@ -231,6 +230,12 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
        /* update the ring head intra-cs to optimize ring space */
        const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
        vkr_ring_store_head(ring, cur_ring_head);
@@ -341,7 +357,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
        vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
     }
  
-@@ -257,12 +262,19 @@
+@@ -257,12 +262,19 @@ vkr_ring_thread(void *arg)
  #endif
     }
  
@@ -362,14 +378,16 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
           ring->pending_notify = false;
           vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           wait = ring->buffer.cur == vkr_ring_load_tail(ring);
-@@ -277,4 +289,6 @@
+@@ -276,6 +288,8 @@ vkr_ring_thread(void *arg)
+          mtx_lock(&ring->mutex);
           if (ring->started && !ring->pending_notify)
              cnd_wait(&ring->cond, &ring->mutex);
 +         if (ring->pending_notify)
 +            notify_tick = ring->notify_tick;
           vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           mtx_unlock(&ring->mutex);
-@@ -295,17 +309,42 @@
+ 
+@@ -295,13 +309,38 @@ vkr_ring_thread(void *arg)
              break;
           }
  
@@ -410,13 +428,7 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
  
           last_submit = vkr_ring_now();
           relax_iter = 0;
-       } else {
-          /* Get the active wait_ring seqno first to ensure ordering. */
-          uint32_t wait_ring_seqno = 0;
-          if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
-@@ -322,10 +361,14 @@
-             }
-          }
+@@ -324,8 +363,12 @@ vkr_ring_thread(void *arg)
  
           vkr_ring_relax(&relax_iter);
        }
@@ -429,18 +441,19 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     if (ret < 0) {
        vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
        vkr_context_on_ring_fatal(ctx);
-@@ -369,6 +412,7 @@
+@@ -369,6 +412,7 @@ vkr_ring_notify(struct vkr_ring *ring)
  {
     mtx_lock(&ring->mutex);
     ring->pending_notify = true;
 +   ring->notify_tick = venus_tick();
     cnd_signal(&ring->cond);
     mtx_unlock(&ring->mutex);
- }
  
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index cd70c14..18cf09f 100644
 --- a/src/venus/vkr_ring.h
 +++ b/src/venus/vkr_ring.h
-@@ -94,6 +94,8 @@
+@@ -94,6 +94,8 @@ struct vkr_ring {
     void *cmd;
  
     mtx_t mutex;
@@ -449,9 +462,12 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
     cnd_t cond;
     thrd_t thread;
     bool prio_valid;
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 85c0294..4fdb005 100644
 --- a/src/venus/vkr_transport.c
 +++ b/src/venus/vkr_transport.c
-@@ -80,7 +80,14 @@
+@@ -79,11 +79,18 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
+          break;
        }
  
 +      struct venus_metrics *m = venus_ring_metrics;
@@ -467,3 +483,6 @@ Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
              break;
        }
 +      if (m) m->nested += nested_count;
+ 
+       if (vkr_context_get_fatal(ctx))
+          break;

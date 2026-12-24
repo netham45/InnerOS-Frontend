@@ -1,0 +1,278 @@
+/* SPDX-License-Identifier: MIT */
+/* Patch 0198 host test: a Zink resource's memory is the guest storage the GPU server hands over (ps5wl_storage_take), and a size probe
+ * (ps5wl_storage_probe) reports what such an import needs and allocates nothing. This program is the "server": it exports both functions, as
+ * gpud does, and drives Zink (on lavapipe) through OpenGL ES on a surfaceless EGL display.
+ *   1. probe: a 300x200 RGBA8 texture is created while a probe runs: the probe is answered once (whole 4 KiB+ pages, a power-of-two alignment
+ *      at least the host-import alignment), the texture gets no memory (GL_OUT_OF_MEMORY), and a texture created afterwards is normal;
+ *   2. take: the same shape is created on storage the program allocated: it is consumed once, the texture renders (a clear through an FBO),
+ *      and the pixels are in the program's storage, where the server (and the guest behind it) sees them;
+ *   3. storage too small for the resource fails the texture, it is never written;
+ *   4. a texture created with nothing handed over takes neither;
+ *   5. a texture on storage, first used as a storage image (a compute shader's imageStore), still writes the storage: Zink does not
+ *      replace its backing object (which would hold the texture twice, the guest's pages unused);
+ *   6. Zink's cache of freed buffers keeps at most 64 MiB: 256 MiB of buffers deleted gives the memory back.
+ *
+ * Build and run against a Linux build of the patched tree with Zink and lavapipe (BUILD: -Dgallium-drivers=zink -Dvulkan-drivers=swrast -Degl=enabled
+ * -Dgles2=enabled -Dplatforms= -Db_ndebug=true; with assertions Zink's software path trips upstream's driconf table), e.g. on kvmhost:
+ *   gcc -std=gnu11 -O1 -g -Wall -Werror -rdynamic -I MESA/include deps/mesa/tests/zink-guest-storage.c -o zink-guest-storage \
+ *       -L BUILD/src/egl -L BUILD/src/mesa/glapi/es2api -lEGL -lGLESv2
+ *   LD_LIBRARY_PATH=BUILD/src/egl:BUILD/src/mesa/glapi/es2api:BUILD/src/gallium/targets/dri GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1 \
+ *       VK_DRIVER_FILES=BUILD/src/gallium/targets/lavapipe/lvp_devenv_icd.x86_64.json ./zink-guest-storage
+ */
+#define EGL_EGLEXT_PROTOTYPES
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl31.h>
+#include <malloc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures, checks;
+#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
+
+/* ---- the server's side (gpu-server/include/ps5wl_gpu_guest.h): one-shot, per thread ---- */
+static _Thread_local int probe_running, probe_calls, take_calls;
+static _Thread_local uint64_t probe_bytes, probe_alignment;
+static _Thread_local void *storage;
+static _Thread_local uint64_t storage_bytes;
+
+__attribute__((visibility("default"))) int
+ps5wl_storage_probe(uint64_t required_bytes, uint64_t alignment)
+{
+   probe_calls++;
+   if (!probe_running)
+      return 0;
+   probe_running = 0;
+   probe_bytes = required_bytes;
+   probe_alignment = alignment;
+   return 1;
+}
+
+__attribute__((visibility("default"))) int
+ps5wl_storage_take(void **va, uint64_t *bytes)
+{
+   take_calls++;
+   if (!storage)
+      return 0;
+   *va = storage;
+   *bytes = storage_bytes;
+   storage = NULL;
+   return 1;
+}
+
+static GLuint
+texture(int width, int height)
+{
+   GLuint tex;
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+   return tex;
+}
+
+/* Renders a clear into the texture and waits for it; GL_FRAMEBUFFER_COMPLETE or the GL error. */
+static GLenum
+clear(GLuint tex, float r, float g, float b, float a)
+{
+   GLuint fb;
+   glGenFramebuffers(1, &fb);
+   glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+   const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+   if (status == GL_FRAMEBUFFER_COMPLETE) {
+      glClearColor(r, g, b, a);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glFinish();
+   }
+   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   glDeleteFramebuffers(1, &fb);
+   return status;
+}
+
+/* Writes red into every pixel of the texture with a compute shader's imageStore and waits for it; false: the shader did not build. */
+static int
+store_red(GLuint tex, int width, int height)
+{
+   static const char *const source = "#version 310 es\n"
+                                      "layout(local_size_x = 8, local_size_y = 8) in;\n"
+                                      "layout(rgba8, binding = 0) writeonly uniform highp image2D image;\n"
+                                      "void main() { imageStore(image, ivec2(gl_GlobalInvocationID.xy), vec4(1.0, 0.0, 0.0, 1.0)); }\n";
+   const GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+   glShaderSource(shader, 1, &source, NULL);
+   glCompileShader(shader);
+   const GLuint program = glCreateProgram();
+   glAttachShader(program, shader);
+   glLinkProgram(program);
+   GLint linked = 0;
+   glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   if (linked) {
+      glUseProgram(program);
+      glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+      glDispatchCompute((GLuint)(width + 7) / 8, (GLuint)(height + 7) / 8, 1);
+      glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      glFinish();
+      glUseProgram(0);
+   }
+   glDeleteProgram(program);
+   glDeleteShader(shader);
+   return linked;
+}
+
+/* The process's resident bytes. */
+static uint64_t
+resident_bytes(void)
+{
+   unsigned long pages = 0, resident = 0;
+   FILE *const f = fopen("/proc/self/statm", "r");
+   if (f) {
+      if (fscanf(f, "%lu %lu", &pages, &resident) != 2)
+         resident = 0;
+      fclose(f);
+   }
+   return (uint64_t)resident * 4096;
+}
+
+static uint64_t
+count_pixel(const uint8_t *bytes, uint64_t size, const uint8_t pixel[4])
+{
+   uint64_t n = 0;
+   for (uint64_t i = 0; i + 4 <= size; i += 4)
+      n += !memcmp(bytes + i, pixel, 4);
+   return n;
+}
+
+int
+main(void)
+{
+   /* Every allocation of 1 MiB or more is its own mapping, given back to the system when freed (part 6 reads resident memory). */
+   mallopt(M_MMAP_THRESHOLD, 1 << 20);
+   EGLDisplay dpy = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+   EGLint major, minor;
+   if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &major, &minor)) {
+      printf("FAIL: no surfaceless EGL display\n");
+      return 1;
+   }
+   const EGLint config_attribs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+   EGLConfig config;
+   EGLint configs = 0;
+   eglChooseConfig(dpy, config_attribs, &config, 1, &configs);
+   eglBindAPI(EGL_OPENGL_ES_API);
+   const EGLint context_attribs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
+   EGLContext ctx = eglCreateContext(dpy, configs ? config : EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, context_attribs);
+   if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
+      printf("FAIL: no GLES 3.1 context\n");
+      return 1;
+   }
+   printf("renderer: %s\n", (const char *)glGetString(GL_RENDERER));
+   CHECK(strstr((const char *)glGetString(GL_RENDERER), "zink") != NULL);
+   while (glGetError() != GL_NO_ERROR)
+      ;
+
+   const int width = 300, height = 200;
+   const uint64_t pixels_bytes = (uint64_t)width * height * 4;
+
+   /* 1. the probe */
+   probe_running = 1;
+   probe_calls = take_calls = 0;
+   GLuint probed = texture(width, height);
+   CHECK(glGetError() == GL_OUT_OF_MEMORY);              /* nothing was allocated for it */
+   CHECK(!probe_running && probe_calls == 1 && take_calls == 1);
+   CHECK(probe_bytes >= pixels_bytes && probe_bytes % 4096 == 0);
+   CHECK(probe_alignment >= 4096 && !(probe_alignment & (probe_alignment - 1)) && probe_alignment < probe_bytes);
+   printf("probe: %ux%u RGBA8 needs %llu bytes aligned to %llu\n", width, height, (unsigned long long)probe_bytes,
+          (unsigned long long)probe_alignment);
+   glDeleteTextures(1, &probed);
+   GLuint after = texture(width, height);                   /* the probe was one-shot */
+   CHECK(glGetError() == GL_NO_ERROR);
+   CHECK(clear(after, 1, 0, 0, 1) == GL_FRAMEBUFFER_COMPLETE);
+   glDeleteTextures(1, &after);
+
+   /* 2. the take: the texture is the program's storage */
+   uint8_t *const guest = aligned_alloc(probe_alignment, probe_bytes);
+   memset(guest, 0x5a, probe_bytes);
+   storage = guest;
+   storage_bytes = probe_bytes;
+   probe_calls = take_calls = 0;
+   GLuint taken = texture(width, height);
+   CHECK(glGetError() == GL_NO_ERROR);
+   CHECK(storage == NULL && take_calls == 1 && probe_calls == 0);     /* consumed, and no probe for an import */
+   CHECK(clear(taken, 0.0f, 1.0f, 0.0f, 1.0f) == GL_FRAMEBUFFER_COMPLETE);
+   CHECK(glGetError() == GL_NO_ERROR);
+   const uint8_t green[4] = {0, 255, 0, 255};
+   const uint64_t green_pixels = count_pixel(guest, probe_bytes, green);
+   printf("take: %llu of %d pixels green in the storage\n", (unsigned long long)green_pixels, width * height);
+   CHECK(green_pixels == (uint64_t)width * height);
+   glDeleteTextures(1, &taken);
+   glFinish();
+
+   /* 3. storage too small for the resource */
+   uint8_t *const small = aligned_alloc(probe_alignment, probe_alignment);
+   memset(small, 0x5a, probe_alignment);
+   storage = small;
+   storage_bytes = probe_alignment;
+   GLuint refused = texture(width, height);
+   CHECK(glGetError() == GL_OUT_OF_MEMORY);
+   CHECK(storage == NULL);
+   CHECK(count_pixel(small, probe_alignment, (const uint8_t[4]){0x5a, 0x5a, 0x5a, 0x5a}) == probe_alignment / 4);
+   glDeleteTextures(1, &refused);
+
+   /* 4. nothing handed over: an ordinary texture */
+   probe_calls = take_calls = 0;
+   GLuint plain = texture(width, height);
+   CHECK(glGetError() == GL_NO_ERROR && take_calls == 1 && probe_calls == 1);
+   CHECK(clear(plain, 0, 0, 1, 1) == GL_FRAMEBUFFER_COMPLETE);
+   CHECK(count_pixel(guest, probe_bytes, green) == green_pixels);        /* the old storage is not reused */
+   glDeleteTextures(1, &plain);
+
+   /* 5. a texture on storage, first used as a storage image */
+   uint8_t *const image_storage = aligned_alloc(probe_alignment, probe_bytes);
+   memset(image_storage, 0x5a, probe_bytes);
+   storage = image_storage;
+   storage_bytes = probe_bytes;
+   take_calls = 0;
+   GLuint stored = texture(width, height);
+   CHECK(glGetError() == GL_NO_ERROR && storage == NULL && take_calls == 1);
+   CHECK(clear(stored, 0.0f, 1.0f, 0.0f, 1.0f) == GL_FRAMEBUFFER_COMPLETE);
+   CHECK(store_red(stored, width, height));
+   CHECK(glGetError() == GL_NO_ERROR);
+   const uint8_t red[4] = {255, 0, 0, 255};
+   const uint64_t red_pixels = count_pixel(image_storage, probe_bytes, red);
+   printf("storage image: %llu of %d pixels red in the storage\n", (unsigned long long)red_pixels, width * height);
+   CHECK(red_pixels == (uint64_t)width * height);
+   glDeleteTextures(1, &stored);
+   glFinish();
+
+   /* 6. 256 MiB of buffers, deleted */
+   enum { BUFFERS = 32, BUFFER_BYTES = 8 << 20 };
+   uint8_t *const data = calloc(1, BUFFER_BYTES);
+   GLuint buffers[BUFFERS];
+   const uint64_t before = resident_bytes();
+   glGenBuffers(BUFFERS, buffers);
+   for (int i = 0; i < BUFFERS; i++) {
+      glBindBuffer(GL_ARRAY_BUFFER, buffers[i]);
+      glBufferData(GL_ARRAY_BUFFER, BUFFER_BYTES, data, GL_DYNAMIC_DRAW);
+   }
+   glFinish();
+   const uint64_t holding = resident_bytes();
+   glBindBuffer(GL_ARRAY_BUFFER, 0);
+   glDeleteBuffers(BUFFERS, buffers);
+   glFinish();
+   glFinish();
+   const uint64_t after_delete = resident_bytes();
+   free(data);
+   printf("buffers: %llu MiB resident with 256 MiB of buffers, %llu MiB once deleted (%llu MiB before)\n",
+          (unsigned long long)(holding >> 20), (unsigned long long)(after_delete >> 20), (unsigned long long)(before >> 20));
+   CHECK(holding >= before + (192u << 20));                               /* the buffers were really resident */
+   CHECK(after_delete <= before + (80u << 20));                           /* at most 64 MiB cached, and some slack */
+
+   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+   eglDestroyContext(dpy, ctx);
+   eglTerminate(dpy);
+   free(guest);
+   free(small);
+   free(image_storage);
+   printf("zink guest storage: %d checks, %d failed\n", checks, failures);
+   return failures != 0;
+}

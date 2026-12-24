@@ -69,7 +69,8 @@ def run(exe):
             exporter.s.close()  # virgl refs keep their own renderer-owned FD
             check('virgl import survives exporter disconnect', virgl_b.alive())
             virgl_b.send(wire.RES_UNREF, [resource])
-            check('last virgl unref permits fresh import', virgl_a.do_import(resource, 4096, fd) == 0)
+            # each connection has its own thread: b's round trip makes its unref land before a's import
+            check('last virgl unref permits fresh import', virgl_b.alive() and virgl_a.do_import(resource, 4096, fd) == 0)
             check('all expected semantic errors preserve connection', virgl_a.alive())
             virgl_a.send(wire.RES_UNREF, [resource])
         finally:

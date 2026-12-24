@@ -110,7 +110,6 @@ static atomic_int ledger_test_mode, ledger_boot_ready, ledger_host_records, ledg
 static struct timespec ledger_boot_at;
 static int probe_during_boot, log_during_boot, journal_during_boot;
 static atomic_int host_stall_reads[2], host_stall_disabled, host_stall_enabled;
-static unsigned high_capacity_gib;
 static int force_high_fail;
 static int64_t last_donor_search_start;
 static int donor_high_selected, donor_fallback_selected;
@@ -258,12 +257,13 @@ static int64_t next_phys = 0x100000000LL;
 static int allocated_extents, mapped_views;
 static int alloc_fail, alloc_ceiling, alloc_calls, failed_allocs, pre_donate_releases;
 static int window_reservations, donated_runs;
+static int64_t fake_allocated_bytes;   /* what the fake allocator handed out: no longer free */
 int32_t sceKernelAllocateDirectMemory(int64_t s, int64_t e, size_t len, size_t align, int type, int64_t *phys) {
 	(void)e;
 	last_donor_search_start = s;
 	alloc_calls++;
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
-	if (align != (1ull << 30) || len != (1ull << 30)) return -1;
+	if (align != (2ull << 20) || !len || len > (1ull << 30) || (len & ((2ull << 20) - 1))) return -1;
 #else
 	(void)align;
 #endif
@@ -274,10 +274,10 @@ int32_t sceKernelAllocateDirectMemory(int64_t s, int64_t e, size_t len, size_t a
 	}
 	if (next_phys < s)
 		next_phys = s;
-	*phys = next_phys; next_phys += (int64_t)len; allocated_extents++; note("sce_alloc");
+	*phys = next_phys; next_phys += (int64_t)len; allocated_extents++; fake_allocated_bytes += (int64_t)len; note("sce_alloc");
 	return 0;
 }
-int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) { (void)start; (void)len; if (failed_allocs && !donated_runs) pre_donate_releases++; allocated_extents--; note("sce_release"); return 0; }
+int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) { (void)start; if (failed_allocs && !donated_runs) pre_donate_releases++; allocated_extents--; fake_allocated_bytes -= (int64_t)len; note("sce_release"); return 0; }
 int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags, int64_t phys, size_t align) {
 	(void)prot; (void)phys;
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
@@ -307,13 +307,29 @@ int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags
 	mapped_views++;
 	return *address ? 0 : -1;
 }
-int64_t sceKernelGetDirectMemorySize(void) { return 12ll << 30; }
+/* What the title's flexible memory gives the heap (alloc_site.c ps5wl_host_heap_flexible_bytes): 768 MiB leaves the heap's direct part 256 MiB, and the host's share
+ * of the direct pool 544 MiB. */
+#define FAKE_FLEXIBLE_MIB 768u
+#define HOST_SHARE_MIB (PS5WL_HOST_FIXED_MIB + PS5WL_HOST_HEAP_MIB - FAKE_FLEXIBLE_MIB)
+static uint64_t fake_flexible_bytes = (uint64_t)FAKE_FLEXIBLE_MIB << 20;
+uint64_t ps5wl_host_heap_flexible_bytes(void) { return fake_flexible_bytes; }
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB >= 1024 && PS5WL_DONATE_EXTENT_MIB == 1024
+/* The whole-GiB DMAP build donates the pool less the host's share (runtime.h): a pool of the build's size plus that share donates exactly the build's size. */
+static int64_t fake_pool_bytes = ((int64_t)PS5WL_DONATE_MIB + HOST_SHARE_MIB) << 20;
+#else
+static int64_t fake_pool_bytes = 12ll << 30;
+#endif
+int64_t sceKernelGetDirectMemorySize(void) { return fake_pool_bytes; }
+/* The host already holds [0, fake_free_start) of the pool; the rest less what the fake allocator handed out is one free run. */
+static int64_t fake_free_start;
 int32_t sceKernelAvailableDirectMemorySize(int64_t s, int64_t e, size_t align, int64_t *start, size_t *avail) {
-	(void)align;
-	*start = s;
-	*avail = (size_t)((e - s) - (int64_t)allocated_extents * (16ll << 20));
-	if (high_capacity_gib && s >= (4ll << 30) && *avail > ((size_t)high_capacity_gib << 30))
-		*avail = (size_t)high_capacity_gib << 30;
+	int64_t at = s > fake_free_start ? s : fake_free_start;
+	if (align)
+		at = (at + (int64_t)align - 1) & ~((int64_t)align - 1);
+	if (at >= e || e - at - fake_allocated_bytes <= 0)
+		return -1;
+	*start = at;
+	*avail = (size_t)(e - at - fake_allocated_bytes);
 	return 0;
 }
 int32_t sceKernelMunmap(void *address, size_t len) { (void)len; free(address); mapped_views--; return 0; }
@@ -339,13 +355,25 @@ static atomic_bool pid1_exited;
  * before entering the guest. The real RAMMAP worker is tested separately. */
 static int fake_rammap_arm_rc, rammap_begin_calls, rammap_arm_calls;
 static int bridge_add_rc;
-static int dumb_begin_calls;
-/* 2D scanout windows: bound with the donation table after the RAMMAP preflight starts, before BOOT. */
+static int dumb_begin_calls, fake_dumb_rc, stacks_calls, fake_stacks_rc, fake_heap_rc;
+static uint64_t held_heap_bytes;
+/* The host's fixed parts, taken right after the donation (gpud's thread stacks, the process heap's direct budget). */
+int ps5wl_gpud_reserve_stacks(void) {
+	stacks_calls++;
+	CHECK(donated_runs && core_state != LKL_STATE_RUNNING, "gpud's thread stacks are reserved after the donation, before BOOT");
+	return fake_stacks_rc;
+}
+int ps5wl_host_heap_hold(uint64_t bytes) {
+	held_heap_bytes = bytes;
+	CHECK(donated_runs && core_state != LKL_STATE_RUNNING, "the heap's direct budget is held after the donation, before BOOT");
+	return fake_heap_rc;
+}
+/* gpud's guest-page mapping backend: bound with the donation table after every donation, before BOOT, with or without virgl. */
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes) {
 	dumb_begin_calls++;
 	CHECK(d && d->n && d->donated && guest_ram_bytes && guest_ram_bytes <= d->total &&
-			core_state != LKL_STATE_RUNNING, "2D window adapter bound with the donated extents before BOOT");
-	return 0;
+			core_state != LKL_STATE_RUNNING, "guest-page mapping backend bound with the donated extents before BOOT");
+	return fake_dumb_rc;
 }
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes) {
 	rammap_begin_calls++;
@@ -1080,7 +1108,6 @@ static __attribute__((unused)) unsigned recipe_mib(unsigned donated_mib) {
 static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; fake_fw_table = 0xffff800000012340ULL; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
 	next_phys = 0x100000000LL;
-	high_capacity_gib = 0;
 	force_high_fail = 0;
 	last_donor_search_start = 0;
 	donor_high_selected = donor_fallback_selected = 0;
@@ -1126,6 +1153,11 @@ static void reset(void) {
 	atomic_store(&boot_log_ready, false);
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
+	dumb_begin_calls = fake_dumb_rc = stacks_calls = fake_stacks_rc = fake_heap_rc = 0;
+	held_heap_bytes = 0;
+	fake_flexible_bytes = (uint64_t)FAKE_FLEXIBLE_MIB << 20;
+	fake_free_start = 0;
+	fake_allocated_bytes = 0;
 	bridge_add_rc = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
 	atomic_store(&pid1_exited, false);
@@ -1262,16 +1294,72 @@ int main(void) {
 	setenv("PS5WL_SND_DIR", pulse_dir, 1);
 	setenv("PS5WL_WL_DIR", dir, 1);
 	reset();
-	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_radv_vram_mib() == 6144,
-		"default RADV override remains 6144");
-	for (unsigned gib = PS5WL_GUEST_RAM_MIN_GIB; gib <= PS5WL_GUEST_RAM_MAX_GIB; gib++)
-		CHECK(recipe_mib(gib * 1024) >= 1024, "the boot recipe accepts every donation the VRAM setting can derive");
+	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0, "default runtime settings load");
+	for (unsigned mib = PS5WL_GUEST_RAM_MIN_GIB * 1024; mib <= ps5wl_donation_mib(UINT64_C(12280922112), UINT64_C(12280922112), 0); mib += 2)
+		CHECK(recipe_mib(mib) >= 1024, "the boot recipe accepts every donation up to the console's pool");
+	/* The guest gets the console's free 11712 MiB pool less the host's 544 MiB share: 11168 MiB (the built-in 5120 does not count); the heap holds what is then
+	 * free beyond the compositor and the slack. */
+	fake_pool_bytes = INT64_C(12280922112);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == 0, "default desktop starts");
-	/* The guest follows the VRAM setting: a 12 GiB pool less the default 4096 MiB of VRAM and the host reserve is 7 whole GiB (the built-in 5 does not count). */
-	CHECK(donated_bytes == (7168ull << 20) && boot_ram_mib_seen == recipe_mib(7168) &&
-		ps5wl_donated_mib == 7168 && ps5wl_boot_mib == recipe_mib(7168) &&
-		donated_flags == LKL_RAM_F_DMAP && donated_runs == 7, "default desktop BOOT/donation capture");
+	CHECK(donated_bytes == (11168ull << 20) && boot_ram_mib_seen == recipe_mib(11168) &&
+		ps5wl_donated_mib == 11168 && ps5wl_boot_mib == recipe_mib(11168) &&
+		donated_flags == LKL_RAM_F_DMAP && donated_runs == 11 && last_donor_search_start == 0,
+		"default desktop BOOT/donation capture: the whole pool but the host's share, searched over the whole pool");
+	CHECK(dumb_begin_calls == 1 && rammap_begin_calls == 0, "the guest-page mapping backend is bound before BOOT without virgl too");
+	CHECK(stacks_calls == 1 && held_heap_bytes == ((11712ull - 11168 - PS5WL_HOST_COMPOSITOR_MIB - PS5WL_HOST_SLACK_MIB) << 20) &&
+		held_heap_bytes >= (256ull << 20), "the stacks and the heap's budget (what is then free) are reserved before BOOT");
+	ps5wl_session_destroy(s);
+	/* Flexible memory gives the heap only 256 MiB: its direct part is 1024 - 256 = 768 MiB, the host's share 1056 MiB and the donation 10656 MiB. */
+	reset();
+	fake_pool_bytes = INT64_C(12280922112);
+	fake_flexible_bytes = 256ull << 20;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == 0 && donated_bytes == (10656ull << 20) &&
+		held_heap_bytes == ((11712ull - 10656 - PS5WL_HOST_COMPOSITOR_MIB - PS5WL_HOST_SLACK_MIB) << 20) && held_heap_bytes >= (768ull << 20),
+		"the heap's direct part is what flexible memory cannot give of the heap's total, and the guest gets the rest");
+	ps5wl_session_destroy(s);
+	/* The host already holds 1536 MiB at the bottom of the pool: the donation is sized from what is free (10176 MiB less the host's share: 9632 MiB) and placed
+	 * in the largest free run, which starts at 1536 MiB. */
+	reset();
+	fake_pool_bytes = INT64_C(12280922112);
+	fake_free_start = 1536ll << 20;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == 0 && donated_bytes == (9632ull << 20) && donated_runs == 10 && last_donor_search_start == (1536ll << 20),
+		"the donation is sized from the free pool and placed in its largest run");
+	ps5wl_session_destroy(s);
+	/* Refusals before BOOT reach the session result with a reason. */
+	reset();
+	fake_pool_bytes = INT64_C(12280922112);
+	fake_stacks_rc = -ENOMEM;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -ENOMEM && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&
+		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU server's threads"), "unreserved thread stacks refuse BOOT with a reason");
+	ps5wl_session_destroy(s);
+	reset();
+	fake_pool_bytes = INT64_C(12280922112);
+	fake_heap_rc = -ENOMEM;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -ENOMEM && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&
+		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU server's heap"), "an unheld heap budget refuses BOOT with a reason");
+	ps5wl_session_destroy(s);
+	/* A refused mapping backend refuses BOOT: no guest GPU memory could be mapped. */
+	reset();
+	fake_pool_bytes = INT64_C(12280922112);
+	fake_dumb_rc = -ENOMEM;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -ENOMEM && dumb_begin_calls == 1 && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&
+		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU could not be given access"),
+		"a refused guest-page mapping backend refuses BOOT with a reason and releases the donation");
+	ps5wl_session_destroy(s);
+	/* One MiB less than the host's share plus two GiB: the session refuses to start, nothing is allocated. */
+	reset();
+	fake_pool_bytes = ((int64_t)HOST_SHARE_MIB << 20) + (2ll << 30) - (1ll << 20);
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) < 0 && alloc_calls == 0 && strstr(trace, "BOOT") == NULL &&
+		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "Not enough free console memory"),
+		"a pool that cannot leave the host its share refuses BOOT, with the reason for the launcher");
+	fake_pool_bytes = ((int64_t)PS5WL_DONATE_MIB + HOST_SHARE_MIB) << 20;
 	ps5wl_session_destroy(s);
 	unsetenv("PS5WL_GPU_DIR");
 	unsetenv("PS5WL_SND_DIR");
@@ -1280,19 +1368,19 @@ int main(void) {
 	CHECK(snprintf(config, sizeof(config), "%s/session.conf", dir) < (int)sizeof(config), "config fixture path");
 	FILE *fp = fopen(config, "w");
 	if (!fp) return 2;
-	fprintf(fp, "ram.donate_mib=3072\nram.boot_slack_mib=128\nram.adaptive=0\nvram.mib=2048\nsock.dir=%s\n", dir);
+	fprintf(fp, "sock.dir=%s\n", dir);
 	if (fclose(fp)) return 2;
 	setenv("PS5WL_SESSION_CONFIG", config, 1);
-	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_radv_vram_mib() == 3072,
+	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && !strcmp(ps5wl_runtime.socket_dir, dir),
 		"read runtime overrides before startup");
 	reset();
 	atomic_store(&ledger_test_mode, 1);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_diag_start(loop) == 0 && ps5wl_session_start(s) == 0, "runtime desktop starts");
-	const unsigned runtime_boot_mib = recipe_mib(3072);
-	CHECK(donated_bytes == (3072ull << 20) && boot_ram_mib_seen == runtime_boot_mib &&
-		ps5wl_donated_mib == 3072 && ps5wl_boot_mib == runtime_boot_mib &&
-		donated_flags == LKL_RAM_F_DMAP && donated_runs == 3, "runtime BOOT/donation capture");
+	const unsigned runtime_boot_mib = recipe_mib(5120);
+	CHECK(donated_bytes == (5120ull << 20) && boot_ram_mib_seen == runtime_boot_mib &&
+		ps5wl_donated_mib == 5120 && ps5wl_boot_mib == runtime_boot_mib &&
+		donated_flags == LKL_RAM_F_DMAP && donated_runs == 5, "runtime BOOT/donation capture");
 	ps5wl_session_log_booted();
 	CHECK(ops->guest_state(ops->ctx) == PS5WL_GUEST_RUNNING, "live PID 1 keeps the guest running");
 	/* Exercise the regular diagnostics worker before setting the exit flag.
@@ -1321,7 +1409,7 @@ int main(void) {
 	bridge_add_rc = -EIO;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == -EIO && core_state == LKL_STATE_HALTED &&
-		ps5wl_boot_mib == runtime_boot_mib && ps5wl_donated_mib == 3072,
+		ps5wl_boot_mib == runtime_boot_mib && ps5wl_donated_mib == 5120,
 		"an accepted BOOT still reports actual memory when the bridge fails and startup rolls back");
 	CHECK(!ps5wl_boot_errno && !ps5wl_boot_error[0], "a BRIDGE failure is not a BOOT failure");
 	ps5wl_session_destroy(s);
@@ -1511,15 +1599,15 @@ int main(void) {
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(s != NULL && ps5wl_session_start(s) == 0, "8 GiB adaptive DMAP guest starts");
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "8 GiB DMAP guest starts");
 	CHECK(donated_bytes == (8192ull << 20) && donated_runs == 8 &&
 			allocated_extents == 8 && mapped_views == 0 &&
 			boot_ram_mib_seen == recipe_mib(8192) && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0 && alloc_calls == 8 &&
 			failed_allocs == 0, "DONATE 8192 MiB, BOOT the recipe's RAM; eight mapped whole-GiB extents");
-	CHECK(donor_high_selected == 1 && donor_fallback_selected == 0 &&
-			last_donor_search_start == (4ll << 30),
-			"adaptive donor prefers the high direct-memory range");
+	CHECK(donor_high_selected == 0 && donor_fallback_selected == 1 &&
+			last_donor_search_start == 0,
+			"the pool-sized donation searches the whole pool");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
@@ -1527,49 +1615,26 @@ int main(void) {
 			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
 			"eight-GiB Quit returns every physical run before release");
 	ps5wl_session_destroy(s);
-	/* A request must not downshift to the two available high GiB
-	 * when all eight whole GiB are still available in the original pool. */
-	reset();
-	high_capacity_gib = 2;
-	next_phys = 0x40000000LL;
-	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(s != NULL && ps5wl_session_start(s) == 0, "adaptive fallback donor starts");
-	CHECK(donor_fallback_selected == 1 && donor_high_selected == 0 &&
-			last_donor_search_start == 0 && donated_bytes == (8192ull << 20),
-			"adaptive fallback uses the full pool instead of prematurely downshifting");
-	ps5wl_session_quit(s, false);
-	run_until_done(loop, 3000);
-	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 12288
-	/* Adaptive 12 GiB target: the console can allocate only eleven contiguous
-	 * whole GiB; the failed first attempt must release all eleven before
-	 * retrying, and only the final eleven reach RAM_DONATE/BOOT. */
+	/* The pool has room for twelve GiB beside the host's share, but only eleven GiB can be allocated: the session refuses to start, releases all eleven and
+	 * never tries a smaller donation. */
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
-#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
 	alloc_ceiling = 11;
-#endif
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(s != NULL && ps5wl_session_start(s) == 0, "12 GiB target DMAP guest starts");
-#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
-	CHECK(donated_bytes == (11264ull << 20) && donated_runs == 11 &&
-			allocated_extents == 11 && mapped_views == 0 &&
-			boot_ram_mib_seen == recipe_mib(11264) && donated_flags == LKL_RAM_F_DMAP &&
-			window_reservations == 0 && alloc_calls == 23 &&
-			failed_allocs == 1 && pre_donate_releases == 11,
-			"failed 12th GiB releases eleven BEFORE retry; DONATE eleven contiguous GiB, BOOT the recipe's RAM");
-#else
+	CHECK(s != NULL && ps5wl_session_start(s) < 0 && strstr(trace, "BOOT") == NULL &&
+			alloc_calls == 12 && failed_allocs == 1 && pre_donate_releases == 11 &&
+			allocated_extents == 0 && donated_runs == 0 && ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "Could not reserve 12288 MiB"),
+			"a failed 12th GiB releases the eleven and refuses BOOT with a reason, no smaller retry");
+	ps5wl_session_destroy(s);
+	reset();
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "12 GiB DMAP guest starts");
 	CHECK(donated_bytes == (12288ull << 20) && donated_runs == 12 &&
 			allocated_extents == 12 && mapped_views == 0 &&
 			boot_ram_mib_seen == recipe_mib(12288) && donated_flags == LKL_RAM_F_DMAP &&
-			window_reservations == 0,
+			window_reservations == 0 && last_donor_search_start == 0,
 			"twelve aligned contiguous GiB donate, BOOT the recipe's RAM");
-#endif
-#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
-	CHECK(donor_fallback_selected == 1 && donor_high_selected == 0 &&
-			last_donor_search_start == 0,
-			"adaptive 12 GiB target falls back before downshifting to an available high 8 GiB");
-#endif
 	/* The production-size session starts its 30 s read-only input probe before
 	 * journal and Xorg followers; BOOT by itself does not start the follower. */
 	ps5wl_session_log_booted();

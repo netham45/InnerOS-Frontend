@@ -108,7 +108,6 @@ int main(void)
 
     assert(vkr_ring_stop(ring));
     vkr_cs_encoder_fini(&ring->encoder);
-    vkr_cs_decoder_fini(&ring->decoder);
     vkr_ring_destroy(ring);
     venus_profile_stop();
     return 0;

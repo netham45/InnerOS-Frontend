@@ -20,6 +20,34 @@ extern "C" {
 #include "ps5wl_bigheap.h"
 #include "ps5wl_slab.h"
 void *__real_malloc(size_t);          /* glibc's malloc behind the wrap: what the SDK's operator new hands out (slab_cxx_sdk.cpp) */
+void *__real_memalign(size_t, size_t);
+void __real_free(void *);
+}
+#include <sys/mman.h>
+
+/* The slab's spans and the router's page heap here: glibc for the spans, an mmap page heap for the rest (the console uses its page heaps for both). */
+static void *span_alloc(size_t bytes) { return __real_memalign(bytes, bytes); }
+static const struct ps5wl_slab_spans spans = { span_alloc, __real_free };
+static int pg_reserve(size_t len, void **base)
+{
+	char *raw = (char *)mmap(NULL, len + PS5WL_BIGHEAP_UNIT, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (raw == MAP_FAILED) return -1;
+	*base = (void *)(((uintptr_t)raw + PS5WL_BIGHEAP_UNIT - 1) & ~(uintptr_t)(PS5WL_BIGHEAP_UNIT - 1));
+	return 0;
+}
+static int pg_commit(void *at, size_t len, uint64_t *cookie)
+{
+	*cookie = 0;
+	return mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at ? 0 : -1;
+}
+static int pg_decommit(void *at, size_t len, uint64_t)
+{
+	return mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == at ? 0 : -1;
+}
+static const struct ps5wl_bigheap_backend pages = { pg_reserve, pg_commit, pg_decommit };
+extern "C" void ps5wl_heap_route_start(void)
+{
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &pages, 256ull << 20, 256ull << 20);
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
@@ -159,12 +187,12 @@ static void sc_threads(void)
 	ps5wl_slab_stats(&st);
 	fprintf(stderr, "threads: %llu allocs, %llu frees\n", (unsigned long long)st.alloc_n, (unsigned long long)st.free_n);
 	CHECK(st.alloc_n - st.free_n == 2 && st.alloc_n > 1000000);   /* the two vectors of this function (the threads, the hand-over slots) are still alive */
-	CHECK(st.double_frees == 0 && st.fallback_sdk == 0);
+	CHECK(st.double_frees == 0 && st.fallback_span == 0);
 }
 
 int main(int argc, char **argv)
 {
-	CHECK(ps5wl_slab_init(256ull << 20));
+	CHECK(ps5wl_slab_init(256ull << 20, &spans));
 	const char *only = argc > 1 ? argv[1] : nullptr;
 	struct { const char *name; void (*fn)(); } scenarios[] = {
 		{"forms", sc_forms}, {"mixed", sc_mixed}, {"containers", sc_containers}, {"threads", sc_threads},

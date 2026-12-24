@@ -7,7 +7,7 @@ has to be submitted") while the GPU was idle (cp_stat=0, rb0_rptr still, gpuq do
 renderer, KWin among them, queued behind the lock (virgl_lock waiting=2, the guest's presented frames 805 -> 66 per 15 s, vgpu fences live=13 oldest_ms=15350), and the user closed the app from the
 console's menu.  radv_ps5_sync_wait_many (vkWaitSemaphores, vkWaitForFences) had no bound and no release: it waits on the thread that holds the renderer lock, inside a vrend GL call.
 Now a wait that has lasted 20 ms (the longest ordinary wait of a 15 s window is 8 ms: it never gets here) lets go of the lock through gpud's ps5wl_gpud_renderer_wait_begin / _end, the pair
-the balloon wait uses (Mesa 0136 / vrend 0172: released where vrend allows it, kept and counted where not), with no lock of RADV's held at either end, and takes it back, in the lock's
+(vrend 0172: released where vrend allows it, kept and counted where not), with no lock of RADV's held at either end, and takes it back, in the lock's
 FIFO, before the wait returns.  A GPU wait up to the pause is in slices so that it can let go between them.  A wait of 2 s says what it waits for on stderr ("radv/ps5: a wait on N
 sync(s) has lasted ...: a signal has not been submitted | every signal is submitted ...; gpud's renderer lock is let go | kept"): the next log names the reason of the wait.
 Host check: deps/mesa/tests/radv-sync-wait-lock.py runs the real wait function over gpud's real fair lock and release logic: a signal submitted under the renderer lock (the case that
@@ -15,6 +15,8 @@ deadlocked: A times out, 600 ms, B and C stand still) completes, B and C run 212
 refused release keeps the old behaviour, hooks run with the sync lock not held; six mutants killed.  Console only, untested on the console.  winsys/ps5 is denied by cache_id.py:
 the RADV cache id does not change.
 ---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+index 87adc02..2106c8a 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
 @@ -4,6 +4,7 @@
@@ -25,7 +27,7 @@ the RADV cache id does not change.
  #include "radv_ps5_winsys.h"
  #include "ps5_syncfd.h"
  #include <errno.h>
-@@ -179,6 +180,11 @@
+@@ -179,6 +180,11 @@ radv_ps5_sync_ready(struct radv_ps5_queue *queue, const struct radv_ps5_sync *sy
     return sync->seq == 0 || radv_ps5_queue_poll(queue) >= sync->seq;
  }
  
@@ -37,7 +39,7 @@ the RADV cache id does not change.
  static VkResult
  radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
                          enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
-@@ -186,7 +192,9 @@
+@@ -186,7 +192,9 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
     (void)device;
     struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
     const bool any = flags & VK_SYNC_WAIT_ANY;
@@ -47,7 +49,7 @@ the RADV cache id does not change.
     mtx_lock(&queue->sync_lock);
     for (;;) {
        uint32_t ready = 0;
-@@ -205,6 +213,7 @@
+@@ -205,6 +213,7 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
        }
        if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
           mtx_unlock(&queue->sync_lock);
@@ -55,7 +57,7 @@ the RADV cache id does not change.
           /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
           radv_ps5_queue_reap_bos(queue);
           return VK_SUCCESS;
-@@ -212,15 +221,44 @@
+@@ -212,15 +221,44 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
        const uint64_t now = os_time_get_nano();
        if (now >= abs_timeout_ns) {
           mtx_unlock(&queue->sync_lock);
@@ -103,6 +105,9 @@ the RADV cache id does not change.
           }
           mtx_lock(&queue->sync_lock);
           continue;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_wait_pause.h b/src/amd/vulkan/winsys/ps5/radv_ps5_wait_pause.h
+new file mode 100644
+index 0000000..3c78639
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_wait_pause.h
 @@ -0,0 +1,72 @@
@@ -120,7 +125,7 @@ the RADV cache id does not change.
 +#include <stdint.h>
 +
 +/* A wait of RADV on a sync or on the queue that outlasts RADV_PS5_WAIT_PAUSE_NS lets go of gpud's renderer lock for the rest of the wait (ps5wl_gpud_renderer_wait_begin /
-+ * _end, the pair the balloon wait uses: Mesa 0136, vrend 0172) and takes it back before the thread goes on with the GL call it is in.
++ * _end, gpud's vtest.c and vrend) and takes it back before the thread goes on with the GL call it is in.
 + *
 + * Why: Zink waits for its own batches (vkWaitSemaphores, vkWaitForFences, a queue idle) on the thread that holds the renderer lock, inside a vrend GL call. When the signal
 + * is slow, or never comes, every other client of the renderer waits behind that lock, KWin among them: the guest's whole desktop stops (the Spotify freeze of 2026-12-19, a

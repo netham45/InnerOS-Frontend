@@ -30,7 +30,7 @@ index 6bbeb1e..4e7612f 100644
 +   unsigned workers, queued;
 +};
 +VIRGL_EXPORT void virgl_renderer_gl_job_stats(struct virgl_gl_job_stats *out);
- /* ps5wl: the calling thread, inside a GL call of vrend, is about to sleep for a long time in the driver (a memory wait): lets the embedder's renderer lock go for the wait
+ /* ps5wl: the calling thread, inside a GL call of vrend, is about to sleep for a long time in the driver (a fence or semaphore wait): lets the embedder's renderer lock go for the wait
   * when this thread's guest context is current and nothing is pending and the release hook agrees.  True: released, call virgl_renderer_wait_end() afterwards (it retakes the
   * lock through the reacquire hook).  False: the lock is still held. */
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c

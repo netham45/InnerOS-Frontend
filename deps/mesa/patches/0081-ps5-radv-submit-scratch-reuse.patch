@@ -170,12 +170,12 @@ index 538d82a..244e78a 100644
  #if defined(__PROSPERO__) && PS5WL_PF
     if (pf_gpu) {
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-index 46cdef0..ff5a754 100644
+index 25477dc..8ee0d01 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -84,6 +84,10 @@ struct radv_ps5_queue {
-    simple_mtx_t balloon_retire_lock;
-    struct ps5_balloon_retry_node *balloon_pending;
+@@ -80,6 +80,10 @@ struct radv_ps5_queue {
+    uint64_t deferred_bytes;
+    bool lost;
  
 +   /* Per-submission scratch, reused to keep the allocator off the submit path.
 +    * Only a submission holding submit_lock may use them. */

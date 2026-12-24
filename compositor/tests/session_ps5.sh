@@ -3,7 +3,7 @@
 # The core ABI and app recipe come from sealed session inputs when available;
 # without a session build, a sibling InnerOS-Kernel checkout can supply them.
 # Set LKL_TREE explicitly to override either source. The host loader is fake.
-# PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain (default both).
+# PS5WL_SESSION_CASE=both|donate|window|dmap|dmap8|dmap12|runtime|plain (default both).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 IN=$ROOT/build/host/session-ps5-inputs
@@ -38,7 +38,7 @@ INC="-I$ROOT/compositor/tests/session_ps5_fakes -I$IN -I$B/sysroot/include -I$B/
 COMMON="-O1 -g -std=gnu11 -Wall -Wextra -DPS5WL_PS5 -DPS5WL_SESSION=1 -DPS5WL_BOOT_RECIPE_TEST -D_GNU_SOURCE -DWLR_USE_UNSTABLE $INC"
 SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c $ROOT/compositor/src/runtime.c ${PS5WL_SESSION_SRC:-$ROOT/compositor/src/session_ps5.c} $ROOT/compositor/src/session_ps5_sys.c $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
 LIBS="-L$B/sysroot/lib -Wl,-rpath,$B/sysroot/lib -lwayland-server"
-case ${PS5WL_SESSION_CASE:-both} in both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain) ;; *) echo "unknown PS5WL_SESSION_CASE" >&2; exit 2 ;; esac
+case ${PS5WL_SESSION_CASE:-both} in both|donate|window|dmap|dmap8|dmap12|runtime|plain) ;; *) echo "unknown PS5WL_SESSION_CASE" >&2; exit 2 ;; esac
 if [ "${PS5WL_SESSION_CASE:-both}" = both ]; then
     clang -O1 -g -std=gnu11 -Wall -Wextra "$ROOT/compositor/tests/guest_clock.c" \
         "$ROOT/compositor/src/backend/ps5/guest_clock.c" -o "$T/guest-clock"
@@ -54,19 +54,15 @@ if [ "${PS5WL_SESSION_CASE:-both}" = dmap ]; then
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = dmap12 ]; then
     clang $COMMON -DPS5WL_DONATE_MIB=12288 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 $SRC $IN/ps5wl_donate.c -o "$T/dmap12" $LIBS
-    echo "== with 12288 MiB aligned DMAP donation"; "$T/dmap12"
+    echo "== with 12288 MiB aligned DMAP donation, and a pool without twelve contiguous GiB"; "$T/dmap12"
 fi
-if [ "${PS5WL_SESSION_CASE:-both}" = adaptive ]; then
-    clang $COMMON -DPS5WL_DONATE_MIB=12288 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 -DPS5WL_DERIVE_RAM=0 $SRC $IN/ps5wl_donate.c -o "$T/adaptive" $LIBS
-    echo "== adaptive 12 GiB target with only eleven contiguous whole GiB available"; "$T/adaptive"
-fi
-if [ "${PS5WL_SESSION_CASE:-both}" = adaptive8 ]; then
-    ${CC:-cc} $COMMON -DPS5WL_DONATE_MIB=8192 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 -DPS5WL_DERIVE_RAM=0 $SRC $IN/ps5wl_donate.c -o "$T/adaptive8" $LIBS
-    echo "== adaptive 8 GiB donation"; "$T/adaptive8"
+if [ "${PS5WL_SESSION_CASE:-both}" = dmap8 ]; then
+    ${CC:-cc} $COMMON -DPS5WL_DONATE_MIB=8192 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 $SRC $IN/ps5wl_donate.c -o "$T/dmap8" $LIBS
+    echo "== 8 GiB pool-sized DMAP donation"; "$T/dmap8"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = runtime ]; then
     clang $COMMON -DPS5WL_DONATE_MIB=5120 -DPS5WL_DONATE_EXTENT_MIB=1024 \
-        -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 \
+        -DPS5WL_BOOT_RESERVE_MIB=192 \
         "-DPS5WL_DATA_ROOT=\"${PS5WL_DATA_ROOT:-/data/ps5wl}\"" \
         $SRC $IN/ps5wl_donate.c -o "$T/runtime" $LIBS
     if [ "${PS5WL_DATA_ROOT:-/data/ps5wl}" = /data/inneros/native ]; then
@@ -77,7 +73,7 @@ if [ "${PS5WL_SESSION_CASE:-both}" = runtime ]; then
         strings "$T/runtime" | grep -F /data/inneros/native/script-input.sock >/dev/null
         echo 'InnerOS native session: strings check passed'
     fi
-    echo "== default 5120/4928 plus runtime 3072/2944 and guest PID 1 poweroff"; "$T/runtime"
+    echo "== console pool, host-share refusal, runtime settings and guest PID 1 poweroff"; "$T/runtime"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = both ] || [ "${PS5WL_SESSION_CASE:-both}" = donate ]; then
     clang $COMMON -DPS5WL_DONATE_MIB=64 -DPS5WL_DONATE_EXTENT_MIB=16 $SRC $IN/ps5wl_donate.c -o "$T/donate" $LIBS

@@ -218,7 +218,7 @@ int main(void)
         usleep(10000);
     }
     printf("after churn: %u slots made, %u free, %u pooled threads left\n", made, freed, live);
-    assert(live == 0 && made == freed && made <= 512);
+    assert(live == 0 && made == freed && made <= 192);
     puts("PASS 16 threads x 300 create/exit/join/adopt cycles: no error, every slot returned");
 
     /* The slots are painted when they are made and the log line reads the deepest any thread went: a thread that uses 300 KiB shows as 300-500, the quick threads of the

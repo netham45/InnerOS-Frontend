@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host test of vrend 0172 + Mesa 0136: a client that pauses inside a GL call for a memory wait does not hold gpud's renderer lock, the others keep drawing, and what everyone
+"""Host test of vrend 0172 + Mesa 0144: a client that pauses inside a GL call for a long driver wait (a fence or semaphore wait) does not hold gpud's renderer lock, the others keep drawing, and what everyone
 drew is right.
 
   run.py --gpud PATH_TO_gpud-host --virgl-sysroot DIR [--mode release|control] [--seconds 6] [--pause-ms 1500] [--clients 2] [--out DIR] [--tsan]
@@ -7,10 +7,10 @@ drew is right.
 gpud-host is the host build of the real gpud with the in-process virgl renderer (meson -Dvirgl_gl=true -Dvkr_source=<virglrenderer with the patches> -Dc_link_args=-rdynamic, so
 that the wait hooks are in the dynamic symbol table), running vrend on Zink over lavapipe.  The clients are tests/vrend-wait/client.c on Mesa's virgl driver with the vtest
 winsys in gpud's dialect (deps/mesa/conformance-patches/0001 and 0002, built to --virgl-sysroot; 0002 gives each client its own range of the shared resource ids).  tests/vrend-wait/layer.c is a Vulkan layer loaded into gpud-host that pauses the
-first vkAllocateMemory (of --min-bytes or more) made from inside a GL call on a thread that holds the renderer lock, after the others are drawing, the way RADV's balloon wait does, through gpud's exported
+first vkAllocateMemory (of --min-bytes or more) made from inside a GL call on a thread that holds the renderer lock, after the others are drawing, the way RADV's long sync wait does, through gpud's exported
 ps5wl_gpud_renderer_wait_begin/_end.
 
-  release   the hooks are used (Mesa 0136 / vrend 0172): while the pause lasts the other clients must go on drawing;
+  release   the hooks are used (Mesa 0144 / vrend 0172): while the pause lasts the other clients must go on drawing;
   control   the pause sleeps with the lock held (the behaviour before): the other clients must stand still for it (this proves the pause is inside the lock).
 Either way every client's pixels must be right, the pause must be the whole length asked, and gpud's log must hold no renderer error.  --tsan (gpud-host built with
 -Db_sanitize=thread; run it under `setarch x86_64 -R`): the run is made twice without a pause first; the ThreadSanitizer reports of the run with the pause that are not among

@@ -1,15 +1,13 @@
 /* SPDX-License-Identifier: MIT */
-/* Lets a client that waits for memory (RADV's balloon wait under Zink, Mesa 0136) go on waiting without holding gpud's renderer lock (virgl_lock): the other clients of the
- * renderer, and through them the guest's control queue, are not held up by one allocation that cannot be served yet.  The wait is the allocating client's own: it keeps
- * every bit of its semantics (the same loop, the same bounds, the same demand), only the lock is let go for its length and taken back (in the lock's FIFO) before the thread
- * goes on with the GL call it was in.
+/* Lets a client in a long driver wait for its own GPU work (RADV's sync wait under Zink, Mesa 0144) go on waiting without holding gpud's renderer lock (virgl_lock): the
+ * other clients of the renderer, and through them the guest's control queue, are not held up by one client's wait.  The wait is the client's own: it keeps every bit of its
+ * semantics, only the lock is let go for its length and taken back (in the lock's FIFO) before the thread goes on with the GL call it was in.
  *
  * Whether the lock may be let go at this point is vrend's and the embedder's call (virgl_renderer_wait_begin: the calling thread's guest context is current and owns its GL
  * context, no query or context switch is pending, and the embedder's release hook agrees: virgl_blocking_release refuses outside the paths that armed it and while a Venus
  * read lease is open); when it is not, the wait is kept under the lock, as before, and counted.
  *
- * The decision logic lives here, over the lock and two vrend calls, so that deps/mesa/tests/radv-balloon-wait-lock.c runs the real code against the real fair lock and the
- * real wait loop of RADV. */
+ * The decision logic lives here, over the lock and two vrend calls, so that tests/vrend-wait runs the real code against the real fair lock. */
 #ifndef GPUD_RENDERER_WAIT_H
 #define GPUD_RENDERER_WAIT_H
 

@@ -47,7 +47,6 @@ def prepare(driver='radv'):
     patches = sorted(recipe.glob('*.patch')) + sorted((ROOT / 'deps/mesa/patches').glob('*.patch'))
     syncfd_files = ([ROOT / 'deps/mesa/ps5_syncfd.c',
                      ROOT / 'deps/mesa/ps5_syncfd.h',
-                     ROOT / 'gpu-server/core/ps5_balloon_heap.h',
                      ROOT / 'gpu-server/core/ps5_sampler_signal.h'] if driver == 'radv' else [])
     if driver == 'venus':
         patches += sorted((ROOT / 'deps/mesa/venus-patches').glob('*.patch'))
@@ -281,10 +280,11 @@ def main():
         # allocator; so the links keep --no-undefined.
         wrapper = binary / 'ps5_alloc_dso_wrap.o'
         sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
-        run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
+        # -fexceptions: a full payload heap throws std::bad_alloc out of the wrapped operator new, through the wrapper's frame.
+        run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fexceptions', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
              '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=1', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
         env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
-        # The C++ operator new / delete forms the SDK exports (libSceLibcInternal) are wrapped too: ps5_alloc_dso_wrap.c sends a small `new` to the payload's slab and
+        # The C++ operator new / delete forms the SDK exports (libSceLibcInternal) are wrapped too: ps5_alloc_dso_wrap.c sends a `new` to the payload's heaps (std::bad_alloc when they are full) and
         # every delete form first asks whether the block is the payload's.  All delete forms must be here: a slab block must never reach an unwrapped one.
         cxx_new = ['_Znwm', '_Znam', '_ZnwmRKSt9nothrow_t', '_ZnamRKSt9nothrow_t', '_ZnwmSt11align_val_t', '_ZnamSt11align_val_t',
                    '_ZnwmSt11align_val_tRKSt9nothrow_t', '_ZnamSt11align_val_tRKSt9nothrow_t']
@@ -310,8 +310,7 @@ def main():
         for metadata in metadata_dir.glob('*.pc'):
             metadata.replace(pkgconfig / metadata.name)
         if args.driver == 'radv':
-            # gpud negotiates private Direct BOs only if it can resolve all
-            # three routines from the installed ICD. Catch symbol-map drift.
+            # Catch symbol-map drift of the functions the frontend resolves by name.
             vulkan = prefix / 'lib/libvulkan.so.1'
             symbols = subprocess.check_output(['readelf', '--dyn-syms', '-W', str(vulkan)], text=True)
             exports = {
@@ -319,10 +318,6 @@ def main():
                 for fields in (line.split() for line in symbols.splitlines())
                 if len(fields) >= 8 and fields[3:6] == ['FUNC', 'GLOBAL', 'DEFAULT'] and fields[6] != 'UND'
             }
-            missing = {'ps5wl_radv_direct_export', 'ps5wl_radv_direct_drop',
-                       'ps5wl_radv_direct_reap'} - exports
-            if missing:
-                raise RuntimeError(f'{vulkan}: missing Direct Venus functions: {sorted(missing)}')
             if pf_capture == '1':
                 missing = {'ps5wl_radv_pf_set_sink', 'ps5wl_radv_pf_set_comp_sink',
                            'ps5wl_radv_pf_drain'} - exports

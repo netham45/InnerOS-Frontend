@@ -273,7 +273,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  		vulkan_format_props_finish(&dev->format_props[i]);
 --- a/render/vulkan/renderer.c
 +++ b/render/vulkan/renderer.c
-@@ -898,6 +898,111 @@
+@@ -898,6 +898,143 @@
  	return false;
  }
  
@@ -296,13 +296,46 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 +		wlr_log(WLR_ERROR, "Invalid or unsupported host render allocation");
 +		return false;
 +	}
-+	*mutable_srgb = fmt->format.vk_srgb && fmt->shm.has_mutable_srgb;
++	/* A format with an sRGB variant is drawn in one pass through the sRGB view of the target (the compositor passes the sRGB inverse EOTF). A target that
++	 * cannot take that view is refused, not drawn in two passes through an FP16 blend image the size of the screen. */
++	*mutable_srgb = fmt->format.vk_srgb != 0;
++	const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 +	VkFormat formats[] = { fmt->format.vk, fmt->format.vk_srgb };
 +	VkImageFormatListCreateInfo list = {
 +		.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
 +		.viewFormatCount = *mutable_srgb ? 2 : 1,
 +		.pViewFormats = formats,
 +	};
++	if (*mutable_srgb) {
++		VkPhysicalDeviceExternalImageFormatInfo external_query = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++			.pNext = &list,
++			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++		};
++		VkPhysicalDeviceImageFormatInfo2 query = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++			.pNext = &external_query,
++			.format = fmt->format.vk,
++			.type = VK_IMAGE_TYPE_2D,
++			.tiling = VK_IMAGE_TILING_OPTIMAL,
++			.usage = usage,
++			.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
++		};
++		VkImageFormatProperties2 query_props = {
++			.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++		};
++		VkResult query_res = vkGetPhysicalDeviceImageFormatProperties2(dev->phdev, &query,
++			&query_props);
++		VkFormatProperties srgb_props;
++		vkGetPhysicalDeviceFormatProperties(dev->phdev, fmt->format.vk_srgb, &srgb_props);
++		const VkFormatFeatureFlags draw = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
++			VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
++		if (query_res != VK_SUCCESS || (srgb_props.optimalTilingFeatures & draw) != draw) {
++			wlr_log(WLR_ERROR, "Host render target cannot take its sRGB view (%d)", query_res);
++			return false;
++		}
++	}
 +	struct ps5wl_wsi_image_create_info wsi = {
 +		.sType = (VkStructureType)1000001002,
 +		.pNext = &list,
@@ -324,8 +357,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 +		.arrayLayers = 1,
 +		.samples = VK_SAMPLE_COUNT_1_BIT,
 +		.tiling = VK_IMAGE_TILING_OPTIMAL,
-+		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-+			VK_IMAGE_USAGE_SAMPLED_BIT,
++		.usage = usage,
 +		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 +		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 +	};
@@ -385,7 +417,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  static struct wlr_vk_render_buffer *create_render_buffer(
  		struct wlr_vk_renderer *renderer, struct wlr_buffer *wlr_buffer) {
  	struct wlr_vk_render_buffer *buffer = calloc(1, sizeof(*buffer));
-@@ -912,19 +1017,26 @@
+@@ -912,19 +1049,26 @@
  	wl_list_insert(&renderer->render_buffers, &buffer->link);
  
  	struct wlr_dmabuf_attributes dmabuf = {0};
@@ -423,7 +455,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  
  	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(
  		renderer->dev, dmabuf.format);
-@@ -952,11 +1064,10 @@
+@@ -952,11 +1096,10 @@
  		destroy_render_buffer(buffer);
  	}
  
@@ -436,7 +468,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  		struct wlr_vk_renderer *renderer, struct wlr_buffer *wlr_buffer) {
  	struct wlr_addon *addon =
  		wlr_addon_find(&wlr_buffer->addons, renderer, &render_buffer_addon_impl);
-@@ -1018,6 +1129,9 @@
+@@ -1018,6 +1161,9 @@
  
  bool vulkan_sync_render_buffer_acquire(struct wlr_vk_render_buffer *render_buffer,
  		int sync_file_fds[static WLR_DMABUF_MAX_PLANES]) {
@@ -446,7 +478,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	return buffer_export_sync_file(render_buffer->renderer, render_buffer->wlr_buffer,
  		DMA_BUF_SYNC_WRITE, sync_file_fds);
  }
-@@ -1044,6 +1158,16 @@
+@@ -1044,6 +1190,16 @@
  	VkResult res;
  	struct wlr_vk_command_buffer *cb = pass->command_buffer;
  
@@ -463,7 +495,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	if (!renderer->dev->implicit_sync_interop && pass->signal_timeline == NULL) {
  		// We have no choice but to block here sadly
  		return vulkan_wait_command_buffer(cb, renderer);
-@@ -1106,7 +1230,8 @@
+@@ -1106,7 +1262,8 @@
  static const struct wlr_drm_format_set *vulkan_get_render_formats(
  		struct wlr_renderer *wlr_renderer) {
  	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
@@ -473,7 +505,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  }
  
  static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
-@@ -1469,13 +1594,17 @@
+@@ -1469,13 +1626,17 @@
  		struct wlr_buffer *buffer, const struct wlr_buffer_pass_options *options) {
  	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
  
@@ -492,7 +524,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  
  	struct wlr_vk_render_pass *render_pass = vulkan_begin_render_pass(
  		renderer, render_buffer, options);
-@@ -2528,7 +2657,9 @@
+@@ -2528,7 +2689,9 @@
  	}
  
  	renderer->dev = dev;
@@ -503,7 +535,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	renderer->wlr_renderer.features.input_color_transform = true;
  	renderer->wlr_renderer.features.output_color_transform = true;
  	wl_list_init(&renderer->stage.buffers);
-@@ -2590,6 +2721,25 @@
+@@ -2590,6 +2753,25 @@
  	return NULL;
  }
  
@@ -529,7 +561,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
  	wlr_log(WLR_INFO, "The vulkan renderer is only experimental and "
  		"not expected to be ready for daily use");
-@@ -2645,3 +2795,30 @@
+@@ -2645,3 +2827,30 @@
  	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
  	return vk_renderer->dev->queue_family;
  }

@@ -1,0 +1,147 @@
+PS5 RADV: memory imported from a host pointer is given back to its owner only after the GPU is done with it.
+
+Every Venus allocation of the GPU server is now a host-pointer import of guest pages, and the server unmaps them when it is told they
+are free. Destroying an imported buffer used to drop its sparse aliases and return at once, so a vkFreeMemory with work in flight
+let the pages go while the GPU could still reach them (an unmapped address on this GPU stops it for good). Now an imported buffer
+takes the deferred-free path of patch 0060, like direct memory: it is released once the queue's marker has passed the last
+submission made before the destroy. The release drops its PRT aliases (patch 0140) and then calls the server's
+ps5wl_host_pointer_retired(pointer, bytes). The creation calls ps5wl_host_pointer_imported(pointer, bytes) inside vkAllocateMemory,
+so the server holds the pages from one to the other; both weak, defined by gpud (gpu-server/include/ps5wl_gpu_guest.h). A lost queue
+keeps its deferred list, so the server is never told and keeps the pages. ps5wl_radv_reap_retired (exported) releases what is done
+without waiting, for the server's proofs while nothing else runs Vulkan. Imported bytes are not counted in the 256 MiB cap of
+deferred direct memory (the 256-entry cap still applies).
+
+Host test: tests/radv-import-retire.py (host model of the winsys: retired only after the marker, once, never on a lost queue).
+
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index 8a5bbc1..37eaeb8 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -6,6 +6,7 @@
+ 		ps5wl_radv_trace_clock_ns;
+ 		ps5wl_radv_pf_*;
+ 		ps5wl_radv_gpu_retire_state;
++		ps5wl_radv_reap_retired;
+ 		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index e6ea568..ba692cc 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -447,13 +447,9 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+       radv_ps5_queue_defer_bo(ws->queue, bo);
+       return;
+    }
+-   /* The application's memory stays its own. */
++   /* The application's memory stays its own; the owner learns when the GPU is done with it (ps5wl_host_pointer_retired). */
+    if (bo->imported) {
+-      /* Its mapping is the owner's (the GPU server unmaps guest pages itself): only what RADV made of it goes, its sparse aliases. */
+-#ifdef __PROSPERO__
+-      ps5_prt_forget(&bo->memory);
+-#endif
+-      free(bo);
++      radv_ps5_queue_defer_bo(ws->queue, bo);
+       return;
+    }
+ #ifdef __PROSPERO__
+@@ -543,6 +539,8 @@ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size
+    bo->base.use_global_list = true;
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
++   if (ps5wl_host_pointer_imported)
++      ps5wl_host_pointer_imported(pointer, size);
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+ }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index caf02a0..9a91b0a 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -197,6 +197,15 @@ bool radv_ps5_va_direct_extent(void *data, uint64_t va, int64_t *physical, uint6
+ /* The direct-memory pool, which the CPU and every device draw on: the one heap's size. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+ 
++/* The GPU server's (gpu-server/include/ps5wl_gpu_guest.h; weak: a process without the server has neither). A host-pointer import is
++ * "imported" once its buffer exists, inside the vkAllocateMemory that made it, and "retired" once the GPU has passed the last submission
++ * made before the buffer was destroyed (radv_ps5_queue_reap_bos), with the same pointer and bytes, from whichever thread reaps, with no
++ * RADV lock held. Every imported buffer is retired once, unless the queue is lost: then never, the GPU may still reach the pages. */
++extern void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes) __attribute__((weak));
++extern void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes) __attribute__((weak));
++/* For the GPU server's proofs (radv_ps5_winsys.c): retires what the GPU has finished with, now, without waiting. */
++__attribute__((visibility("default"))) void ps5wl_radv_reap_retired(void);
++
+ /* Writes back and invalidates the CPU cache lines of a range, and orders the
+  * evictions before what follows. */
+ void radv_ps5_cpu_flush(const void *address, size_t bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index e05747c..e3d47a1 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -457,7 +457,7 @@ radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
+       queue->deferred_first = bo->retire_next;
+       last = bo;
+       queue->deferred_count--;
+-      queue->deferred_bytes -= bo->memory.bytes;
++      queue->deferred_bytes -= bo->imported ? 0 : bo->memory.bytes;
+    }
+    if (!queue->deferred_first)
+       queue->deferred_last = NULL;
+@@ -476,6 +476,13 @@ radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
+       if (bo->retire_sparse) {
+          if (!radv_ps5_vrange_release(&bo->memory) && bo->ws)
+             radv_ps5_device_lost_mark(bo->ws);
++      } else if (bo->imported) {
++         /* The owner's memory: only what RADV made of it goes, its sparse aliases; then the owner may unmap it. */
++#ifdef __PROSPERO__
++         ps5_prt_forget(&bo->memory);
++#endif
++         if (ps5wl_host_pointer_retired)
++            ps5wl_host_pointer_retired(bo->memory.cpu, bo->memory.bytes);
+       } else {
+          radv_ps5_memory_free(&bo->memory);
+       }
+@@ -510,7 +517,7 @@ radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
+       queue->deferred_first = bo;
+    queue->deferred_last = bo;
+    queue->deferred_count++;
+-   queue->deferred_bytes += bo->memory.bytes;
++   queue->deferred_bytes += bo->imported ? 0 : bo->memory.bytes; /* the cap bounds the direct memory held back, not the owner's */
+    simple_mtx_unlock(&queue->deferred_lock);
+    simple_mtx_unlock(&queue->submit_lock);
+ 
+@@ -583,6 +590,21 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+    return known;
+ }
+ 
++/* For the GPU server: releases what the GPU has finished with (no wait), so that ps5wl_host_pointer_retired comes even while nothing else
++ * of Vulkan runs. Any thread holding no RADV lock; the retired calls happen inside it. */
++__attribute__((visibility("default"))) void
++ps5wl_radv_reap_retired(void)
++{
++   struct radv_ps5_queue *live[RADV_PS5_MAX_QUEUES];
++   simple_mtx_lock(&radv_ps5_queues_lock);
++   memcpy(live, radv_ps5_queues, sizeof(live));
++   simple_mtx_unlock(&radv_ps5_queues_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_QUEUES; i++) {
++      if (live[i])
++         radv_ps5_queue_reap_bos(live[i]);
++   }
++}
++
+ /* 0: every submission of every queue is retired (also when there is no queue), 1: work is in flight, -1: a stall timeout fired, for good.
+  * One marker read per queue, no wait, no submit lock: callable from a watchdog thread. */
+ int
+diff --git a/src/vulkan/vulkan.sym b/src/vulkan/vulkan.sym
+index 40cd86b..1f5222e 100644
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -13,6 +13,8 @@
+ 		radv_ps5_memory_free;
+ 		radv_ps5_queue_get;
+ 		radv_ps5_queue_wait_unlocked;
++		# The GPU server's retire proofs (patch 0199; also in vulkan_ps5.sym).
++		ps5wl_radv_reap_retired;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.

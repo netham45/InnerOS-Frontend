@@ -29,9 +29,7 @@ int main(void) {
     ps5log_init("ps5wl-vktest", PS5WL_VKTEST_LOG_PORT);
     ps5log("starting %s GPU smoke pid=%d (no surface, no VideoOut)", PS5WL_DRIVER_NAME, getpid());
 #ifdef PS5WL_PS5
-    const char *vram_override = getenv("override_vram_size");
-    ps5log("direct memory pool bytes=%lld override_vram_size=%s",
-        (long long)sceKernelGetDirectMemorySize(), vram_override ? vram_override : "(unset)");
+    ps5log("direct memory pool bytes=%lld", (long long)sceKernelGetDirectMemorySize());
 #endif
     if (ps5wl_vulkan_install() || load_vulkan_library() != VK_SUCCESS) {
         ps5log("FAIL loading %s library", PS5WL_DRIVER_NAME);

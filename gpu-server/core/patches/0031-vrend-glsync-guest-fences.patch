@@ -1,6 +1,8 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 682cc74..3815bf2 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -116,5 +116,8 @@ struct vrend_fence {
+@@ -116,6 +116,9 @@ struct vrend_fence {
     struct vrend_context *ctx;
     uint32_t flags;
     uint64_t fence_id;
@@ -9,7 +11,8 @@
 +#endif
  
     union {
-@@ -7414,6 +7417,6 @@ static void free_fence_locked(struct vrend_fence *fence)
+       GLsync glsyncobj;
+@@ -7414,7 +7417,7 @@ static void free_fence_locked(struct vrend_fence *fence)
  {
     list_del(&fence->fences);
  #ifdef HAVE_EPOXY_EGL_H
@@ -17,7 +20,9 @@
 +   if (fence->use_egl_fence) {
        virgl_egl_fence_destroy(egl, fence->eglsyncobj);
     } else
-@@ -7464,5 +7467,14 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ #endif
+@@ -7463,9 +7466,18 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+ static bool do_wait(struct vrend_fence *fence, bool can_block)
  {
  #ifdef HAVE_EPOXY_EGL_H
 -   if (vrend_state.use_egl_fence)
@@ -33,8 +38,10 @@
 +      thrd_sleep(&delay, NULL);
 +   }
 +#endif
-@@ -11655,8 +11667,19 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
-    fence->flags = flags;
+ 
+    bool done = false;
+    int timeout = can_block ? 1000000000 : 0;
+@@ -11656,7 +11668,18 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
     fence->fence_id = fence_id;
  
  #ifdef HAVE_EPOXY_EGL_H
@@ -54,7 +61,8 @@
        fence->eglsyncobj = virgl_egl_fence_create(egl);
     } else
  #endif
-@@ -14172,6 +14195,7 @@ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+@@ -14171,7 +14194,8 @@ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+ 
     if (found) {
        if (fence)
 -         ret = virgl_egl_export_fence(egl, fence->eglsyncobj, out_fd) ? 0 : -EINVAL;

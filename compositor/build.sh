@@ -146,21 +146,11 @@ if [[ $MODE == ps5 ]]; then
         done
         args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi"
                "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c" "-Drammap_c=$IN/app/ps5wl_rammap.c")
-        if [[ ! -v PS5WL_DONATE_MIB ]]; then
-            donate_mib=5120
-            boot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-192}
-            donate_adaptive=${PS5WL_DONATE_ADAPTIVE:-true}
-            donate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-1024}
-        else
-            donate_mib=$PS5WL_DONATE_MIB
-            boot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}
-            donate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}
-            donate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}
-        fi
-        # Set all defaults explicitly: Meson retains omitted prior options.
-        args+=("-Ddonate_mib=$donate_mib" "-Dboot_reserve_mib=$boot_reserve_mib"
-               "-Ddonate_adaptive=$donate_adaptive" "-Ddonate_extent_mib=$donate_extent_mib")
-        if [[ $donate_mib -gt 0 ]]; then
+        donate=${PS5WL_DONATE:-true}
+        [[ $donate == true || $donate == false ]] || { echo 'PS5WL_DONATE must be true or false' >&2; exit 2; }
+        # Set it explicitly: Meson retains omitted prior options.
+        args+=("-Ddonate=$donate")
+        if [[ $donate == true ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
             args+=("-Ddonate_c=$IN/app/ps5wl_donate.c")
         fi

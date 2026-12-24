@@ -12,7 +12,8 @@
 void wire_ids_init(struct wire_ids *ids)
 {
     *ids = (struct wire_ids){ .instance = 1, .phys = 2, .device = 3, .queue = 4, .pool = 5, .cb = { 6, 7 }, .buffer = 8, .memory = 9, .dsl = 10, .dpool = 11,
-                              .dset = 12, .shader = 13, .playout = 14, .pipeline = 15, .fence = 16 };
+                              .dset = 12, .shader = 13, .playout = 14, .pipeline = 15, .fence = 16,
+                              .guest_buffer = 17, .guest_memory = 18 };
 }
 void wire_reset(struct wire *w) { w->n = 0; }
 void wire_free(struct wire *w)
@@ -145,6 +146,83 @@ void wire_record_submit(struct wire *w, const struct wire_ids *ids)
     vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, (VkFence)H(ids->fence));
     const VkFence fence = (VkFence)H(ids->fence);
     vn_encode_vkWaitForFences(&enc, 0, device, 1, &fence, VK_TRUE, UINT64_MAX);   /* the renderer refuses vkDeviceWaitIdle and vkQueueWaitIdle */
+    end(w, &enc);
+}
+
+void wire_guest_fill(struct wire *w, const struct wire_ids *ids, uint32_t res_id, uint64_t size, uint32_t type, uint32_t pattern)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+                                     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buffer = (VkBuffer)H(ids->guest_buffer);
+    vn_encode_vkCreateBuffer(&enc, 0, device, &bci, NULL, &buffer);
+    const VkImportMemoryResourceInfoMESA import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA, .resourceId = res_id };
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = size, .memoryTypeIndex = type };
+    VkDeviceMemory memory = (VkDeviceMemory)H(ids->guest_memory);
+    vn_encode_vkAllocateMemory(&enc, 0, device, &mai, NULL, &memory);
+    vn_encode_vkBindBufferMemory(&enc, 0, device, buffer, memory, 0);
+    const VkCommandBuffer cb = (VkCommandBuffer)H(ids->cb[1]);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vn_encode_vkBeginCommandBuffer(&enc, 0, cb, &bi);
+    vn_encode_vkCmdFillBuffer(&enc, 0, cb, buffer, 0, VK_WHOLE_SIZE, pattern);
+    vn_encode_vkEndCommandBuffer(&enc, 0, cb);
+    const VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkResetFences(&enc, 0, device, 1, &fence);
+    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, fence);
+    vn_encode_vkWaitForFences(&enc, 0, device, 1, &fence, VK_TRUE, UINT64_MAX);
+    end(w, &enc);
+}
+
+void wire_guest_refill(struct wire *w, const struct wire_ids *ids, uint32_t pattern)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkCommandBuffer cb = (VkCommandBuffer)H(ids->cb[1]);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vn_encode_vkBeginCommandBuffer(&enc, 0, cb, &bi);
+    vn_encode_vkCmdFillBuffer(&enc, 0, cb, (VkBuffer)H(ids->guest_buffer), 0, VK_WHOLE_SIZE, pattern);
+    vn_encode_vkEndCommandBuffer(&enc, 0, cb);
+    const VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkResetFences(&enc, 0, device, 1, &fence);
+    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, fence);
+    vn_encode_vkWaitForFences(&enc, 0, device, 1, &fence, VK_TRUE, UINT64_MAX);
+    end(w, &enc);
+}
+
+void wire_guest_free(struct wire *w, const struct wire_ids *ids)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    vn_encode_vkDestroyBuffer(&enc, 0, device, (VkBuffer)H(ids->guest_buffer), NULL);
+    vn_encode_vkFreeMemory(&enc, 0, device, (VkDeviceMemory)H(ids->guest_memory), NULL);
+    end(w, &enc);
+}
+
+void wire_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count, size_t bytes)
+{
+    const size_t words = bytes / 4;
+    uint32_t *code = calloc(words, 4);
+    if (!code) return;
+    memcpy(code, spirv, sizeof(spirv));
+    for (size_t i = sizeof(spirv) / 4; i < words; i++) code[i] = 1u << 16;   /* OpNop, word count 1 */
+    for (unsigned i = 0; i < count; i++) {
+        struct vn_cs_encoder enc = begin(w);
+        const VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = words * 4, .pCode = code };
+        VkShaderModule module = (VkShaderModule)H(first + i);
+        vn_encode_vkCreateShaderModule(&enc, 0, (VkDevice)H(ids->device), &smci, NULL, &module);
+        end(w, &enc);
+    }
+    free(code);
+}
+
+void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count)
+{
+    struct vn_cs_encoder enc = begin(w);
+    for (unsigned i = 0; i < count; i++)
+        vn_encode_vkDestroyShaderModule(&enc, 0, (VkDevice)H(ids->device), (VkShaderModule)H(first + i), NULL);
     end(w, &enc);
 }
 

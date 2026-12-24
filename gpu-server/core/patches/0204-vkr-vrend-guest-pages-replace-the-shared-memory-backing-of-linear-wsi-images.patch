@@ -1,0 +1,757 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr, vrend: guest pages replace the shared-memory backing of LINEAR WSI images
+
+The guest's Venus now allocates every host-visible memory from its own pages (guest vram, patch 0199): a WSI image's memory is those pages,
+imported by host pointer, and the guest kernel exports them as the dma-buf.  So the memory side of the LINEAR sharing goes: the native
+shared-memory allocation forced with the private VkMemoryAllocateFlags bit, its OPAQUE_FD export and the flexible-memory charge that
+followed it (gpud_venus_linear_*), the FreeBSD test bed's raw SHM, vrend's borrowing of the driver's process map of that memory
+(gpud_shared_map_*), and on the PS5 the GL alias of an SHM blob through an opaque-fd memory object.  A LINEAR image is aliased for GL only
+over guest pages (patch 0201).
+
+Kept, because nothing else provides it: the virtual LINEAR DRM format modifier and dma-buf capability for a host driver that has neither
+(PS5 RADV), with the image and buffer translation and layout checks; their external-memory info is now dropped instead of translated,
+since the host driver binds host-pointer memory.  Kept and widened: the record of an asynchronous vkAllocateMemory the driver refused
+for memory, for any such allocation, so the guest's later vkFreeMemory of that ID does not end the context.
+---
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index 85c3ab9..e8841fd 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -51,11 +51,10 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+       }
+-      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++      /* the guest's dma-buf is its own pages, bound by host pointer: not external to the host driver */
++      vkr_linear_remove_struct((VkBaseInStructure *)args->pCreateInfo, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+    }
+-   struct vkr_buffer *buffer = vkr_buffer_create_and_add(ctx, args);
+-   if (buffer)
+-      buffer->shareable_linear = shareable;
++   vkr_buffer_create_and_add(ctx, args);
+ }
+ 
+ static void
+@@ -170,7 +169,7 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+          args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
+          return;
+       }
+-      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++      vkr_linear_remove_struct((VkBaseInStructure *)args->pInfo->pCreateInfo, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+    }
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+diff --git a/src/venus/vkr_buffer.h b/src/venus/vkr_buffer.h
+index c21a7a7..b594ef6 100644
+--- a/src/venus/vkr_buffer.h
++++ b/src/venus/vkr_buffer.h
+@@ -15,7 +15,6 @@ struct vkr_buffer {
+    struct list_head query_feedback;
+    VkDeviceSize size;
+    VkBufferUsageFlags usage;
+-   bool shareable_linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
+ 
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index cf1e9d3..01efe2d 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -16,7 +16,6 @@
+ #include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-#include "gpud_shm.h"
+ #endif
+ #include "vkr_query_pool.h"
+ #include "vkr_queue.h"
+@@ -284,9 +283,6 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       free(dev);
+       return;
+    }
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   dev->raw_host = gpud_venus_linear_enabled() && physical_dev->linear_memory_types;
+-#endif
+ 
+    free(exts);
+ 
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index 9a46e9f..8778690 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -20,7 +20,6 @@ struct vkr_device {
+    struct vn_device_proc_table proc_table;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_pointer_properties;
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   bool raw_host; /* linear WSI memory as raw SHM imported by host pointer */
+ #endif
+ 
+    struct list_head queues;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index d768249..dbd69ae 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -6,7 +6,6 @@
+ #include <inttypes.h>
+ 
+ #include "vkr_device_memory.h"
+-#include "gpud_shm.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+@@ -16,32 +15,6 @@
+ #include "vkr_linear.h"
+ #include "vkr_physical_device.h"
+ 
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-#include <fcntl.h>
+-#include <sys/mman.h>
+-
+-/* The hosted Lavapipe OPAQUE_FD has a private header; the core expects the
+- * guest's memory at file offset zero, as PS5 RADV provides. Give the native
+- * test ICD a coherent raw SHM allocation using its host import extension. */
+-static int
+-vkr_raw_host_shm(uint64_t bytes, void **map)
+-{
+-   if (!bytes || bytes > INT64_MAX - 16383)
+-      return -1;
+-   const int fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
+-   if (fd < 0)
+-      return -1;
+-   if (ftruncate(fd, (off_t)align(bytes, UINT64_C(16384))) == 0) {
+-      *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-      if (*map != MAP_FAILED)
+-         return fd;
+-      *map = NULL;
+-   }
+-   close(fd);
+-   return -1;
+-}
+-#endif
+-
+ static bool
+ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    const VkImportMemoryResourceInfoMESA *res_info,
+@@ -266,10 +239,9 @@ vkr_device_memory_alloc_refused(const struct vkr_object *obj)
+    return ((const struct vkr_device_memory *)obj)->alloc_refused;
+ }
+ 
+-/* Stock Venus submits vkAllocateMemory without a reply and synchronizes via
+- * CREATE_BLOB. If either admission or the ICD refuses the allocation, that
+- * ioctl reports ENOMEM. The guest then frees the ID it submitted. Retain
+- * just that ID, not a native allocation, until the cleanup arrives. */
++/* Venus may submit vkAllocateMemory without a reply.  When the driver refuses it for memory, the guest learns it elsewhere and then
++ * frees the ID it submitted: retain just that ID, not a native allocation, until the cleanup arrives (else that vkFreeMemory names an
++ * unknown object and ends the context). */
+ static void
+ vkr_device_memory_record_refusal(struct vkr_context *ctx, struct vkr_device *dev,
+                                 const struct vn_command_vkAllocateMemory *args)
+@@ -368,72 +340,6 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    /* track if driver has requested export allocation */
+    const bool might_export = export_info && export_info->handleTypes;
+-   const bool shareable_linear = physical_dev->linear_memory_types && export_info &&
+-                                 (export_info->handleTypes & VKR_LINEAR_HANDLE);
+-   VkMemoryAllocateFlagsInfo *flags = vkr_find_struct(
+-      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+-#ifdef PS5WL_PS5
+-   if (flags)
+-      flags->flags &= ~VKR_LINEAR_NATIVE_SHM_BIT;
+-   VkMemoryAllocateFlagsInfo native_shm_flags = {
+-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+-      .flags = VKR_LINEAR_NATIVE_SHM_BIT,
+-   };
+-#endif
+-   if (shareable_linear) {
+-      const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
+-         alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+-      if (export_info->handleTypes != VKR_LINEAR_HANDLE || res_info ||
+-          (physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags &
+-           VK_MEMORY_PROPERTY_PROTECTED_BIT) ||
+-          (flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ||
+-          vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)) {
+-         if (local_import_info.fd >= 0)
+-            close(local_import_info.fd);
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
+-      }
+-      if (dedicated && dedicated->image) {
+-         VkMemoryRequirements req;
+-         struct vkr_image *image = vkr_image_from_handle(dedicated->image);
+-         if (!image->shareable_linear ||
+-             !(physical_dev->linear_memory_types & (UINT32_C(1) << mem_type_index))) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
+-         dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, image->base.handle.image, &req);
+-         if (alloc_info->allocationSize != req.size ||
+-             !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
+-      }
+-      if (dedicated && dedicated->buffer) {
+-         struct vkr_buffer *buffer = vkr_buffer_from_handle(dedicated->buffer);
+-         VkMemoryRequirements req;
+-         if (!buffer->shareable_linear) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
+-         dev->proc_table.GetBufferMemoryRequirements(dev->base.handle.device, buffer->base.handle.buffer, &req);
+-         if (alloc_info->allocationSize < req.size ||
+-             !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-            return;
+-         }
+-      }
+-      /* An unbound external allocation is valid too. In particular the
+-       * stock WSI sync-file capability check uses one with memory type 0. */
+-      export_info->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
+-#ifdef PS5WL_PS5
+-      if (flags) {
+-         flags->flags |= VKR_LINEAR_NATIVE_SHM_BIT;
+-      } else {
+-         native_shm_flags.pNext = alloc_info->pNext;
+-         alloc_info->pNext = &native_shm_flags;
+-      }
+-#endif
+-   }
+ 
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+     * supports direct export from host visible memory
+@@ -538,52 +444,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
+    }
+ 
+-   if (shareable_linear && !gpud_venus_linear_reserve(alloc_info->allocationSize)) {
+-      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-      vkr_device_memory_record_refusal(ctx, dev, args);
+-      return;
+-   }
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   void *raw_host_map = NULL;
+-   VkImportMemoryHostPointerInfoEXT host_import = {
+-      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+-      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+-   };
+-   if (dev->raw_host && !res_info && udmabuf_fd < 0 && !gbm_bo &&
+-       (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+-       valid_fd_types == (1u << VIRGL_RESOURCE_FD_OPAQUE)) {
+-      udmabuf_fd = vkr_raw_host_shm(alloc_info->allocationSize, &raw_host_map);
+-      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-      if (udmabuf_fd >= 0) {
+-         VkMemoryHostPointerPropertiesEXT props = {
+-            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+-         };
+-         args->ret = dev->host_pointer_properties(dev->base.handle.device, host_import.handleType,
+-                                              raw_host_map, &props);
+-         if (args->ret == VK_SUCCESS && !(props.memoryTypeBits & (UINT32_C(1) << mem_type_index)))
+-            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-      }
+-      if (args->ret != VK_SUCCESS) {
+-         if (udmabuf_fd >= 0) {
+-            munmap(raw_host_map, alloc_info->allocationSize);
+-            close(udmabuf_fd);
+-         }
+-         if (shareable_linear) {
+-            gpud_venus_linear_settle(alloc_info->allocationSize, false);
+-            vkr_device_memory_record_refusal(ctx, dev, args);
+-         }
+-         return;
+-      }
+-      vkr_linear_remove_struct((VkBaseInStructure *)alloc_info,
+-                               VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+-      host_import.pNext = alloc_info->pNext;
+-      host_import.pHostPointer = raw_host_map;
+-      alloc_info->pNext = &host_import;
+-   }
+-#endif
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+-   if (shareable_linear)
+-      gpud_venus_linear_settle(alloc_info->allocationSize, mem != NULL);
+    if (!mem) {
+       virgl_error("vkr: vkAllocateMemory failed ctx=%u bytes=%" PRIu64 " memory_type=%u reply=%u ret=%d",
+                   ctx->ctx_id, (uint64_t)alloc_info->allocationSize, alloc_info->memoryTypeIndex,
+@@ -592,14 +453,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          close(local_import_info.fd);
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-      if (raw_host_map) {
+-         munmap(raw_host_map, alloc_info->allocationSize);
+-         close(udmabuf_fd);
+-      }
+-#endif
+-      if (shareable_linear && (args->ret == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+-                              args->ret == VK_ERROR_OUT_OF_HOST_MEMORY))
++      if (args->ret == VK_ERROR_OUT_OF_DEVICE_MEMORY || args->ret == VK_ERROR_OUT_OF_HOST_MEMORY)
+          vkr_device_memory_record_refusal(ctx, dev, args);
+       return;
+    }
+@@ -612,14 +466,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       atomic_fetch_add(&ctx->guest_bytes, mem->allocation_size);
+    }
+    mem->might_export = might_export;
+-   mem->linear_map_owns_charge = false;
+-   mem->shareable_linear = shareable_linear;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   mem->raw_host_map = raw_host_map;
+-#endif
+    mem->gbm_bo = gbm_bo;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
+@@ -645,12 +494,8 @@ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   /* Memory over host pointers is freed before its pages may go (the guest mapping, the raw SHM). */
+-   bool host_pages = mem->guest != NULL;
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   host_pages |= mem->raw_host_map != NULL;
+-#endif
+-   if (host_pages) {
++   /* Memory over host pointers is freed before its pages may go (the guest mapping). */
++   if (mem->guest) {
+       struct vkr_device *dev = vkr_device_from_handle(args->device);
+       if (dev != mem->device) {
+          vkr_context_set_fatal(dispatch->data);
+@@ -766,12 +611,6 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+       atomic_fetch_sub(&mem->guest_ctx->guest_bytes, mem->allocation_size);
+       gpud_guest_map_drop(mem->guest);
+    }
+-   if (mem->shareable_linear && !mem->linear_map_owns_charge)
+-      gpud_venus_linear_release(mem->allocation_size);
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   if (mem->raw_host_map)
+-      munmap(mem->raw_host_map, mem->allocation_size);
+-#endif
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+@@ -785,11 +624,6 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                               struct virgl_context_blob *out_blob)
+ {
+    TRACE_FUNC();
+-   if (mem->shareable_linear &&
+-       (!(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE) ||
+-        (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
+-      return false;
+-
+    /* a memory can only be exported once; we don't want two resources to point
+     * to the same storage.
+     */
+@@ -889,15 +723,6 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+       }
+    }
+ 
+-   if (mem->shareable_linear) {
+-      const enum gpud_linear_charge charge = gpud_venus_linear_transfer(fd, mem->allocation_size);
+-      if (charge == GPUD_LINEAR_REFUSED) {
+-         close(fd);
+-         return false;
+-      }
+-      mem->linear_map_owns_charge = charge == GPUD_LINEAR_MAP_OWNS;
+-   }
+-
+    mem->exported = true;
+ 
+    *out_blob = (struct virgl_context_blob){
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 12a0828..2e19a32 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -20,8 +20,6 @@ struct vkr_device_memory {
+    struct vkr_context *guest_ctx;
+ 
+    bool might_export;
+-   bool linear_map_owns_charge;
+-   bool shareable_linear;
+ 
+    uint32_t property_flags;
+    uint32_t valid_fd_types;
+@@ -31,9 +29,6 @@ struct vkr_device_memory {
+ 
+    /* udmabuf backing non-external mappable memory */
+    int udmabuf_fd;
+-#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+-   void *raw_host_map;
+-#endif
+ 
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index da0ed1d..00b9919 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -41,8 +41,9 @@ vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresou
+    if (external && external->handleTypes && external->handleTypes != VKR_LINEAR_HANDLE)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    *shareable = external && external->handleTypes;
+-   if (*shareable)
+-      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++   /* the guest shares it as a dma-buf of its own pages; the host driver binds those pages by host pointer: not external to it */
++   if (external)
++      vkr_linear_remove_struct((VkBaseInStructure *)info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+    vkr_linear_remove_struct((VkBaseInStructure *)info, explicit ?
+                             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT :
+                             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+diff --git a/src/venus/vkr_linear.h b/src/venus/vkr_linear.h
+index 3167205..977dd49 100644
+--- a/src/venus/vkr_linear.h
++++ b/src/venus/vkr_linear.h
+@@ -6,11 +6,8 @@
+ 
+ #define VKR_LINEAR_MODIFIER UINT64_C(0)
+ #define VKR_LINEAR_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+-#define VKR_LINEAR_NATIVE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+ #define VKR_LINEAR_MAX_WIDTH 8192u
+ #define VKR_LINEAR_MAX_HEIGHT 8192u
+-/* Private vkr -> PS5 RADV backing selector; never a guest capability. */
+-#define VKR_LINEAR_NATIVE_SHM_BIT UINT32_C(0x80000000)
+ 
+ static inline bool
+ vkr_linear_buffer(VkBufferCreateFlags flags, VkBufferUsageFlags usage)
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index a5f541d..db56508 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -11,7 +11,6 @@
+ #include "vkr_device.h"
+ #include "vkr_instance.h"
+ #include "vkr_linear.h"
+-#include "gpud_shm.h"
+ 
+ #ifdef HAVE_LINUX_UDMABUF_H
+ #include <fcntl.h>
+@@ -306,34 +305,27 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+    physical_dev->extension_count = advertised_count;
+ }
+ 
++/* The guest's WSI shares LINEAR images and buffers as dma-bufs.  A host driver without dma-buf and DRM format modifiers (PS5 RADV) gets
++ * both as virtual capabilities: the modifier is LINEAR, and the memory is the guest's own pages (guest vram), imported by host pointer,
++ * which the guest kernel exports as the dma-buf. */
+ static void
+ vkr_physical_device_init_linear(struct vkr_physical_device *pdev)
+ {
+-   if (!gpud_venus_linear_enabled() || !pdev->is_opaque_fd_export_supported ||
+-       pdev->EXT_external_memory_dma_buf)
++   if (!pdev->EXT_external_memory_host || pdev->EXT_external_memory_dma_buf)
+       return;
+ 
+    struct vn_physical_device_proc_table *vk = &pdev->proc_table;
+-   const VkPhysicalDeviceExternalImageFormatInfo external = {
+-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+-      .handleType = VKR_LINEAR_NATIVE_HANDLE,
+-   };
+    const VkPhysicalDeviceImageFormatInfo2 info = {
+-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &external,
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+       .format = VK_FORMAT_B8G8R8A8_UNORM, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
+       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+-   VkExternalImageFormatProperties ext_props = {
+-      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+-   };
+    VkImageFormatProperties2 props = {
+-      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props,
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+    };
+    if (vk->GetPhysicalDeviceImageFormatProperties2(pdev->base.handle.physical_device, &info,
+                                                    &props) != VK_SUCCESS ||
+-       !(ext_props.externalMemoryProperties.externalMemoryFeatures &
+-         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
+        props.imageFormatProperties.maxExtent.width < VKR_LINEAR_MAX_WIDTH ||
+        props.imageFormatProperties.maxExtent.height < VKR_LINEAR_MAX_HEIGHT)
+       return;
+@@ -858,9 +850,11 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+    }
+    vkr_linear_remove_struct((VkBaseInStructure *)&info,
+                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+-   info.tiling = VK_IMAGE_TILING_LINEAR;
++   /* the host driver is asked about the image it really makes: LINEAR, over host-pointer memory, not external to it */
+    if (external)
+-      external->handleType = VKR_LINEAR_NATIVE_HANDLE;
++      vkr_linear_remove_struct((VkBaseInStructure *)&info,
++                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   info.tiling = VK_IMAGE_TILING_LINEAR;
+ 
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, &info, args->pImageFormatProperties);
+@@ -875,11 +869,6 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+    VkExternalImageFormatProperties *ext_props = vkr_find_struct(
+       args->pImageFormatProperties->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+    if (external && ext_props) {
+-      if (!(ext_props->externalMemoryProperties.externalMemoryFeatures &
+-            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
+-         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
+-         return;
+-      }
+       ext_props->externalMemoryProperties = (VkExternalMemoryProperties){
+          .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                    VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
+@@ -919,14 +908,8 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+       return;
+    }
+    VkExternalMemoryProperties *props = &args->pExternalBufferProperties->externalMemoryProperties;
+-   *props = (VkExternalMemoryProperties){0};
+-   if (!vkr_linear_buffer(original->flags, original->usage))
+-      return;
+-   VkPhysicalDeviceExternalBufferInfo info = *original;
+-   info.handleType = VKR_LINEAR_NATIVE_HANDLE;
+-   vk->GetPhysicalDeviceExternalBufferProperties(args->physicalDevice, &info,
+-                                                  args->pExternalBufferProperties);
+-   const bool supported = props->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++   /* a transfer buffer over the guest's own pages: the guest kernel exports them */
++   const bool supported = vkr_linear_buffer(original->flags, original->usage);
+    *props = (VkExternalMemoryProperties){
+       .externalMemoryFeatures = supported ?
+          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT : 0,
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index defafa0..3dacdb2 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -43,7 +43,6 @@
+ #define GL_BGRA8_EXT 0x93A1
+ #endif
+ #include <pthread.h>
+-#include "gpud_shm.h"
+ #include "gpud_guest.h"
+ #if PS5WL_PF
+ #include "pf.h"
+@@ -11423,8 +11422,6 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+    if (res->venus_charge)
+       atomic_fetch_sub(&venus_import_bytes, res->venus_charge);
+ #ifndef WIN32
+-   if (res->venus_map_hold)
+-      gpud_shared_map_release(res->venus_map_hold);
+    if (res->venus_imported && res->venus_fd >= 0)
+       close(res->venus_fd);
+    if (res->venus_guest_ops)
+@@ -16591,14 +16588,13 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+                          const struct vrend_renderer_resource_create_args *create_args,
+                          struct vrend_resource **out)
+ {
+-   if (!has_feature(feat_memory_object_fd) || !has_feature(feat_memory_object) ||
+-       args->plane_count != 1 || args->width == 0 || args->height == 0 ||
++   /* only guest pages: an SHM blob (an older guest Mesa without guest vram) has no GPU memory the GL driver could share */
++   if (args->plane_count != 1 || args->width == 0 || args->height == 0 ||
+        args->width > 8192 || args->height > 8192 ||
+        (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
+-        args->modifier != UINT64_MAX) || (res->fd < 0 && res->fd_type != VIRGL_RESOURCE_GUEST_PAGES) ||
++        args->modifier != UINT64_MAX) || res->fd_type != VIRGL_RESOURCE_GUEST_PAGES ||
+        res->map_size == 0)
+-      return vrend_venus_alias_refuse(ctx, args, "unsupported image or GL extension", EOPNOTSUPP);
+-   const bool guest = res->fd_type == VIRGL_RESOURCE_GUEST_PAGES;
++      return vrend_venus_alias_refuse(ctx, args, "not a LINEAR image over guest pages", EOPNOTSUPP);
+ 
+    const struct vkr_alias_format *format = vkr_alias_format(args->format);
+    if (!format) {
+@@ -16616,61 +16612,19 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    struct vrend_resource *gr = vrend_resource_create(create_args);
+    if (!gr)
+       return vrend_venus_alias_refuse(ctx, args, "resource allocation", ENOMEM);
+-   gr->venus_fd = guest ? -1 : dup(res->fd);
+-   if (guest) {
+-      vrend_venus_hold_guest(gr, res);   /* the producer is named by the blob's id; the destructor releases the pages */
+-   } else if (gr->venus_fd < 0) {
+-      const int error = errno;
+-      vrend_renderer_resource_destroy(gr);
+-      return vrend_venus_alias_refuse(ctx, args, "producer fence fd duplication", error);
+-   }
+-   gr->venus_imported = true; /* destructor owns the wait fd on all later paths */
++   gr->venus_fd = -1;
++   vrend_venus_hold_guest(gr, res);   /* the producer is named by the blob's id; the destructor releases the pages */
++   gr->venus_imported = true;
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+-   int fd = guest ? -1 : dup(res->fd);
+    int ret = EOPNOTSUPP;
+    const char *why = NULL; /* set once the refusal has been logged with its numbers */
+    GLenum glerr = GL_NO_ERROR;
+-   const char *step = "no GL context or fd";
+-   if ((!guest && fd < 0) || eglGetCurrentContext() == EGL_NO_CONTEXT)
++   const char *step = "no GL context";
++   if (eglGetCurrentContext() == EGL_NO_CONTEXT)
+       goto fail;
+-   if (guest) {
+-      /* The GL driver binds the texture's memory to the guest's pages themselves (ps5wl_storage_take, a host-pointer import): the
+-       * same pages the Venus producer renders to. */
+-      step = "glTexStorage2D over the guest pages";
+-      glGenTextures(1, &gr->gl_id);
+-      if (!gr->gl_id)
+-         goto fail;
+-      gr->target = GL_TEXTURE_2D;
+-      gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
+-      glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+-      gpud_guest_storage_begin(res->mapped, res->map_size);
+-      glTexStorage2D(GL_TEXTURE_2D, 1, format->gl_internal, args->width, args->height);
+-      const bool taken = gpud_guest_storage_end();
+-      if (format->alpha_one)
+-         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+-      glBindTexture(GL_TEXTURE_2D, 0);
+-      if ((glerr = glGetError()) != GL_NO_ERROR)
+-         goto fail;
+-      if (!taken) {
+-         step = "the GL driver did not take the guest pages";
+-         goto fail;
+-      }
+-      goto bound;
+-   }
+-   step = "glCreateMemoryObjectsEXT";
+-   glCreateMemoryObjectsEXT(1, &gr->memobj);
+-   if (!gr->memobj || (glerr = glGetError()) != GL_NO_ERROR)
+-      goto fail;
+-   gr->storage_bits |= VREND_STORAGE_GL_MEMOBJ;
+-   const GLint dedicated = GL_TRUE;
+-   glMemoryObjectParameterivEXT(gr->memobj, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
+-   step = "glImportMemoryFdEXT";
+-   glImportMemoryFdEXT(gr->memobj, res->map_size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+-   if ((glerr = glGetError()) != GL_NO_ERROR)
+-      goto fail;
+-   fd = -1; /* ownership transferred to GL on successful import */
+-   step = "glGenTextures";
++   /* The GL driver binds the texture's memory to the guest's pages themselves (ps5wl_storage_take, a host-pointer import): the same
++    * pages the Venus producer renders to. */
++   step = "glTexStorage2D over the guest pages";
+    glGenTextures(1, &gr->gl_id);
+    if (!gr->gl_id)
+       goto fail;
+@@ -16678,16 +16632,19 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
+    glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+-   step = "glTexStorageMem2DEXT";
+-   glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, format->gl_internal,
+-                        args->width, args->height, gr->memobj, 0);
++   gpud_guest_storage_begin(res->mapped, res->map_size);
++   glTexStorage2D(GL_TEXTURE_2D, 1, format->gl_internal, args->width, args->height);
++   const bool taken = gpud_guest_storage_end();
+    if (format->alpha_one)
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if ((glerr = glGetError()) != GL_NO_ERROR)
+       goto fail;
++   if (!taken) {
++      step = "the GL driver did not take the guest pages";
++      goto fail;
++   }
+ 
+-bound:;
+    typedef int (*query_fn)(EGLDisplay, EGLContext,
+                             struct mesa_glinterop_export_in *,
+                             struct mesa_glinterop_export_out *);
+@@ -16710,9 +16667,8 @@ bound:;
+       why = "GL texture has a different Vulkan format";
+    else if (proof.tiling != VK_IMAGE_TILING_LINEAR)
+       why = "GL texture is not linear";
+-   else if (!(proof.flags & VK_IMAGE_CREATE_ALIAS_BIT) || !(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+-            proof.width != args->width || proof.height != args->height)
+-      why = "GL texture is not a sampled alias of this size";
++   else if (!(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || proof.width != args->width || proof.height != args->height)
++      why = "GL texture is not a sampled image of this size";
+    else
+       why = vkr_alias_layout(args->width, args->height, stride, offset, res->map_size,
+                              proof.offset, proof.row_pitch, proof.size, proof.allocation_offset);
+@@ -16752,15 +16708,13 @@ bound:;
+    *out = gr;
+    return 0;
+ fail:
+-   if (fd >= 0)
+-      close(fd);
+    vrend_renderer_resource_destroy(gr);
+    if (native)
+       vrend_native_end(native);
+    if (!why) {
+       char detail[160];
+-      snprintf(detail, sizeof(detail), "%s failed (GL error 0x%x, fd %d, map %llu)", step, (unsigned)glerr,
+-               fd, (unsigned long long)res->map_size);
++      snprintf(detail, sizeof(detail), "%s failed (GL error 0x%x, map %llu)", step, (unsigned)glerr,
++               (unsigned long long)res->map_size);
+       return vrend_venus_alias_refuse(ctx, args, detail, ret);
+    }
+    return ret;
+@@ -16810,35 +16764,26 @@ vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+       reason = "nonlinear-modifier";
+       goto fallback;
+    }
+-   /* guest pages are mapped already: the upload reads them in place */
+-   const void *shared_map = guest ? res->mapped : NULL;
+-   void *hold = guest ? NULL : gpud_shared_map_retain(res->fd, mapped, &shared_map);
+-   if (!hold) {
+-      if (!guest && (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size))
+-         goto fallback;
+-      const size_t limit = VENUS_IMPORT_LIMIT;
+-      size_t live = atomic_load(&venus_import_bytes);
+-      if (live > limit || texture_bytes > limit - live) {
+-         reason = "texture-quota";
+-         goto fallback;
+-      }
++   if (!guest && (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size))
++      goto fallback;
++   const size_t limit = VENUS_IMPORT_LIMIT;
++   size_t live = atomic_load(&venus_import_bytes);
++   if (live > limit || texture_bytes > limit - live) {
++      reason = "texture-quota";
++      goto fallback;
+    }
+ 
+    gr = vrend_resource_create(create_args);
+    if (!gr) {
+-      if (hold) {
+-         gpud_shared_map_release(hold);
+-         return ENOMEM;
+-      }
+       reason = "resource-alloc";
+       goto fallback;
+    }
+-   gr->venus_map_hold = hold;
+-   gr->venus_map = shared_map;
+-   gr->venus_fd = hold || guest ? -1 : dup(res->fd);
++   /* guest pages are mapped already: the upload reads them in place; SHM is mapped from its fd at the first upload */
++   gr->venus_map = guest ? res->mapped : NULL;
++   gr->venus_fd = guest ? -1 : dup(res->fd);
+    if (guest)
+       vrend_venus_hold_guest(gr, res);
+-   if (!hold && !guest && gr->venus_fd < 0) {
++   if (!guest && gr->venus_fd < 0) {
+       vrend_renderer_resource_destroy(gr);
+       reason = "fd-dup";
+       goto fallback;
+@@ -16849,10 +16794,8 @@ vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->venus_stride = (uint32_t)stride;
+    /* Charge the texture before letting another decoder allocate. It
+     * remains unpublished until the native allocation and flush succeed. */
+-   if (!hold) {
+-      gr->venus_charge = (size_t)texture_bytes;
+-      atomic_fetch_add(&venus_import_bytes, gr->venus_charge);
+-   }
++   gr->venus_charge = (size_t)texture_bytes;
++   atomic_fetch_add(&venus_import_bytes, gr->venus_charge);
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+    if (native && !strcmp(ctx->debug_name, "slow-native-venus-upload")) {
+@@ -16869,8 +16812,6 @@ vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+    vrend_native_end(native);
+    if (ret) {
+       vrend_renderer_resource_destroy(gr);
+-      if (hold)
+-         return ret;
+       reason = "texture-alloc";
+       goto fallback;
+    }
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index e619c00..8075f59 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -121,7 +121,6 @@ struct vrend_resource {
+    bool is_imported;
+    /* Prefer a retained native SHM mapping; legacy imports mmap per upload. */
+    const uint8_t *venus_map;
+-   void *venus_map_hold;
+    size_t venus_span;
+    size_t venus_offset;
+    size_t venus_charge;

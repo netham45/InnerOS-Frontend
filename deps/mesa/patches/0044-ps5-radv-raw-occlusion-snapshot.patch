@@ -3,9 +3,11 @@ radv/ps5: let the foreground occlusion oracle inspect raw backend counters
 This private diagnostic is called after the oracle's fence retires. It does
 not read query memory on the normal render path and does not change results.
 
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index 5852166..97f2489 100644
 --- a/src/amd/vulkan/radv_query.c
 +++ b/src/amd/vulkan/radv_query.c
-@@ -2035,6 +2035,36 @@
+@@ -2021,6 +2021,36 @@ radv_reset_query_pool(struct radv_device *device, struct radv_query_pool *pool,
     }
  }
  
@@ -42,11 +44,13 @@ not read query memory on the normal render path and does not change results.
  static void
  radv_destroy_query_pool(struct radv_device *device, const VkAllocationCallbacks *pAllocator,
                          struct radv_query_pool *pool)
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index 2b0d640..ef1a371 100644
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -9,6 +9,7 @@
+@@ -8,6 +8,7 @@
+ 		ps5wl_radv_memory_direct;
  		ps5wl_radv_memory_by_device;
- 		ps5wl_radv_memory_donated;
  		ps5wl_radv_direct_free_total;
 +		ps5wl_radv_occlusion_snapshot;
  		ps5wl_radv_pipeline_profile;

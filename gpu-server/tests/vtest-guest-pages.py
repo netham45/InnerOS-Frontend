@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Guest pages on the vtest wire (gpud_guest.h): GET_PARAM(0x10A7), SET_LIMITS, the pool chunks (GIVE/TAKE/SUBSCRIBE), Venus blobs over guest
+pages (RESOURCE_CREATE_BLOB_PAGES in run chunks), their import into another context by id, GUEST_BLOB proofs by id on a connection without a
+context (a lost context's 1,100 blobs too), CONTEXT_CLOSING, refused overlapping hand-overs and GUEST_PAGES_RELEASE (EBUSY while contexts live).
+A sparse file stands for guest RAM (GPUD_GUEST_MEM); the Venus capset must say use_guest_vram.
+
+usage: vtest-guest-pages.py [path-to-gpud-host]    (default build/gpud/host/install/bin/gpud-host; needs a Vulkan ICD, e.g. lavapipe)
+"""
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+CREATE_RENDERER, RES_UNREF, PING, PROTOCOL_VERSION, GET_PARAM, GET_CAPSET, CONTEXT_INIT = 8, 3, 10, 11, 15, 16, 17
+IMPORT, RETIRE = 0x100, 0x110
+PARAM_GUEST_GPU = 0x10A7
+SET_LIMITS, SIZE_3D, CREATE_STORAGE, BLOB_PAGES, POOL_GIVE, POOL_TAKE, POOL_SUBSCRIBE, PAGES_RELEASE = 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127
+BLOB_HOST3D = 2
+ENOENT, EBUSY, EINVAL = 2, 16, 22
+MIB = 1 << 20
+CHUNK = 64 * MIB
+failures = []
+
+
+def check(name, ok, detail=''):
+    print(('ok   ' if ok else 'FAIL ') + name + (' ' + str(detail) if detail else ''))
+    if not ok:
+        failures.append(name)
+
+
+class Conn:
+    def __init__(self, path, name, capset=None):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(10)
+        self.s.connect(str(path))
+        raw = name.encode() + b'\0'
+        self.s.sendall(struct.pack('=II', len(raw), CREATE_RENDERER) + raw)
+        self.send(PROTOCOL_VERSION, [4])
+        assert self.recv(PROTOCOL_VERSION, 1) == (4,)
+        if capset is not None:
+            self.send(CONTEXT_INIT, [capset])
+
+    def send(self, cmd, words=()):
+        self.s.sendall(struct.pack('=II', len(words), cmd) + struct.pack('=%dI' % len(words), *words))
+
+    def recv(self, cmd, count):
+        want = (count + 2) * 4
+        data = bytearray()
+        while len(data) < want:
+            part = self.s.recv(want - len(data))
+            if not part:
+                raise RuntimeError('vtest EOF')
+            data.extend(part)
+        values = struct.unpack('=%dI' % (count + 2), data)
+        assert values[:2] == (count, cmd), values
+        return values[2:]
+
+    def recv_any(self, cmd):
+        head = self.s.recv(8, socket.MSG_WAITALL)
+        count, got = struct.unpack('=II', head)
+        assert got == cmd, (got, cmd)
+        return struct.unpack('=%dI' % count, self.s.recv(4 * count, socket.MSG_WAITALL)) if count else ()
+
+
+def run_chunks(conn, cmd, lead, runs, per=128):
+    """Send `runs` [(addr, length)] after the `lead` words in chunks of `per`; returns every reply."""
+    replies = []
+    for start in range(0, len(runs), per):
+        part = runs[start:start + per]
+        words = list(lead) + [len(runs), start, len(part)]
+        for addr, length in part:
+            words += [addr & 0xffffffff, addr >> 32, length]
+        conn.send(cmd, words)
+        replies.append(conn.recv_any(cmd))
+    return replies
+
+
+def chunk_runs(index):
+    base = 256 * MIB + index * CHUNK
+    return [(base + (3 - r) * 16 * MIB, 16 * MIB) for r in range(4)]
+
+
+def main():
+    exe = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / 'build/gpud/host/install/bin/gpud-host'
+    tmp = Path(tempfile.mkdtemp(prefix='vtest-guest-pages-', dir=os.environ.get('TMPDIR', '.')))
+    guest = tmp / 'guest-ram'
+    with open(guest, 'wb') as f:
+        f.truncate(1024 * MIB)
+    env = dict(os.environ)
+    env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
+    env['GPUD_GUEST_MEM'] = str(guest)
+    env.setdefault('PS5WL_GPUD_TEST_VIRGL', '1')
+    server = subprocess.Popen([str(exe), str(tmp / 'vtest'), str(tmp / 'render')], env=env, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            if (tmp / 'vtest').exists():
+                break
+            if server.poll() is not None:
+                raise RuntimeError('gpud-host exited: ' + server.stderr.read())
+            time.sleep(0.05)
+        anchor = Conn(tmp / 'vtest', 'anchor')
+        anchor.send(GET_PARAM, [PARAM_GUEST_GPU])
+        check('get_param_guest_gpu', anchor.recv(GET_PARAM, 2) == (1, 1))
+        anchor.send(SET_LIMITS, [3 << 30 & 0xffffffff, 0, 1 << 30, 0])
+        check('set_limits', anchor.recv(SET_LIMITS, 1) == (0,))
+
+        sub = Conn(tmp / 'vtest', 'pool-subscriber')
+        sub.send(POOL_SUBSCRIBE)
+        check('subscribe_initial_wanted_4', sub.recv(POOL_SUBSCRIBE, 1) == (4,))
+
+        # any free index may be given and any empty chunk taken back, in any order
+        for i in (2, 0, 3, 1):
+            check('give_chunk_%d' % i, run_chunks(anchor, POOL_GIVE, [i], chunk_runs(i), per=3) == [(0,), (0,)])
+        check('give_present_refused', run_chunks(anchor, POOL_GIVE, [2], chunk_runs(5)) == [(EINVAL,)])
+        check('give_overlapping_pages_refused', run_chunks(anchor, POOL_GIVE, [6], chunk_runs(1)) == [(EINVAL,)])
+        anchor.send(POOL_TAKE, [1])
+        check('take_middle', anchor.recv(POOL_TAKE, 1) == (0,))
+        anchor.send(POOL_TAKE, [1])
+        check('take_absent_refused', anchor.recv(POOL_TAKE, 1) == (EINVAL,))
+        check('give_again', run_chunks(anchor, POOL_GIVE, [1], chunk_runs(1)) == [(0,)])
+        anchor.send(PAGES_RELEASE)
+        status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+        check('mapped_bytes_pool', (status, lo | hi << 32) == (0, 4 * CHUNK), (status, lo | hi << 32))
+
+        a = Conn(tmp / 'vtest', 'venus-a', capset=4)
+        a.send(GET_CAPSET, [4, 0])
+        caps = a.recv_any(GET_CAPSET)
+        check('venus_capset_use_guest_vram', caps[0] == 1 and caps[-1] == 1, caps[-1] if caps else None)
+
+        size = 64 * 1024
+        runs = [(600 * MIB, 32 * 1024), (700 * MIB + 16 * 1024, 32 * 1024)]
+        replies = run_chunks(a, BLOB_PAGES, [BLOB_HOST3D, 1, size, 0, 0, 0], runs, per=1)
+        check('blob_pages_chunk_reply', replies[0] == (0,), replies)
+        check('blob_pages_final_reply', len(replies[1]) == 2 and replies[1][0] == 0 and replies[1][1] >= 0x80000000, replies[1])
+        res = replies[1][1]
+        anchor.send(PAGES_RELEASE)
+        status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+        check('mapped_bytes_with_blob', lo | hi << 32 == 4 * CHUNK + 64 * 1024, lo | hi << 32)
+        bad = run_chunks(a, BLOB_PAGES, [BLOB_HOST3D, 1, size, 0, 0, 0], [(2048, 16 * 1024)])
+        check('blob_pages_unaligned_run_refused', bad == [(EINVAL, 0)], bad)
+        bad = run_chunks(a, BLOB_PAGES, [BLOB_HOST3D, 1, size, 0, 0, 0], [(700 * MIB, 64 * 1024)])
+        check('blob_pages_over_live_blob_refused', bad == [(EINVAL, 0)], bad)
+        bad = run_chunks(a, BLOB_PAGES, [BLOB_HOST3D, 1, size, 0, 0, 0], [(256 * MIB, 64 * 1024)])
+        check('blob_pages_over_pool_chunk_refused', bad == [(EINVAL, 0)], bad)
+        anchor.send(PAGES_RELEASE)
+        check('release_busy_with_contexts', anchor.recv(PAGES_RELEASE, 3)[0] == EBUSY)
+
+        b = Conn(tmp / 'vtest', 'venus-b', capset=4)
+        b.send(IMPORT, [res, size, 0, 1])
+        check('import_by_id', b.recv(IMPORT, 1) == (0,))
+        b.send(IMPORT, [0xffffffff, size, 0, 1])
+        check('import_unknown_refused', b.recv(IMPORT, 1) == (ENOENT,))
+        b.send(IMPORT, [res, 2 * size, 0, 1])
+        check('import_oversize_refused', b.recv(IMPORT, 1) == (EINVAL,))
+
+        nonce = [0]
+
+        def proof(ident, wait=3.0):
+            """GUEST_BLOB [6, id, nonce] on the anchor (no context): the blob's pages by id, independent of its owner's connection."""
+            deadline = time.time() + wait
+            while True:
+                nonce[0] += 1
+                anchor.send(RETIRE, [6, ident, nonce[0], 0])
+                status = anchor.recv(RETIRE, 5)
+                if status[0] != 1 or time.time() > deadline:
+                    return status[0]
+                time.sleep(0.02)
+
+        b.send(RES_UNREF, [res])
+        check('importer_gone_creator_holds', proof(res, 0.2) == 1)
+        anchor.send(PAGES_RELEASE)
+        status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+        check('creator_still_mapped', lo | hi << 32 == 4 * CHUNK + 64 * 1024, lo | hi << 32)
+        a.send(RES_UNREF, [res])
+        check('blob_proof_done', proof(res) == 0)
+        check('blob_proof_reported_once', proof(res) == 2)
+        anchor.send(PAGES_RELEASE)
+        status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+        check('blob_unmapped', lo | hi << 32 == 4 * CHUNK, lo | hi << 32)
+        b.send(IMPORT, [res, size, 0, 1])
+        check('import_after_unref_refused', b.recv(IMPORT, 1) == (ENOENT,))
+
+        # a lost context: its connection closes with 1,100 live blobs and no UNREF; every one is still proved by id on the anchor
+        lost = Conn(tmp / 'vtest', 'venus-lost', capset=4)
+        ids = []
+        for i in range(1100):
+            replies = run_chunks(lost, BLOB_PAGES, [BLOB_HOST3D, 1, 16 * 1024, 0, 0, 0], [(800 * MIB + i * 16 * 1024, 16 * 1024)])
+            ids.append(replies[0][1] if replies[0][0] == 0 else 0)
+        check('lost_context_blobs_created', all(ids), sum(1 for i in ids if not i))
+        lost.s.close()
+        outcomes = [proof(i, 5.0) for i in ids]
+        check('lost_context_every_blob_proved', outcomes == [0] * len(ids), sorted(set(outcomes)))
+
+        # CONTEXT_CLOSING: no reply bytes; the connection stays for its UNREFs
+        closing = Conn(tmp / 'vtest', 'venus-closing', capset=4)
+        replies = run_chunks(closing, BLOB_PAGES, [BLOB_HOST3D, 1, size, 0, 0, 0], [(900 * MIB, 64 * 1024)])
+        closing.send(0x128)
+        closing.send(PING)
+        check('closing_has_no_reply', closing.recv(PING, 0) == ())
+        closing.send(RES_UNREF, [replies[0][1]])
+        outcome = proof(replies[0][1])
+        check('closing_blob_proved', outcome == 0, outcome)
+        closing.s.close()
+
+        anchor.send(SIZE_3D, [0, 2, 1, 0x2, 256, 256, 1, 1, 0, 0, 0])
+        status = anchor.recv(SIZE_3D, 4)
+        check('size_3d_answers', status[0] in (0, 19), status)   # 19 = ENODEV: no virgl renderer in this server
+        gl = None
+        if status[0] == 0:
+            # a GL driver that does not take guest storage (no ps5wl_storage_take): the create is refused and the pages are unmapped again
+            gl = Conn(tmp / 'vtest', 'virgl', capset=2)
+            args = [7, 2, 1, 0x2, 256, 256, 1, 1, 0, 0, 0]
+            replies = run_chunks(gl, CREATE_STORAGE, args, [(800 * MIB, 256 * 1024)])
+            anchor.send(PAGES_RELEASE)
+            status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+            check('storage_not_taken_refused_and_unmapped', replies == [(EINVAL,)] and lo | hi << 32 == 4 * CHUNK, (replies, lo | hi << 32))
+            gl.send(PING)
+            check('alive_virgl', gl.recv(PING, 0) == ())
+
+        for i in (0, 3, 1, 2):
+            anchor.send(POOL_TAKE, [i])
+            check('take_chunk_%d' % i, anchor.recv(POOL_TAKE, 1) == (0,))
+        for name, c in (('venus_a', a), ('venus_b', b), ('anchor', anchor)):
+            c.send(PING)
+            check('alive_' + name, c.recv(PING, 0) == ())
+        a.s.close()
+        b.s.close()
+        if gl:
+            gl.s.close()
+        deadline = time.time() + 10
+        while True:
+            anchor.send(PAGES_RELEASE)
+            status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+            if status == 0 or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        check('nothing_mapped', (status, lo | hi << 32) == (0, 0), (status, lo | hi << 32))
+        sub.s.close()
+    finally:
+        server.terminate()
+        try:
+            server.wait(10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+        for p in tmp.iterdir():
+            p.unlink()
+        tmp.rmdir()
+    if failures:
+        print('FAILED:', ' '.join(failures))
+        return 1
+    print('vtest-guest-pages: PASS')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

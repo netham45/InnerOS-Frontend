@@ -1,0 +1,138 @@
+zink: a resource's memory is the guest storage the GPU server hands over; a size probe reports what it needs
+
+The guest's desktop OpenGL resources live in guest RAM: the guest kernel asks the GPU server once per shape how much a resource needs
+(LKL_SIZE_3D), allocates the pages itself and creates the resource on them (LKL_CREATE_3D_STORAGE). The server answers both through
+Zink, on the thread creating the resource (gpu-server/include/ps5wl_gpu_guest.h; weak, absent in any other process):
+
+ - ps5wl_storage_probe(bytes, alignment): a size probe is running. Zink reports what a host-memory import of the resource needs (its
+   memory requirements in whole import pages, aligned at least to the import alignment) and allocates nothing.
+ - ps5wl_storage_take(&va, &bytes): the resource's memory is that guest RAM, mapped by the server. Zink creates the resource for a
+   host-memory import and imports va/bytes as an allocation of its own (VkImportMemoryHostPointerInfoEXT, never suballocated, never
+   cached); storage too small or misaligned fails the resource.
+
+Only memory Zink would allocate for one resource qualifies: not an import, not sparse, not a dma-buf or video surface. On the PS5 a
+scanout image on guest storage stays a scanout image: RADV reports the extent of guest RAM that is one piece.
+
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index cd30b89..be9f1f1 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1018,8 +1018,33 @@ struct mem_alloc_info {
+    const void *user_mem;
+    VkExternalMemoryHandleTypeFlags external;
+    VkExternalMemoryHandleTypeFlags export_types;
++   /* user_mem is guest storage the GPU server handed over (ps5wl_storage_take), guest_storage_bytes long */
++   bool guest_storage;
++   uint64_t guest_storage_bytes;
++   /* the resource may take guest storage or answer a size probe (zink_guest_storage_eligible) */
++   bool guest_storage_eligible;
+ };
+ 
++#ifndef _WIN32
++/* The GPU server's guest storage (gpu-server/include/ps5wl_gpu_guest.h; weak: absent in any other process). Both are per thread and
++ * one-shot, answered for the resource the server is creating on this thread right now:
++ *  - ps5wl_storage_take: the guest RAM this resource's memory must be (va, bytes, mapped by the server); its memory is then that
++ *    pointer, imported as host memory in an allocation of its own (never a suballocation, never Zink's memory).
++ *  - ps5wl_storage_probe: a size probe is running; the call reports what such an import needs and nothing is allocated. */
++extern int ps5wl_storage_take(void **va, uint64_t *bytes) __attribute__((weak));
++extern int ps5wl_storage_probe(uint64_t required_bytes, uint64_t alignment) __attribute__((weak));
++
++/* Guest storage can only be memory Zink would allocate itself for one resource: not an import, not sparse, not shared out as a dma-buf
++ * or video surface, and the driver must import host memory. */
++static bool
++zink_guest_storage_eligible(const struct zink_screen *screen, const struct pipe_resource *templ, const struct winsys_handle *whandle,
++                            const void *user_mem, const void *loader_private)
++{
++   return (ps5wl_storage_take || ps5wl_storage_probe) && screen->info.have_EXT_external_memory_host && !whandle && !user_mem &&
++          !loader_private && !(templ->flags & PIPE_RESOURCE_FLAG_SPARSE) && !(templ->bind & (ZINK_BIND_VIDEO | ZINK_BIND_DMABUF));
++}
++#endif
++
+ static inline bool
+ get_export_flags(struct zink_screen *screen, const struct pipe_resource *templ, struct mem_alloc_info *alloc_info)
+ {
+@@ -1282,6 +1307,27 @@ allocate_bo_and_update_obj(struct zink_screen *screen, const struct pipe_resourc
+                            VkMemoryRequirements *reqs, struct zink_resource_object *obj,
+                            struct mem_alloc_info *alloc_info)
+ {
++#ifndef _WIN32
++   if (alloc_info->guest_storage_eligible) {
++      /* A host-memory import is whole pages at an address aligned for the resource. */
++      const VkDeviceSize page = screen->info.ext_host_mem_props.minImportedHostPointerAlignment;
++      const uint64_t bytes = align64(reqs->size, page), alignment = MAX2(reqs->alignment, page);
++      if (alloc_info->guest_storage) {
++         /* An image made for an import has no compression metadata, so it needs no more than the probe reported for the plain one. */
++         if (alloc_info->guest_storage_bytes < bytes || (uintptr_t)alloc_info->user_mem % alignment ||
++             alloc_info->guest_storage_bytes % page) {
++            mesa_loge("ZINK: guest storage %p+%" PRIu64 " cannot hold %" PRIu64 " bytes aligned to %" PRIu64, alloc_info->user_mem,
++                      alloc_info->guest_storage_bytes, bytes, alignment);
++            return roc_fail_and_cleanup_object;
++         }
++         /* The import is all of the storage; Vulkan forbids naming the image of a host-memory import as dedicated. */
++         reqs->size = alloc_info->guest_storage_bytes;
++         alloc_info->need_dedicated = false;
++      } else if (ps5wl_storage_probe && ps5wl_storage_probe(bytes, alignment)) {
++         return roc_fail_and_cleanup_object;
++      }
++   }
++#endif
+    if (!update_alloc_info_flags(screen, templ, reqs, alloc_info))
+       return roc_fail_and_free_object;
+ 
+@@ -1671,9 +1717,10 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+    const bool ps5_wanted = ps5_scanout_wanted && ps5_scanout_wanted();
+    uint32_t ps5_why = 0;
+    ps5_why |= (!ps5_radv_memory_direct) << 0;
+-   ps5_why |= (alloc_info->user_mem != NULL) << 1;
++   /* Guest storage is the screen buffer the guest gave one piece of RAM: RADV reports its extent like its own (ps5wl_radv_memory_direct). */
++   ps5_why |= (alloc_info->user_mem != NULL && !alloc_info->guest_storage) << 1;
+    ps5_why |= (alloc_info->whandle != NULL) << 2;
+-   ps5_why |= (alloc_info->external != 0) << 3;
++   ps5_why |= (alloc_info->external != 0 && !alloc_info->guest_storage) << 3;
+    ps5_why |= (!ps5_scanout_wanted) << 6;
+    ps5_why |= (!ps5_wanted) << 7;
+    ps5_why |= (ici.format != VK_FORMAT_R8G8B8A8_UNORM &&
+@@ -1815,6 +1862,18 @@ resource_object_create(struct zink_screen *screen, const struct pipe_resource *t
+       .shared = templ->bind & PIPE_BIND_SHARED,
+       .user_mem = user_mem
+    };
++#ifndef _WIN32
++   alloc_info.guest_storage_eligible = zink_guest_storage_eligible(screen, templ, whandle, user_mem, loader_private);
++   void *storage = NULL;
++   uint64_t storage_bytes = 0;
++   if (alloc_info.guest_storage_eligible && ps5wl_storage_take && ps5wl_storage_take(&storage, &storage_bytes)) {
++      alloc_info.user_mem = storage;
++      alloc_info.guest_storage = true;
++      alloc_info.guest_storage_bytes = storage_bytes;
++      /* Never shared out as Zink's own memory: the import is the GPU server's mapping. */
++      alloc_info.shared = false;
++   }
++#endif
+ 
+    /* figure out aux plane count */
+    if (whandle && whandle->plane >= util_format_get_num_planes(whandle->format))
+@@ -1932,6 +1991,24 @@ resource_create(struct pipe_screen *pscreen,
+    }
+ #endif
+ 
++#ifndef _WIN32
++   /* A texture on the GPU server's guest storage keeps those pages for its whole life. A new backing object (add_resource_bind: the
++    * first use as a storage image or in another format) would be Zink's own memory while the guest's pages stay mapped and unused: the
++    * texture held twice, and no longer where the guest's pages are. Create it with those uses from the start where the format has
++    * them: storage where it supports storage images, another format where it has an sRGB twin (the size probe sees the same
++    * template, so it reports what the take then gets). */
++   if (templ->target != PIPE_BUFFER && zink_guest_storage_eligible(screen, templ, whandle, user_mem, loader_private)) {
++      unsigned uses = 0;
++      if (util_res_sample_count(templ) <= 1 &&
++          (zink_get_format_props(screen, templ->format)->optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
++         uses |= PIPE_BIND_SHADER_IMAGE;
++      if (util_format_is_srgb(templ->format) || util_format_srgb(templ->format) != PIPE_FORMAT_NONE)
++         uses |= ZINK_BIND_MUTABLE;
++      templ2.bind |= uses;
++      res->base.b.bind |= uses;
++   }
++#endif
++
+ #ifdef HAVE_LIBDRM
+    if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
+       struct winsys_handle handle;

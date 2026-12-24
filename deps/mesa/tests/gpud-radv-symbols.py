@@ -2,7 +2,7 @@
 """Every RADV symbol the frontend resolves by name (ps5wl_vulkan_symbol("...")) must be on libvulkan's export list.
 
 gpud looks up its hooks with dlsym; a name the version script (src/amd/vulkan/vulkan_ps5.sym) does not export resolves to NULL and the feature behind it is
-silently off (the balloon policy checks its hooks at start and logs the missing ones).  The export list is the recipe's plus what deps/mesa/patches add: this
+silently off.  The export list is the recipe's plus what deps/mesa/patches add: this
 reads the names (and wildcards) from every vulkan_ps5.sym hunk of the patch stack, so a hook added without its export line fails here, before a release does.
 Host check, no Mesa build: python3 deps/mesa/tests/gpud-radv-symbols.py
 """
@@ -30,9 +30,4 @@ print(f'{len(used)} resolved names, {len(exported)} export lines')
 if missing:
     print('NOT EXPORTED by vulkan_ps5.sym:', ' '.join(missing))
     sys.exit(1)
-for needed in ('ps5wl_radv_balloon_set_ctl', 'ps5wl_radv_balloon_lent_bytes', 'ps5wl_radv_balloon_reap', 'ps5wl_radv_balloon_reap_orphans',
-               'ps5wl_radv_balloon_take_starved', 'ps5wl_radv_balloon_waiting_bytes', 'ps5wl_radv_direct_free_total'):
-    if needed not in used:
-        print('the balloon policy no longer resolves', needed)
-        sys.exit(1)
 print('ok')

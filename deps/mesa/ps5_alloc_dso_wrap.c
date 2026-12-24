@@ -157,23 +157,49 @@ size_t __wrap_malloc_usable_size(void *ptr)
 }
 
 /* C++ operator new / delete.  The SDK's live in libSceLibcInternal beside malloc, on the same mspace behind the same mutex, and they are not malloc/free references
- * the wraps above can reach: ACO's std containers and every other `new` of the Mesa DSOs went straight to that mutex (the compile rings sleep on it).  A `new` of
- * up to 2 KiB, 16-byte aligned, is served by the payload's slab (ps5wl_cxx_new); everything else, and every failure, is the SDK's own operator new (which keeps its
- * new_handler / bad_alloc behaviour).  A `delete` first asks whether the block is the payload's (slab or large-block heap: ps5wl_free_owned, so a block of `malloc`
+ * the wraps above can reach: ACO's std containers and every other `new` of the Mesa DSOs went straight to that mutex (the compile rings sleep on it).  A `new`
+ * aligned to at most 16 bytes is the payload's (ps5wl_cxx_new: its slab or large-block heap); when that returns NULL both heaps are full, and the `new` fails
+ * there and then (std::bad_alloc, or NULL for the nothrow forms) instead of taking the SDK's allocator, which would put Mesa's memory beyond the payload's
+ * limits.  An over-aligned `new`, or any `new` in a payload without ps5wl_cxx_new, is the SDK's own.  A `delete` first asks whether the block is the payload's
+ * (ps5wl_free_owned, so a block of `malloc`
  * deleted by `delete` is freed right too) and otherwise calls the SDK's operator delete, which is what a block of the SDK's operator new needs.  Every delete form the SDK
  * exports is wrapped (a slab block must never reach one of them unwrapped); the census is not told about C++ blocks, as before. */
 extern void *ps5wl_cxx_new(size_t) __attribute__((weak));
 extern _Bool ps5wl_free_owned(void *) __attribute__((weak));
-static inline void *cxx_small(size_t n, size_t align) { return ps5wl_cxx_new && align <= 16 ? ps5wl_cxx_new(n) : (void *)0; }
+static inline int cxx_payload(size_t align) { return ps5wl_cxx_new && align <= 16; }
 static inline int cxx_owned(void *p) { return ps5wl_free_owned && ps5wl_free_owned(p); }
 
-#define CXX_NEW(m) extern void *__real_##m(size_t); void *__wrap_##m(size_t n) { void *p = cxx_small(n, 1); return p ? p : __real_##m(n); }
+/* throw std::bad_alloc() from C (Itanium C++ ABI, as libc++ and libstdc++ both implement it): the exception object is the class's vtable pointer
+ * (std::exception has no data), which points past the vtable's offset-to-top and typeinfo words.  build.py compiles this file with -fexceptions,
+ * so the unwinder can cross this frame. */
+extern void *__cxa_allocate_exception(size_t);
+extern void __cxa_throw(void *, void *, void (*)(void *)) __attribute__((noreturn));
+extern char _ZTISt9bad_alloc[];
+extern char _ZTVSt9bad_alloc[];
+extern void _ZNSt9bad_allocD1Ev(void *);
+__attribute__((noreturn, noinline)) static void cxx_throw_bad_alloc(void)
+{
+    void **const exception = __cxa_allocate_exception(sizeof(void *));
+    *exception = _ZTVSt9bad_alloc + 2 * sizeof(void *);
+    __cxa_throw(exception, _ZTISt9bad_alloc, _ZNSt9bad_allocD1Ev);
+}
+
+#define CXX_NEW(m) extern void *__real_##m(size_t); \
+    void *__wrap_##m(size_t n) { \
+        if (!cxx_payload(1)) return __real_##m(n); \
+        void *p = ps5wl_cxx_new(n); \
+        if (!p) cxx_throw_bad_alloc(); \
+        return p; }
 #define CXX_NEW_NT(m) extern void *__real_##m(size_t, const void *); \
-    void *__wrap_##m(size_t n, const void *nt) { void *p = cxx_small(n, 1); return p ? p : __real_##m(n, nt); }
+    void *__wrap_##m(size_t n, const void *nt) { return cxx_payload(1) ? ps5wl_cxx_new(n) : __real_##m(n, nt); }
 #define CXX_NEW_AL(m) extern void *__real_##m(size_t, size_t); \
-    void *__wrap_##m(size_t n, size_t al) { void *p = cxx_small(n, al); return p ? p : __real_##m(n, al); }
+    void *__wrap_##m(size_t n, size_t al) { \
+        if (!cxx_payload(al)) return __real_##m(n, al); \
+        void *p = ps5wl_cxx_new(n); \
+        if (!p) cxx_throw_bad_alloc(); \
+        return p; }
 #define CXX_NEW_AL_NT(m) extern void *__real_##m(size_t, size_t, const void *); \
-    void *__wrap_##m(size_t n, size_t al, const void *nt) { void *p = cxx_small(n, al); return p ? p : __real_##m(n, al, nt); }
+    void *__wrap_##m(size_t n, size_t al, const void *nt) { return cxx_payload(al) ? ps5wl_cxx_new(n) : __real_##m(n, al, nt); }
 CXX_NEW(_Znwm)
 CXX_NEW(_Znam)
 CXX_NEW_NT(_ZnwmRKSt9nothrow_t)

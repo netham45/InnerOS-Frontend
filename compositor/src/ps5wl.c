@@ -24,6 +24,7 @@
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/color.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_cursor.h>
@@ -112,46 +113,6 @@ static uint64_t gpud_guest_now_ns(void)
 }
 #endif
 
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_DMEMPOOL_QUERY_BO)
-extern int ps5wl_core_ctl(unsigned op, void *args);
-
-static bool venus_direct_available(void)
-{
-	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_QUERY_BO };
-	return ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a) == 0;
-}
-
-static uint64_t venus_direct_register(void *address, uint64_t bytes)
-{
-	struct lkl_ctl_dmempool_args a = {
-		.size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = (uintptr_t)address, .len = bytes,
-	};
-	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
-	if (rc)
-		ps5log("gpud venus Direct registration refused bytes=%llu errno=%d why=%u",
-			(unsigned long long)bytes, -rc, a.why);
-	return rc == 0 ? a.handle : 0;
-}
-
-static bool venus_direct_release(uint64_t handle)
-{
-	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_RELEASE, .handle = handle };
-	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
-	/* HALT/drop invalidates the generation before the core releases its last
-	 * mapping. A stale handle cannot name a new registration. */
-	return rc == 0 || rc == -ENOENT;
-}
-#endif
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_BALLOON_GET)
-extern int ps5wl_core_ctl(unsigned op, void *args);
-static int balloon_core_ctl(unsigned op, void *args)
-{
-    if (op != LKL_CTL_BALLOON)
-        return -EINVAL;
-    return ps5wl_core_ctl(op, args);
-}
-#endif
-
 /* For brevity's sake, struct members are annotated where they are used. */
 enum tinywl_cursor_mode {
 	TINYWL_CURSOR_PASSTHROUGH,
@@ -180,6 +141,10 @@ struct tinywl_server {
 	unsigned renderer_recovered;         /* losses survived since start */
 	/* An unrecoverable GPU loss (server_gpu_dead): the guest is shut down through its own power button, not killed. The state and the clock of the bounded exit live on the session thread. */
 	struct wlr_scene *scene;
+	/* Every output frame is encoded with the sRGB transfer function: wlroots then draws in one pass through the sRGB view of the render buffer. Its default (gamma
+	 * 2.2) takes two passes and an FP16 blend image the size of the screen per render buffer (64 MiB each at 4K, from the direct pool). */
+	struct wlr_color_transform *output_srgb;
+	struct wlr_scene_output_state_options output_options;
 	struct wlr_scene_output_layout *scene_layout;
 #ifdef PS5WL_PS5
 	struct ps5_zc_scanout *zc_scanout;
@@ -2025,7 +1990,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #endif
 		/* The 213 s and 1064 s stalls named only "output_frame": the watchdog now names which stretch of it is stuck. */
 		struct ps5_safety_marker build_marker = ps5_safety_marker_enter("output_frame:scene_build");
-		built = wlr_scene_output_build_state(scene_output, &state, NULL);
+		built = wlr_scene_output_build_state(scene_output, &state, &output->server->output_options);
 		ps5_safety_marker_leave(build_marker);
 #if PS5WL_PF
 		if (pf_build || PS5WL_DISPLAY_PIPE) {
@@ -2063,7 +2028,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		server_gpu_dead(output->server, built ? "Vulkan output commit failed" : "Vulkan scene build failed");
 #else
 	if (!output->server->renderer_recovering && !server_gpu_is_dead(output->server))
-		wlr_scene_output_commit(scene_output, NULL);
+		wlr_scene_output_commit(scene_output, &output->server->output_options);
 #endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	cpu_clock_valid &= clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end) == 0;
@@ -3035,16 +3000,6 @@ static int compositor_main(int argc, char *argv[]) {
 		if (setenv("XDG_RUNTIME_DIR", runtime_dir, 1))
 			return 1;
 	}
-	/* Keep RADV's split heaps rather than changing Venus's heap layout: one unified heap made
-	 * every memory type device-local and broke the scanout image export (pf74, no display). */
-	char override_vram[16];
-	snprintf(override_vram, sizeof(override_vram), "%u", ps5wl_radv_vram_mib());
-	if (setenv("override_vram_size", override_vram, 1)) {
-		ps5log("cannot set override_vram_size errno=%d", errno);
-		return 1;
-	}
-	ps5log("RADV device-local target %u MiB (override_vram_size=%s MiB)",
-		ps5wl_runtime.vram_mib, override_vram);
 	{
 		/* The title's flexible partition (param.json kernel.flexibleMemorySize): heap, stacks and RADV SHM come from it. */
 		extern int sceKernelConfiguredFlexibleMemorySize(size_t *size);
@@ -3154,14 +3109,6 @@ static int compositor_main(int argc, char *argv[]) {
 	char vtest_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	char render_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	struct ps5wl_gpud_config gpu_config = {0};
-#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_DMEMPOOL_QUERY_BO)
-	gpu_config.direct_available = venus_direct_available;
-	gpu_config.direct_register = venus_direct_register;
-	gpu_config.direct_release = venus_direct_release;
-#endif
-#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_BALLOON_GET)
-	gpu_config.balloon_ctl = balloon_core_ctl;
-#endif
 	ps5wl_gpud_set_guest_clock(gpud_guest_now_ns);
 	if (*ps5wl_runtime.socket_dir) {
 		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);
@@ -3362,6 +3309,12 @@ static int compositor_main(int argc, char *argv[]) {
 	 * necessary.
 	 */
 	server.scene = wlr_scene_create();
+	server.output_srgb = wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
+	if (!server.scene || !server.output_srgb) {
+		wlr_log(WLR_ERROR, "failed to create the scene");
+		return 1;
+	}
+	server.output_options.color_transform = server.output_srgb;
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
 	server.core_app_id = getenv("PS5WL_CORE_APP_ID");
 	if (server.core_app_id == NULL) {
@@ -3523,16 +3476,12 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	}
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
-	/* Probe after the native GPU and VideoOut are ready, but before any core
-	 * attach/donation/BOOT. A stock guest must not fall back to llvmpipe. */
-	if (ps5wl_session_virgl_enabled()) {
-		int virgl_rc = gpu_result ? gpu_result : ps5wl_gpud_require_virgl();
-		if (virgl_rc) {
-			ps5log("fatal: hardware GL preflight failed rc=%d; refusing guest BOOT", virgl_rc);
-			exit_status = 1;
-			goto native_virgl_refusal;
-		}
-		ps5log("hardware GL preflight passed; RAMMAP self-test and HALT quiesce run after donation, before guest BOOT");
+	/* A guest with hardware GL needs a running GPU server before any core attach/donation/BOOT.  Its virgl device cannot exist yet: gpud's devices take their
+	 * memory from pool chunks the guest gives after BOOT, and the core runs the virgl gate once the guest has sent its limits. */
+	if (ps5wl_session_virgl_enabled() && gpu_result) {
+		ps5log("fatal: GPU server did not start rc=%d; refusing guest BOOT", gpu_result);
+		exit_status = 1;
+		goto native_virgl_refusal;
 	}
 #endif
 	/* The session thread (session_thread.h) owns the guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect), Quit, the
@@ -3720,6 +3669,7 @@ native_virgl_continue:
 	ps5log("wlroots renderer/allocator teardown begin");
 #endif
 	wlr_scene_node_destroy(&server.scene->tree.node);
+	wlr_color_transform_unref(server.output_srgb);
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
 	wl_list_remove(&server.renderer_lost.link);

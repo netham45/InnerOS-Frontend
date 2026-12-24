@@ -4,10 +4,10 @@ Use the AGC command stream for GPU ranges so native Venus, Zink and the
 compositor are covered regardless of command recording time or u_trace settings.
 
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 025e50f..b82668a 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
-@@ -33,7 +33,11 @@
- #include "vk_pipeline_cache.h"
+@@ -34,6 +34,10 @@
  #include "vk_util.h"
  #if defined(RADV_PS5)
  #include "winsys/ps5/radv_ps5_winsys_public.h"
@@ -18,7 +18,7 @@ diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
  #elif !defined(_WIN32)
  #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
  #endif
-@@ -1314,7 +1318,14 @@ radv_create_winsys(struct radv_device *device)
+@@ -1320,7 +1324,14 @@ radv_create_winsys(struct radv_device *device)
  #if defined(RADV_PS5)
     const struct radv_physical_device *pdev = radv_device_physical(device);
     const struct radv_instance *instance = radv_physical_device_instance(pdev);
@@ -33,8 +33,8 @@ diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
  #elif defined(_WIN32)
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #else
- 
 diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
+index aa872b7..7ab87c6 100644
 --- a/src/amd/vulkan/radv_pipeline_compute.c
 +++ b/src/amd/vulkan/radv_pipeline_compute.c
 @@ -17,6 +17,7 @@
@@ -45,7 +45,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeli
  #include "radv_shader.h"
  #include "radv_shader_args.h"
  #include "vk_pipeline.h"
-@@ -180,6 +181,10 @@
+@@ -180,6 +181,10 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
     VkResult result = VK_SUCCESS;
  
     int64_t pipeline_start = os_time_get_nano();
@@ -56,7 +56,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeli
  
     radv_compute_pipeline_hash(device, pCreateInfo, pipeline->base.blake3);
  
-@@ -189,6 +194,10 @@
+@@ -189,6 +194,10 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
     bool found_in_application_cache = true;
     if (!skip_shaders_cache &&
         radv_compute_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
@@ -67,7 +67,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeli
        profile_kind = RADV_PROFILE_CACHE_HIT;
        if (found_in_application_cache)
           pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
-@@ -196,6 +205,10 @@
+@@ -196,6 +205,10 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
        goto done;
     }
  
@@ -78,7 +78,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeli
     if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
        return VK_PIPELINE_COMPILE_REQUIRED;
  
-@@ -207,8 +220,15 @@
+@@ -207,8 +220,15 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
     radv_pipeline_stage_init(pipeline->base.create_flags, pStage, pipeline_layout, &stage_key, &cs_stage);
  
     struct radv_shader_debug_info cs_dbg = {0};
@@ -95,6 +95,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeli
        radv_shader_create(device, cache, cs_binary, skip_shaders_cache, &cs_dbg);
  
 diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index 87e6ae6..9407e3f 100644
 --- a/src/amd/vulkan/radv_pipeline_graphics.c
 +++ b/src/amd/vulkan/radv_pipeline_graphics.c
 @@ -24,6 +24,7 @@
@@ -105,7 +106,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipel
  #include "radv_shader.h"
  #include "radv_shader_args.h"
  #include "shader_enums.h"
-@@ -3045,6 +3046,10 @@
+@@ -3045,6 +3046,10 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
     struct radv_retained_shaders *retained_shaders = NULL;
  
     int64_t pipeline_start = os_time_get_nano();
@@ -116,7 +117,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipel
  
     if (radv_should_compute_pipeline_hash(device, pipeline->base.type, fast_linking_enabled)) {
        radv_graphics_pipeline_hash(device, gfx_state, pipeline->base.blake3);
-@@ -3073,6 +3078,10 @@
+@@ -3073,6 +3078,10 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
     bool found_in_application_cache = true;
     if (!skip_shaders_cache &&
         radv_graphics_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
@@ -127,7 +128,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipel
        profile_kind = RADV_PROFILE_CACHE_HIT;
        if (found_in_application_cache)
           pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
-@@ -3101,6 +3110,10 @@
+@@ -3101,6 +3110,10 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
        goto done;
     }
  
@@ -138,7 +139,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipel
     if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
        return VK_PIPELINE_COMPILE_REQUIRED;
  
-@@ -3114,9 +3127,16 @@
+@@ -3114,9 +3127,16 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
     struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
     struct radv_shader_debug_info gs_copy_debug = {0};
     struct radv_gs_compute_binaries gs_compute = {0};
@@ -156,6 +157,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipel
                                           &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
     if (result != VK_SUCCESS) {
 diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt.c
+index 017bc3b..ddacb33 100644
 --- a/src/amd/vulkan/radv_pipeline_rt.c
 +++ b/src/amd/vulkan/radv_pipeline_rt.c
 @@ -22,6 +22,7 @@
@@ -166,7 +168,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt
  #include "radv_pipeline_layout.h"
  #include "radv_pipeline_rt.h"
  
-@@ -1181,6 +1182,10 @@
+@@ -1181,6 +1182,10 @@ radv_rt_pipeline_compile(struct radv_device *device, const VkRayTracingPipelineC
     VkResult result = VK_SUCCESS;
  
     int64_t pipeline_start = os_time_get_nano();
@@ -177,7 +179,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt
  
     radv_ray_tracing_pipeline_hash(device, pCreateInfo, rt_state, pipeline->base.base.blake3);
     pipeline->base.base.pipeline_hash = *(uint64_t *)pipeline->base.base.blake3;
-@@ -1197,15 +1202,31 @@
+@@ -1197,15 +1202,31 @@ radv_rt_pipeline_compile(struct radv_device *device, const VkRayTracingPipelineC
     bool found_in_application_cache = true;
     if (!skip_shaders_cache &&
         radv_ray_tracing_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
@@ -210,6 +212,7 @@ diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt
        return result;
  
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 8f200a4..adc17dc 100644
 --- a/src/amd/vulkan/radv_queue.c
 +++ b/src/amd/vulkan/radv_queue.c
 @@ -9,6 +9,11 @@
@@ -224,7 +227,7 @@ diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
  #include "tools/radv_debug_hang.h"
  #include "tools/radv_debug_nir.h"
  #include "tools/radv_rmv.h"
-@@ -1912,18 +1917,111 @@
+@@ -1912,18 +1917,111 @@ fail:
     return result;
  }
  
@@ -336,7 +339,7 @@ diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
  
     if (!submission->command_buffer_count) {
        result = radv_queue_submit_empty(queue, submission);
-@@ -1943,6 +2041,14 @@
+@@ -1943,6 +2041,14 @@ fail:
        radv_report_gpuvm_fault(device);
        result = vk_device_set_lost(&device->vk, "vkQueueSubmit() failed");
     }
@@ -351,7 +354,7 @@ diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
     return result;
  }
  
-@@ -2001,6 +2107,12 @@
+@@ -2001,6 +2107,12 @@ radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
           goto fail;
     }
  
@@ -365,9 +368,10 @@ diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
        queue->vk.driver_submit = radv_queue_sparse_submit;
        vk_queue_enable_submit_thread(&queue->vk);
 diff --git a/src/amd/vulkan/radv_queue.h b/src/amd/vulkan/radv_queue.h
+index c9865f4..7c20b46 100644
 --- a/src/amd/vulkan/radv_queue.h
 +++ b/src/amd/vulkan/radv_queue.h
-@@ -83,6 +83,10 @@
+@@ -83,6 +83,10 @@ struct radv_queue_state {
  
  struct radv_queue {
     struct vk_queue vk;
@@ -379,6 +383,7 @@ diff --git a/src/amd/vulkan/radv_queue.h b/src/amd/vulkan/radv_queue.h
     enum radeon_ctx_priority priority;
     struct radv_queue_state state;
 diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index ef1a371..75e83c1 100644
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
 @@ -4,6 +4,7 @@
@@ -390,6 +395,7 @@ diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
  		ps5wl_radv_memory_direct;
  		ps5wl_radv_memory_by_device;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 383fae1..e6ed32b 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 @@ -5,6 +5,7 @@
@@ -400,7 +406,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5
  
  #include <errno.h>
  #include <fcntl.h>
-@@ -446,15 +447,116 @@
+@@ -364,15 +365,115 @@ radv_ps5_dump_bo_log(struct radeon_winsys *rws, FILE *file)
     (void)file;
  }
  
@@ -455,11 +461,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5
 +   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
 +   const uint64_t size = scope.span.t0 && bo ? bo->size : 0;
 +   const uint64_t id = scope.span.t0 && bo ? bo->obj_id : 0;
-+   const bool exported = scope.span.t0 && bo && radv_ps5_bo(bo)->direct_handle;
 +   radv_ps5_buffer_destroy(ws, bo);
 +   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
 +   if (pf.t0 && id)
-+      radv_ps5_pf_emit(pf, RADV_BO_FREE, pf.t0, radv_ps5_pf_now(), size, id, exported);
++      radv_ps5_pf_emit(pf, RADV_BO_FREE, pf.t0, radv_ps5_pf_now(), size, id, 0);
 +}
 +
 +static void *
@@ -519,6 +524,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5
     ws->base.buffer_get_flags_from_fd = radv_ps5_buffer_get_flags_from_fd;
     ws->base.buffer_set_metadata = radv_ps5_buffer_set_metadata;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 1760a24..4e6935a 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 @@ -5,6 +5,7 @@
@@ -529,11 +535,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  
  #include <inttypes.h>
  #include <stdio.h>
-@@ -15,6 +16,15 @@
- #include "util/u_atomic.h"
+@@ -16,6 +17,15 @@
  #include "util/u_math.h"
  #include "sid.h"
-+
+ 
 +#if defined(__PROSPERO__) && PS5WL_PF
 +#include <dlfcn.h>
 +#include <pthread.h>
@@ -542,10 +547,11 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +#include "ac_cmdbuf.h"
 +#include "ac_cmdbuf_cp.h"
 +#endif
- 
++
  /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
   * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
-@@ -429,6 +439,264 @@
+  * in chunks that never move, and a submission copies every stream it carries
+@@ -429,6 +439,264 @@ ps5wl_radv_trace_clock_ns(void)
     return radv_ps5_read_gpu_clock() * 10;
  }
  
@@ -810,7 +816,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  /* Forgets the ring records the GPU has finished with. Called with the submit
   * lock held. */
  static void
-@@ -449,12 +717,24 @@
+@@ -449,12 +717,24 @@ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
   * or a buffer of its own for one too large for the ring. Called with the submit
   * lock held; records the claim for seq. */
  static uint32_t *
@@ -836,7 +842,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           return NULL;
        radv_ps5_queue_retire(queue);
     }
-@@ -480,7 +760,15 @@
+@@ -480,7 +760,15 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
           &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
        if (record->dedicated.cpu || record->end <= start || end <= record->start)
           continue;
@@ -852,7 +858,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           return NULL;
     }
     radv_ps5_queue_retire(queue);
-@@ -591,18 +879,51 @@
+@@ -591,18 +879,51 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
           return radv_ps5_cs(submit->cs_array[i])->status;
     }
  
@@ -904,7 +910,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
        if (set != 0)
           fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
-@@ -623,7 +944,16 @@
+@@ -623,7 +944,16 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     if (submit->cs_count == 0) {
        /* Nothing for the GPU: the signals follow what was submitted before. */
        const uint64_t last = queue->submitted_seq;
@@ -921,7 +927,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
        return VK_SUCCESS;
     }
-@@ -657,12 +987,22 @@
+@@ -657,12 +987,22 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
     uint32_t fill = preamble_words;
     bool too_large = false;
@@ -944,7 +950,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           count += preamble_words;
           fill = preamble_words;
        }
-@@ -671,11 +1011,42 @@
+@@ -671,11 +1011,42 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     }
  
     const uint64_t seq = queue->submitted_seq + 1;
@@ -988,7 +994,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        util_dynarray_fini(&pieces);
        util_dynarray_fini(&units);
        if (too_large)
-@@ -686,11 +1057,25 @@
+@@ -686,11 +1057,25 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     struct util_dynarray starts;
     util_dynarray_init(&starts, NULL);
     util_dynarray_append(&starts, 0u);
@@ -1015,7 +1021,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
        }
        const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
-@@ -701,6 +1086,10 @@
+@@ -701,6 +1086,10 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
           at += piece->cdw;
        }
     }
@@ -1026,7 +1032,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
     at += RADV_PS5_COMPLETION_WORDS;
     assert((uint32_t)(at - words) == count);
-@@ -714,11 +1103,35 @@
+@@ -714,11 +1103,35 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     for (unsigned i = 0; i < parts && submitted == 0; i++) {
        const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
        const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
@@ -1065,6 +1071,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        return VK_ERROR_DEVICE_LOST;
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
 new file mode 100644
+index 0000000..7cd67e2
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
 @@ -0,0 +1,61 @@
@@ -1130,6 +1137,7 @@ new file mode 100644
 +#endif
 +#endif
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index d1e264f..954551f 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 @@ -5,6 +5,12 @@
@@ -1145,7 +1153,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
  #include "radv_ps5_direct_ranges.h"
  
  #include <assert.h>
-@@ -589,7 +595,17 @@
+@@ -426,7 +432,17 @@ ps5wl_radv_direct_free_total(int *complete)
  void
  radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
  {
@@ -1164,7 +1172,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     if (ns < UINT64_C(20000000))
        return;
     static void (*log)(const char *, ...);
-@@ -1095,19 +1111,53 @@
+@@ -932,19 +948,53 @@ static cnd_t radv_ps5_kick_wanted;
  static bool radv_ps5_kick_pending;
  static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
  
@@ -1219,7 +1227,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
        if (result != 0)
           fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
        mtx_lock(&radv_ps5_kick_lock);
-@@ -1125,11 +1175,18 @@
+@@ -962,11 +1012,18 @@ radv_ps5_kick_start(void)
        thrd_detach(thread);
  }
  
@@ -1238,7 +1246,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     const uint64_t started = os_time_get_nano();
     radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
     const uint64_t flushed = os_time_get_nano();
-@@ -1141,15 +1192,56 @@
+@@ -978,16 +1035,57 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
     const uint64_t submitted = os_time_get_nano();
     radv_ps5_submit_ns[0] += flushed - started;
     radv_ps5_submit_ns[1] += submitted - flushed;
@@ -1277,7 +1285,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +#endif
     return 0;
  }
-+
+ 
 +#if defined(__PROSPERO__) && PS5WL_PF
 +int
 +radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
@@ -1293,10 +1301,12 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +   return radv_ps5_submit_words(words, count, span, id, part);
 +}
 +#endif
- 
++
  void
  radv_ps5_submit_times(uint64_t times[3])
+ {
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 7204c15..0d32f40 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -5,6 +5,7 @@
@@ -1307,7 +1317,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys
  
  #include <assert.h>
  #include <stdio.h>
-@@ -74,7 +75,11 @@
+@@ -74,7 +75,11 @@ radv_ps5_queue_create(void)
        fprintf(stderr, "radv/ps5: no submission ring: %s; no device\n", radv_ps5_memory_error());
        return;
     }
@@ -1320,7 +1330,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys
        fprintf(stderr, "radv/ps5: no completion marker: %s; no device\n", radv_ps5_memory_error());
        radv_ps5_memory_free(&queue->ring);
        return;
-@@ -667,6 +672,9 @@
+@@ -667,6 +672,9 @@ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uin
     ws->debug_flags = debug_flags;
     ws->perftest_flags = perftest_flags;
     ws->queue = queue;
@@ -1331,10 +1341,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys
     simple_mtx_lock(&radv_ps5_devices_lock);
     for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index a2d0183..94cf82b 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -79,7 +79,10 @@ struct radv_ps5_winsys {
-    struct radeon_info info;
+@@ -80,6 +80,9 @@ struct radv_ps5_winsys {
     uint64_t debug_flags;
     uint64_t perftest_flags;
     struct radv_ps5_queue *queue;
@@ -1345,9 +1355,10 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys
     uint64_t allocated_vram;
     uint64_t allocated_gtt;
 diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index b6b8ba7..b03765d 100644
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
-@@ -755,6 +755,10 @@
+@@ -755,6 +755,10 @@ vk_queue_submit_thread_func(void *_data)
        /* Drop the lock while we wait */
        mtx_unlock(&queue->submit.mutex);
  
@@ -1358,7 +1369,7 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
        result = vk_sync_wait_many(queue->base.device,
                                   submit->wait_count, submit->waits,
                                   VK_SYNC_WAIT_PENDING, UINT64_MAX);
-@@ -1053,6 +1057,10 @@
+@@ -1053,6 +1057,10 @@ vk_queue_submit(struct vk_queue *queue,
     struct vk_device *device = queue->base.device;
     VkResult result;
  
@@ -1370,9 +1381,10 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
      * ordering requirements to ensure submits happen in the right order.  Even
      * if this queue doesn't have a submit thread, another queue (possibly in a
 diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+index 68cf649..3b22124 100644
 --- a/src/vulkan/runtime/vk_queue.h
 +++ b/src/vulkan/runtime/vk_queue.h
-@@ -70,6 +70,9 @@
+@@ -70,6 +70,9 @@ struct vk_queue {
      */
     VkResult (*driver_submit)(struct vk_queue *queue,
                               struct vk_queue_submit *submit);
@@ -1382,7 +1394,7 @@ diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
  
     struct {
        /** Current submit mode
-@@ -269,6 +272,10 @@
+@@ -269,6 +272,10 @@ vk_queue_is_lost(struct vk_queue *queue)
  
  struct vk_queue_submit {
     struct list_head link;

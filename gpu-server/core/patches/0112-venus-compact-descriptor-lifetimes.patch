@@ -1,6 +1,8 @@
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+index 93e80fb..5e91101 100644
 --- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
-@@ -3213,8 +3213,11 @@
+@@ -3213,8 +3213,11 @@ vn_decode_VkBindDescriptorSetsInfo_self_temp(struct vn_cs_decoder *dec, VkBindDe
          const uint32_t iter_count = vn_decode_array_size(dec, val->descriptorSetCount);
          val->pDescriptorSets = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pDescriptorSets), iter_count);
          if (!val->pDescriptorSets) return;
@@ -13,7 +15,7 @@
      } else {
          vn_decode_array_size(dec, val->descriptorSetCount);
          val->pDescriptorSets = NULL;
-@@ -3245,7 +3248,7 @@
+@@ -3245,7 +3248,7 @@ vn_decode_VkBindDescriptorSetsInfo_temp(struct vn_cs_decoder *dec, VkBindDescrip
  }
  
  static inline void
@@ -22,7 +24,7 @@
  {
      /* skip val->sType */
      /* skip val->pNext */
-@@ -3253,7 +3256,7 @@
+@@ -3253,7 +3256,7 @@ vn_replace_VkBindDescriptorSetsInfo_handle_self(VkBindDescriptorSetsInfo *val)
      vn_replace_VkPipelineLayout_handle(&val->layout);
      /* skip val->firstSet */
      /* skip val->descriptorSetCount */
@@ -31,7 +33,7 @@
         for (uint32_t i = 0; i < val->descriptorSetCount; i++)
              vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)val->pDescriptorSets)[i]);
      }
-@@ -3262,14 +3265,14 @@
+@@ -3262,14 +3265,14 @@ vn_replace_VkBindDescriptorSetsInfo_handle_self(VkBindDescriptorSetsInfo *val)
  }
  
  static inline void
@@ -48,7 +50,7 @@
              break;
          case VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO:
              vn_replace_VkPipelineLayoutCreateInfo_handle_self((VkPipelineLayoutCreateInfo *)pnext);
-@@ -3950,7 +3953,7 @@
+@@ -3950,7 +3953,7 @@ static inline void vn_replace_vkCmdBindDescriptorSets_args_handle(struct vn_comm
      vn_replace_VkPipelineLayout_handle(&args->layout);
      /* skip args->firstSet */
      /* skip args->descriptorSetCount */
@@ -57,7 +59,7 @@
         for (uint32_t i = 0; i < args->descriptorSetCount; i++)
              vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)args->pDescriptorSets)[i]);
      }
-@@ -7852,7 +7855,8 @@
+@@ -7852,7 +7855,8 @@ static inline void vn_replace_vkCmdBindDescriptorSets2_args_handle(struct vn_com
  {
      vn_replace_VkCommandBuffer_handle(&args->commandBuffer);
      if (args->pBindDescriptorSetsInfo)
@@ -67,7 +69,7 @@
  }
  
  static inline void vn_encode_vkCmdBindDescriptorSets2_reply(struct vn_cs_encoder *enc, const struct vn_command_vkCmdBindDescriptorSets2 *args)
-@@ -8484,8 +8488,12 @@
+@@ -8484,8 +8488,12 @@ static inline void vn_dispatch_vkCmdBindDescriptorSets(struct vn_dispatch_contex
          return;
      }
  
@@ -80,7 +82,7 @@
      vn_cs_decoder_unlock_objects(ctx->decoder);
      if (!args.commandBuffer) {
          vn_cs_decoder_set_fatal(ctx->decoder);
-@@ -11850,8 +11858,12 @@
+@@ -11850,8 +11858,12 @@ static inline void vn_dispatch_vkCmdBindDescriptorSets2(struct vn_dispatch_conte
          return;
      }
  
@@ -93,9 +95,11 @@
      vn_cs_decoder_unlock_objects(ctx->decoder);
      if (!args.commandBuffer) {
          vn_cs_decoder_set_fatal(ctx->decoder);
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_defines.h b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+index dd2096b..1ecbc27 100644
 --- a/src/venus/venus-protocol/vn_protocol_renderer_defines.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
-@@ -1396,6 +1396,7 @@
+@@ -1396,6 +1396,7 @@ struct vn_command_vkCmdBindDescriptorSets {
      const VkDescriptorSet* pDescriptorSets;
      uint32_t dynamicOffsetCount;
      const uint32_t* pDynamicOffsets;
@@ -103,7 +107,7 @@
  };
  
  struct vn_command_vkCmdBindIndexBuffer {
-@@ -2801,6 +2802,7 @@
+@@ -2801,6 +2802,7 @@ struct vn_command_vkUnmapMemory2 {
  struct vn_command_vkCmdBindDescriptorSets2 {
      VkCommandBuffer commandBuffer;
      const VkBindDescriptorSetsInfo* pBindDescriptorSetsInfo;
@@ -111,9 +115,11 @@
  };
  
  struct vn_command_vkCmdPushConstants2 {
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+index 95302d3..a214631 100644
 --- a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
-@@ -471,7 +471,7 @@
+@@ -471,7 +471,7 @@ static inline void vn_dispatch_vkUpdateDescriptorSets(struct vn_dispatch_context
      }
  
      struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
@@ -122,9 +128,11 @@
      vn_cs_decoder_lock_objects(ctx->decoder);
      vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
      dec->native_descriptors = false;
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 4959ef1..950f334 100644
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
-@@ -67,7 +67,7 @@
+@@ -67,7 +67,7 @@ struct vkr_cs_decoder {
     mtx_t *object_mutex;
     bool objects_locked;
     bool native_descriptors;
@@ -133,6 +141,8 @@
  
     atomic_bool *fatal_error;
     struct vkr_cs_decoder_temp_pool temp_pool;
+diff --git a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+index 303b0e2..16efc62 100644
 --- a/src/venus/vkr_descriptor_set.c
 +++ b/src/venus/vkr_descriptor_set.c
 @@ -11,84 +11,112 @@
@@ -279,7 +289,7 @@
        mtx_unlock(&ctx->object_mutex);
        return true;
     }
-@@ -143,8 +171,6 @@
+@@ -143,8 +171,6 @@ vkr_dispatch_vkCreateDescriptorPool(struct vn_dispatch_context *dispatch,
        return;
  
     pool->flags = args->pCreateInfo->flags;
@@ -288,7 +298,7 @@
  }
  
  static void
-@@ -191,7 +217,6 @@
+@@ -191,7 +217,6 @@ reset_commit(void *data, bool publish)
  
  struct allocate_job {
     struct vkr_context *ctx;
@@ -296,7 +306,7 @@
     struct vkr_descriptor_pool *pool;
     PFN_vkAllocateDescriptorSets call;
     VkDevice device;
-@@ -218,7 +243,7 @@
+@@ -218,7 +243,7 @@ allocate_commit(void *data, bool publish)
     const uint32_t count = a->info.descriptorSetCount;
     bool ok = true;
     if (publish && a->result == VK_SUCCESS) {
@@ -304,8 +314,8 @@
 +      ok = vkr_descriptor_sets_publish(a->ctx, a->pool, count, a->sets, a->native);
        if (ok)
           return true;
-    } else if (publish && !(a->pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
-@@ -246,7 +271,6 @@
+    } else if (publish) {
+@@ -249,7 +274,6 @@ try_allocate(struct vn_dispatch_context *dispatch, struct vkr_device *dev,
     if (!job)
        return false;
     job->ctx = dispatch->data;
@@ -313,7 +323,7 @@
     job->pool = pool;
     job->call = dev->proc_table.AllocateDescriptorSets;
     job->device = dev->base.handle.device;
-@@ -361,7 +385,7 @@
+@@ -367,7 +391,7 @@ vkr_dispatch_vkAllocateDescriptorSets(struct vn_dispatch_context *dispatch,
        venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_NATIVE, phase);
        if (likely(args->ret == VK_SUCCESS)) {
           phase = venus_cost_begin(m);
@@ -322,7 +332,7 @@
           venus_cost_end(m, VENUS_DESCRIPTOR_PUBLISH, phase);
           if (published) {
              venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_TOTAL, total);
-@@ -385,18 +409,56 @@
+@@ -391,18 +415,56 @@ vkr_dispatch_vkFreeDescriptorSets(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkFreeDescriptorSets *args)
  {
     struct vkr_context *ctx = dispatch->data;
@@ -388,9 +398,11 @@
  }
  
  struct update_job {
+diff --git a/src/venus/vkr_descriptor_set.h b/src/venus/vkr_descriptor_set.h
+index 6e61b25..cf299e0 100644
 --- a/src/venus/vkr_descriptor_set.h
 +++ b/src/venus/vkr_descriptor_set.h
-@@ -25,20 +25,18 @@
+@@ -25,20 +25,18 @@ struct vkr_descriptor_pool {
  
     VkDescriptorPoolCreateFlags flags;
  
@@ -417,12 +429,15 @@
  };
  VKR_DEFINE_OBJECT_CAST(descriptor_set, VK_OBJECT_TYPE_DESCRIPTOR_SET, VkDescriptorSet)
  
+diff --git a/src/venus/vkr_device_object.json b/src/venus/vkr_device_object.json
+index e869d56..2703715 100644
 --- a/src/venus/vkr_device_object.json
 +++ b/src/venus/vkr_device_object.json
-@@ -83,19 +83,6 @@
+@@ -82,19 +82,6 @@
+                 "destroy_cmd": "vkDestroyDescriptorPool",
                  "destroy_obj": "descriptorPool"
              },
-             {
+-            {
 -                "vkr_type": "descriptor_set",
 -                "vk_type": "VkDescriptorSet",
 -                "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_SET",
@@ -435,13 +450,14 @@
 -                "destroy_count": "descriptorSetCount",
 -                "destroy_objs": "pDescriptorSets"
 -            },
--            {
+             {
                  "vkr_type": "descriptor_update_template",
                  "vk_type": "VkDescriptorUpdateTemplate",
-                 "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE",
+diff --git a/src/venus/vkr_object_table.h b/src/venus/vkr_object_table.h
+index 0bbaafb..396f2c7 100644
 --- a/src/venus/vkr_object_table.h
 +++ b/src/venus/vkr_object_table.h
-@@ -42,8 +42,18 @@
+@@ -42,8 +42,18 @@ vkr_object_table_probe(const struct vkr_object_table *table, uint64_t id)
  static inline const struct vkr_object_slot *
  vkr_object_table_lookup_slot(const struct vkr_object_table *table, uint64_t id)
  {
@@ -462,7 +478,7 @@
  }
  
  static inline struct vkr_object *
-@@ -126,14 +136,10 @@
+@@ -126,14 +136,10 @@ vkr_object_table_insert(struct vkr_object_table *table, uint64_t id, struct vkr_
     return true;
  }
  
@@ -479,7 +495,7 @@
     /* Move entries whose probe path passes through the hole. Circular
      * distances preserve this test even when the cluster wraps past slot 0.
      */
-@@ -147,6 +153,29 @@
+@@ -147,6 +153,29 @@ vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_
     }
     table->slots[hole].id = 0;
     table->count--;
@@ -509,9 +525,11 @@
     return true;
  }
  
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 7a77264..5a5430b 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -120,7 +120,7 @@
+@@ -120,7 +120,7 @@ vkr_ring_create(const struct vkr_ring_layout *layout,
  
     if (vkr_cs_decoder_init(&ring->decoder, ctx))
        goto err_cs_decoder_init;

@@ -644,7 +644,6 @@ static void test_ring(bool stop)
     }
 
     vkr_cs_encoder_fini(&ring->encoder);
-    vkr_cs_decoder_fini(&ring->decoder);
     vkr_ring_destroy(ring);
     _mesa_hash_table_destroy(c.resource_table, NULL);
     vkr_object_table_fini(&c.object_table, NULL);

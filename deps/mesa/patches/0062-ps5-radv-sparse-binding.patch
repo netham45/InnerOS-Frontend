@@ -5,9 +5,11 @@ Sparse binding changes only CPU/GPU-shared mappings. No PRT page-table state or
 residency feature is claimed. Failed remaps lose the queue so neither a partial
 mapping nor its backing can be submitted or recycled.
 ---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 1bb626d..1c4b644 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -421,4 +421,8 @@
+@@ -339,11 +339,15 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
     uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
     const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
                          : radv_ps5_vrange_unbind(at, size);
@@ -16,54 +18,19 @@ mapping nor its backing can be submitted or recycled.
 +   if (!done)
 +      radv_ps5_queue_mark_lost(queue);
     simple_mtx_unlock(&queue->submit_lock);
-@@ -427,3 +431,3 @@
+    if (!done)
+       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
                (void *)at);
 -   return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   return done ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
  }
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -65,7 +65,13 @@
-    struct ps5_balloon_group *balloon;
-    uint32_t balloon_count;
-    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
-+#if !defined(__PROSPERO__)
-+   int host_fd; /* shared backing for host-model fixed BO aliases */
-+   bool host_backed, host_sparse;
-+   struct radv_ps5_memory *host_next_sparse;
-+#endif
- };
  
- /* Initialises AGC once per process (sceAgcInit). */
-+__attribute__((visibility("default")))
- bool radv_ps5_platform_init(void);
-@@ -84,5 +89,6 @@
-  * without running it. */
- bool radv_ps5_platform_runs_gpu(void);
- 
-+__attribute__((visibility("default")))
- bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
-                            struct radv_ps5_memory *out);
-@@ -90,3 +98,4 @@
- bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
-                               struct radv_ps5_memory *out);
-+__attribute__((visibility("default")))
- void radv_ps5_memory_free(struct radv_ps5_memory *memory);
-@@ -130,7 +137,11 @@
-  * buffers when replayable or replay_va is set. */
-+__attribute__((visibility("default")))
- bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
-                              struct radv_ps5_memory *out);
-+__attribute__((visibility("default")))
- void radv_ps5_vrange_release(struct radv_ps5_memory *range);
-+__attribute__((visibility("default")))
- bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
-+__attribute__((visibility("default")))
- bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
- uint64_t radv_ps5_vrange_space_bytes(void);
+ static VkResult
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 954551f..cb2a7df 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -1185,8 +1187,10 @@
+@@ -803,8 +803,10 @@ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
  bool
  radv_ps5_vrange_unbind(void *at, uint64_t bytes)
  {
@@ -75,7 +42,7 @@ mapping nor its backing can be submitted or recycled.
        return false;
     for (uint64_t done = 0; done < bytes;) {
        const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
-@@ -1200,7 +1204,7 @@
+@@ -818,7 +820,7 @@ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
  bool
  radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
  {
@@ -84,7 +51,7 @@ mapping nor its backing can be submitted or recycled.
         offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
        return false;
     if (memory->piece_count)
-@@ -1236,6 +1240,8 @@
+@@ -854,6 +856,8 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
     *out = (struct radv_ps5_memory){.physical = -1};
     if (window32)
        return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
@@ -93,8 +60,7 @@ mapping nor its backing can be submitted or recycled.
     const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
     /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
     uint32_t granule;
-@@ -1253,9 +1259,17 @@
-          return false;
+@@ -872,6 +876,14 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
     }
     uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
     const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
@@ -109,9 +75,7 @@ mapping nor its backing can be submitted or recycled.
     if (!radv_ps5_vrange_unbind(va, span)) {
        sceKernelMunmap(va, span);
        radv_ps5_granules_give(&radv_ps5_region, granule, granules);
-       return false;
-    }
-@@ -1268,7 +1282,8 @@
+@@ -886,7 +898,8 @@ radv_ps5_vrange_release(struct radv_ps5_memory *range)
  {
     if (!range->cpu)
        return;
@@ -121,7 +85,8 @@ mapping nor its backing can be submitted or recycled.
     radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
     *range = (struct radv_ps5_memory){.physical = -1};
  }
-@@ -1631,9 +1649,16 @@
+@@ -1238,26 +1251,42 @@ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct
+          return false;
        uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
        const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
 -      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
@@ -140,7 +105,6 @@ mapping nor its backing can be submitted or recycled.
 +                                       .host_fd = fd, .host_backed = true};
        return true;
     }
-@@ -1642,15 +1667,24 @@
     alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_PAGE_BYTES));
 -   /* Over-allocate so the start can be aligned, then trim. */
 +   const int fd = radv_ps5_shm_create(bytes);
@@ -169,7 +133,9 @@ mapping nor its backing can be submitted or recycled.
 +   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1, .host_fd = fd, .host_backed = true};
     return true;
  }
-@@ -1673,9 +1707,16 @@
+ 
+@@ -1278,24 +1307,34 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+          return false;
        uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
        const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
 -      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
@@ -188,16 +154,15 @@ mapping nor its backing can be submitted or recycled.
 +                                       .host_fd = fd, .host_backed = true};
        return true;
     }
-@@ -1682,13 +1723,16 @@
     if (replay_va % RADV_PS5_PAGE_BYTES)
        return false;
-+   const int fd = radv_ps5_shm_create(bytes);
-+   if (fd < 0)
-+      return false;
-    void *const cpu = mmap((void *)(uintptr_t)replay_va, bytes, PROT_READ | PROT_WRITE,
+-   void *const cpu = mmap((void *)(uintptr_t)replay_va, bytes, PROT_READ | PROT_WRITE,
 -                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
 -   if (cpu == MAP_FAILED)
--      return false;
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0)
+       return false;
++   void *const cpu = mmap((void *)(uintptr_t)replay_va, bytes, PROT_READ | PROT_WRITE,
 +                          MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
     if (cpu != (void *)(uintptr_t)replay_va) {
 -      munmap(cpu, bytes);
@@ -210,7 +175,11 @@ mapping nor its backing can be submitted or recycled.
 +   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1, .host_fd = fd, .host_backed = true};
     return true;
  }
-@@ -1736,31 +1776,85 @@
+ 
+@@ -1331,36 +1370,90 @@ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
+    return true;
+ }
+ 
 -/* Sparse ranges in the model: plain memory, which binds leave alone (the
 - * model runs no GPU work to read through them). */
 +/* Host aliases model the same fixed mapping changes as the console. Unbound
@@ -305,13 +274,67 @@ mapping nor its backing can be submitted or recycled.
 +   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
 +   return unmapped;
  }
-@@ -1783,4 +1908,6 @@
+ 
+ uint64_t
+@@ -1385,6 +1478,8 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+    } else {
        munmap(memory->cpu, memory->bytes);
     }
 +   if (memory->host_backed)
 +      close(memory->host_fd);
     *memory = (struct radv_ps5_memory){.physical = -1};
  }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 81c70d3..a1ae811 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -57,9 +57,15 @@ struct radv_ps5_memory {
+     * descriptor, valid only when shared. */
+    bool shared;
+    int shm_fd;
++#if !defined(__PROSPERO__)
++   int host_fd; /* shared backing for host-model fixed BO aliases */
++   bool host_backed, host_sparse;
++   struct radv_ps5_memory *host_next_sparse;
++#endif
+ };
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
++__attribute__((visibility("default")))
+ bool radv_ps5_platform_init(void);
+ /* A winsys call that took 20 ms or more (what: "alloc", "map", "grant", "free", "zero+flush"): one line to the process log
+  * (ps5log when the host provides it, else stderr), with the sizes, so a stall of the whole process (these calls hold the kernel's map
+@@ -77,10 +83,12 @@ bool radv_ps5_window_replayable(void);
+  * without running it. */
+ bool radv_ps5_platform_runs_gpu(void);
+ 
++__attribute__((visibility("default")))
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+ bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
+                               struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+ /* Exportable memory (VK_KHR_external_memory_fd, opaque fd): an anonymous shared-memory object, mapped in the device-memory region
+  * with CPU and GPU read and write. The descriptor stays with the memory (out->shm_fd); radv_ps5_memory_free unmaps and closes it. */
+@@ -105,10 +113,14 @@ bool radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
+  * are bound into it. Addresses, sizes and offsets are whole pages. */
+ /* Placed for capture and replay as radv_ps5_memory_alloc_replayable places
+  * buffers when replayable or replay_va is set. */
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                              struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_vrange_release(struct radv_ps5_memory *range);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+ uint64_t radv_ps5_vrange_space_bytes(void);
+ 
+diff --git a/src/vulkan/vulkan.sym b/src/vulkan/vulkan.sym
+index c85a22e..b291827 100644
 --- a/src/vulkan/vulkan.sym
 +++ b/src/vulkan/vulkan.sym
 @@ -3,6 +3,14 @@

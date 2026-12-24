@@ -1,0 +1,47 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: COPY_TRANSFER3D needs guest pages on the transfer buffer, in both directions
+
+A copy transfer moves bytes between a texture and the guest pages of a transfer buffer (VIRGL_COPY_TRANSFER3D_SRC_RES_HANDLE).  Writing to the
+host the buffer is the source; reading back it is the destination, and check_copy_transfer3d_handles demanded guest pages on the source, the
+texture, which has none when its storage lives on the host.  The read-back was refused and after four refusals the core cut the program off
+(plasmashell first, session 96 of 2026-12-19).  Check the buffer, whichever side it is on.
+---
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+index 071c367..d80e758 100644
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1534,16 +1534,19 @@ static int vrend_decode_transfer3d(struct vrend_context *ctx, const uint32_t *bu
+                                       transfer_mode);
+ }
+ 
+-static int check_copy_transfer3d_handles(struct vrend_context *ctx, uint32_t src_handle,  uint32_t dst_handle,
+-                                         struct vrend_resource *src_res, struct vrend_resource *dst_res)
++/* The guest pages a copy transfer uses are those of the transfer buffer (VIRGL_COPY_TRANSFER3D_SRC_RES_HANDLE): its source when the
++ * guest writes to the host, its destination when the guest reads back.  Only that side needs guest pages; the texture on the other side
++ * may have none (its storage is on the host). */
++static int check_copy_transfer3d_handles(struct vrend_context *ctx, uint32_t buffer_handle, uint32_t texture_handle,
++                                         struct vrend_resource *buffer_res, struct vrend_resource *texture_res)
+ {
+-   if (!src_res || !src_res->iov) {
+-      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++   if (!buffer_res || !buffer_res->iov) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, buffer_handle);
+       return EINVAL;
+    }
+ 
+-   if (!dst_res) {
+-      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
++   if (!texture_res) {
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, texture_handle);
+       return EINVAL;
+    }
+    return 0;
+@@ -1581,7 +1584,7 @@ static int vrend_decode_copy_transfer3d(struct vrend_context *ctx, const uint32_
+       src_res = vrend_renderer_ctx_res_lookup(ctx, src_handle);
+       dst_res = vrend_renderer_ctx_res_lookup(ctx, dst_handle);
+ 
+-      int ret = check_copy_transfer3d_handles(ctx, src_handle, dst_handle, src_res, dst_res);
++      int ret = check_copy_transfer3d_handles(ctx, dst_handle, src_handle, dst_res, src_res);
+       if (ret)
+          return ret;
+ 

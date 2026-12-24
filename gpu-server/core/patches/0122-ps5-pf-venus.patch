@@ -10,6 +10,8 @@ Only a notification observed by the idle-wake path can be paired to pickup.
 Command times are inclusive wall spans; nested spans belong to their enclosing
 command, and optional lanes may publish a head later than its decode.
 
+diff --git a/server/render_context.c b/server/render_context.c
+index 6358bb8..47ce568 100644
 --- a/server/render_context.c
 +++ b/server/render_context.c
 @@ -14,6 +14,7 @@
@@ -20,7 +22,7 @@ command, and optional lanes may publish a head later than its decode.
  
  void
  render_context_update_timeline(struct render_context *ctx,
-@@ -22,9 +23,13 @@
+@@ -22,9 +23,13 @@ render_context_update_timeline(struct render_context *ctx,
  {
     /* this can be called by the context's main thread and sync threads */
     atomic_store(&ctx->shmem_timelines[ring_idx], seqno);
@@ -34,7 +36,7 @@ command, and optional lanes may publish a head later than its decode.
     if (ctx->fence_notify_socket) {
        /* A full socket already has a wake queued. A closed peer has no
         * watcher left; neither case changes the timeline published above. */
-@@ -36,6 +41,7 @@
+@@ -36,6 +41,7 @@ render_context_update_timeline(struct render_context *ctx,
     } else {
        write_eventfd(ctx->fence_eventfd, 1);
     }
@@ -42,7 +44,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static bool
-@@ -240,6 +246,12 @@
+@@ -240,6 +246,12 @@ render_context_dispatch(struct render_context *ctx)
                                                 &req_fd_count))
        return false;
  
@@ -55,7 +57,7 @@ command, and optional lanes may publish a head later than its decode.
     assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
  
     if (req.header.op >= RENDER_CONTEXT_OP_COUNT) {
-@@ -255,7 +267,17 @@
+@@ -255,7 +267,17 @@ render_context_dispatch(struct render_context *ctx)
        goto fail;
     }
  
@@ -74,8 +76,7 @@ command, and optional lanes may publish a head later than its decode.
     if (!ok) {
        render_log("failed to dispatch context op %d", req.header.op);
        goto fail;
-@@ -272,7 +293,8 @@
- static bool
+@@ -273,6 +295,7 @@ static bool
  render_context_run(struct render_context *ctx)
  {
     while (true) {
@@ -83,7 +84,7 @@ command, and optional lanes may publish a head later than its decode.
        if (!render_context_dispatch(ctx))
           return false;
     }
-@@ -392,6 +415,7 @@
+@@ -392,6 +415,7 @@ render_context_main(const struct render_context_args *args)
  
     assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
  
@@ -91,6 +92,8 @@ command, and optional lanes may publish a head later than its decode.
     if (!render_state_init(args->init_flags)) {
        close(args->ctx_fd);
        return false;
+diff --git a/server/render_context.h b/server/render_context.h
+index 4812952..2c3c4c1 100644
 --- a/server/render_context.h
 +++ b/server/render_context.h
 @@ -12,6 +12,9 @@
@@ -103,6 +106,32 @@ command, and optional lanes may publish a head later than its decode.
     struct render_socket socket;
     struct list_head head;
  
+diff --git a/server/render_server.c b/server/render_server.c
+index 6b129e4..4700fdb 100644
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -12,6 +12,9 @@
+ 
+ #include "render_client.h"
+ #include "render_worker.h"
++#if PS5WL_PF
++#include "pf.h"
++#endif
+ 
+ #define RENDER_SERVER_MAX_WORKER_COUNT 256
+ 
+@@ -67,6 +70,9 @@ render_server_run(struct render_server *srv)
+    const int poll_fd_count = render_server_init_poll_fds(srv, poll_fds);
+ 
+    while (srv->state == RENDER_SERVER_STATE_RUN) {
++#if PS5WL_PF
++      ps5pf_thread_cpu_tick("gpud-render-server");
++#endif
+       if (!render_server_poll(srv, poll_fds, poll_fd_count))
+          return false;
+ 
+diff --git a/server/render_state.c b/server/render_state.c
+index 5b52033..b7f0b6f 100644
 --- a/server/render_state.c
 +++ b/server/render_state.c
 @@ -13,6 +13,7 @@
@@ -113,7 +142,7 @@ command, and optional lanes may publish a head later than its decode.
  
  /* Keep callback bookkeeping alive until its context thread has drained. */
  struct render_state {
-@@ -36,6 +37,29 @@
+@@ -36,6 +37,29 @@ struct render_state state = {
  };
  
  #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
@@ -143,7 +172,7 @@ command, and optional lanes may publish a head later than its decode.
  static inline mtx_t *
  render_state_lock(mtx_t *mtx)
  {
-@@ -49,13 +73,14 @@
+@@ -49,13 +73,14 @@ render_state_unlock(mtx_t **mtx)
     mtx_unlock(*mtx);
  }
  
@@ -160,7 +189,7 @@ command, and optional lanes may publish a head later than its decode.
  
  #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
  
-@@ -64,7 +89,7 @@
+@@ -64,7 +89,7 @@ render_state_lookup_context(uint32_t ctx_id)
  {
     struct render_context *ctx = NULL;
  
@@ -169,7 +198,7 @@ command, and optional lanes may publish a head later than its decode.
  #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
     list_for_each_entry (struct render_context, iter, &state.contexts, head) {
        if (iter->ctx_id == ctx_id) {
-@@ -108,21 +133,21 @@
+@@ -108,21 +133,21 @@ static const struct vkr_renderer_callbacks render_state_cbs = {
  static void
  render_state_add_context(struct render_context *ctx)
  {
@@ -194,7 +223,7 @@ command, and optional lanes may publish a head later than its decode.
     if (state.init_count) {
        state.init_count--;
        if (!state.init_count)
-@@ -137,7 +162,7 @@
+@@ -137,7 +162,7 @@ render_state_init(uint32_t init_flags)
     if ((init_flags & required_flags) != required_flags)
        return false;
  
@@ -203,9 +232,11 @@ command, and optional lanes may publish a head later than its decode.
     if (!state.init_count) {
        /* always use sync thread and async fence cb for low latency */
        static const uint32_t vkr_flags =
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 580e312..c729786 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -139,6 +139,7 @@
+@@ -138,6 +138,7 @@ vkr_context_submit_fence(struct vkr_context *ctx,
  {
     /* retire fence on cpu timeline directly */
     if (ring_idx == 0) {
@@ -213,7 +244,7 @@ command, and optional lanes may publish a head later than its decode.
        ctx->retire_fence(ctx->ctx_id, ring_idx, fence_id);
        return true;
     }
-@@ -168,7 +169,13 @@
+@@ -167,7 +168,13 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
     vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
  
     while (vkr_cs_decoder_has_command(&ctx->decoder)) {
@@ -227,7 +258,7 @@ command, and optional lanes may publish a head later than its decode.
        if (vkr_context_get_fatal(ctx)) {
           vkr_log("submit_cmd: vn_dispatch_command failed");
  
-@@ -197,11 +204,11 @@
+@@ -194,11 +201,11 @@ vkr_context_free_resource(struct hash_entry *entry)
  static inline bool
  vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
  {
@@ -241,7 +272,7 @@ command, and optional lanes may publish a head later than its decode.
  
     return entry;
  }
-@@ -209,13 +216,13 @@
+@@ -206,13 +213,13 @@ vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
  static inline void
  vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
  {
@@ -257,7 +288,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static bool
-@@ -403,21 +410,21 @@
+@@ -388,21 +395,21 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
     if (!vkr_cs_encoder_check_stream(&ctx->encoder, res))
        vkr_context_set_fatal(ctx);
  
@@ -283,18 +314,20 @@ command, and optional lanes may publish a head later than its decode.
  
     vkr_context_remove_resource(ctx, res_id);
  }
-@@ -437,4 +444,4 @@
+@@ -421,10 +428,10 @@ vkr_context_publish_ring_head(struct vkr_context *ctx,
+    if (!atomic_load_explicit(&ctx->wait_ring.active, memory_order_seq_cst))
        return;
  
 -   mtx_lock(&ctx->wait_ring.mutex);
 +   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->wait_ring.mutex));
     if (ctx->wait_ring.id == ring->id && vkr_seqno_ge(ring_seqno, ctx->wait_ring.seqno))
-@@ -441,3 +448,3 @@
        cnd_signal(&ctx->wait_ring.cond);
 -   mtx_unlock(&ctx->wait_ring.mutex);
 +   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->wait_ring.mutex), ctx->ctx_id, VKR_PF_WAIT_RING_MUTEX);
  }
-@@ -462,9 +469,9 @@
+ 
+ bool
+@@ -447,9 +454,9 @@ vkr_context_on_ring_fatal(struct vkr_context *ctx)
  {
     vkr_context_set_fatal(ctx);
  
@@ -306,7 +339,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  bool
-@@ -550,6 +557,7 @@
+@@ -535,19 +542,21 @@ vkr_context_ring_monitor_thread(void *arg)
     char thread_name[16];
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ringmon-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
@@ -314,7 +347,7 @@ command, and optional lanes may publish a head later than its decode.
  
     struct timespec ts;
     int ret = thrd_busy;
-@@ -557,12 +565,13 @@
+    assert(ctx->ring_monitor.started);
     while (ctx->ring_monitor.started) {
 +      VKR_PF_TICK("ring-monitor");
        /* only notify at the configured rate, not faster. */
@@ -330,9 +363,11 @@ command, and optional lanes may publish a head later than its decode.
           ret = 0;
        } else if (ret)
           break;
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 32b5cab..869ab11 100644
 --- a/src/venus/vkr_context.h
 +++ b/src/venus/vkr_context.h
-@@ -152,9 +152,9 @@
+@@ -151,9 +151,9 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
  static inline struct vkr_resource *
  vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
  {
@@ -344,7 +379,7 @@ command, and optional lanes may publish a head later than its decode.
  
     return likely(entry) ? entry->data : NULL;
  }
-@@ -174,14 +174,14 @@
+@@ -173,14 +173,14 @@ vkr_context_get_fatal(struct vkr_context *ctx)
  static inline bool
  vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
  {
@@ -362,7 +397,7 @@ command, and optional lanes may publish a head later than its decode.
  
     return true;
  }
-@@ -205,9 +205,9 @@
+@@ -204,9 +204,9 @@ vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
     assert(vkr_is_recognized_object_type(obj->type));
     assert(obj->id);
  
@@ -374,7 +409,7 @@ command, and optional lanes may publish a head later than its decode.
     if (unlikely(!inserted)) {
        vkr_log("failed to publish object %" PRIu64, obj->id);
        vkr_context_set_fatal(ctx);
-@@ -229,27 +229,27 @@
+@@ -228,27 +228,27 @@ vkr_context_remove_object_locked(struct vkr_context *ctx, struct vkr_object *obj
  static inline void
  vkr_context_remove_object(struct vkr_context *ctx, struct vkr_object *obj)
  {
@@ -408,9 +443,11 @@ command, and optional lanes may publish a head later than its decode.
     return obj;
  }
  
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index f7b5c26..e5bd2b3 100644
 --- a/src/venus/vkr_cs.c
 +++ b/src/venus/vkr_cs.c
-@@ -56,6 +56,9 @@
+@@ -56,6 +56,9 @@ vkr_cs_decoder_init(struct vkr_cs_decoder *dec, struct vkr_context *ctx)
     dec->fatal_error = &ctx->cs_fatal_error;
     dec->object_table = &ctx->object_table;
     dec->object_mutex = &ctx->object_mutex;
@@ -420,7 +457,7 @@ command, and optional lanes may publish a head later than its decode.
     return mtx_init(&dec->resource_mutex, mtx_plain);
  }
  
-@@ -78,18 +81,18 @@
+@@ -78,18 +81,18 @@ vkr_cs_decoder_set_resource_stream(struct vkr_cs_decoder *dec,
                                     size_t offset,
                                     size_t size)
  {
@@ -442,6 +479,8 @@ command, and optional lanes may publish a head later than its decode.
     return true;
  }
  
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 950f334..31420a0 100644
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
 @@ -9,6 +9,7 @@
@@ -452,7 +491,7 @@ command, and optional lanes may publish a head later than its decode.
  
  /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
   * the guest driver encodes an uninitialized value).  In practice, the largest
-@@ -66,6 +67,10 @@
+@@ -66,6 +67,10 @@ struct vkr_cs_decoder {
     const struct vkr_object_table *object_table;
     mtx_t *object_mutex;
     bool objects_locked;
@@ -463,7 +502,7 @@ command, and optional lanes may publish a head later than its decode.
     bool native_descriptors;
     bool native_descriptor_payloads;
  
-@@ -242,9 +247,9 @@
+@@ -242,9 +247,9 @@ vkr_cs_decoder_set_resource_stream(struct vkr_cs_decoder *dec,
  static inline bool
  vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resource *res)
  {
@@ -475,7 +514,7 @@ command, and optional lanes may publish a head later than its decode.
     return ok;
  }
  
-@@ -307,7 +312,7 @@
+@@ -307,7 +312,7 @@ static inline void
  vkr_cs_decoder_lock_objects(struct vkr_cs_decoder *dec)
  {
     assert(!dec->objects_locked);
@@ -484,7 +523,7 @@ command, and optional lanes may publish a head later than its decode.
     dec->objects_locked = true;
  }
  
-@@ -316,7 +321,8 @@
+@@ -316,7 +321,8 @@ vkr_cs_decoder_unlock_objects(struct vkr_cs_decoder *dec)
  {
     assert(dec->objects_locked);
     dec->objects_locked = false;
@@ -494,7 +533,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static inline uint64_t
-@@ -327,13 +333,16 @@
+@@ -327,13 +333,16 @@ vkr_cs_decoder_lookup(const struct vkr_cs_decoder *dec,
        return 0;
  
     const bool locked = dec->objects_locked;
@@ -513,9 +552,11 @@ command, and optional lanes may publish a head later than its decode.
     if (likely(actual == type))
        return value;
  
+diff --git a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+index 16efc62..05ace99 100644
 --- a/src/venus/vkr_descriptor_set.c
 +++ b/src/venus/vkr_descriptor_set.c
-@@ -62,13 +62,13 @@
+@@ -62,13 +62,13 @@ vkr_descriptor_pool_unpublish(struct vkr_context *ctx, struct vkr_descriptor_poo
        return;
  
     struct vkr_descriptor_set **sets = pool->sets;
@@ -531,7 +572,7 @@ command, and optional lanes may publish a head later than its decode.
  
     const uint32_t keep = MIN2(count, VKR_DESCRIPTOR_SET_CACHE - pool->cached_count);
     for (uint32_t i = keep; i < count; i++)
-@@ -103,7 +103,7 @@
+@@ -103,7 +103,7 @@ vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_descriptor_pool
        return false;
     }
     uint32_t i = 0;
@@ -540,7 +581,7 @@ command, and optional lanes may publish a head later than its decode.
     for (; i < count; i++) {
        struct vkr_descriptor_set *set = sets[i];
        set->base.handle.descriptor_set = native[i];
-@@ -117,7 +117,7 @@
+@@ -117,7 +117,7 @@ vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_descriptor_pool
     if (likely(i == count)) {
        memcpy(pool->sets + pool->live_count, sets, count * sizeof(*sets));
        pool->live_count += count;
@@ -549,7 +590,7 @@ command, and optional lanes may publish a head later than its decode.
        return true;
     }
  
-@@ -128,7 +128,7 @@
+@@ -128,7 +128,7 @@ vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_descriptor_pool
        struct vkr_object *obj = &sets[--i]->base;
        vkr_object_table_remove(&ctx->object_table, obj->id, obj);
     }
@@ -558,7 +599,7 @@ command, and optional lanes may publish a head later than its decode.
     vkr_context_set_fatal(ctx);
     return false;
  }
-@@ -437,8 +437,11 @@
+@@ -443,8 +443,11 @@ vkr_dispatch_vkFreeDescriptorSets(struct vn_dispatch_context *dispatch,
     args->ret = checked == count ?
        dev->proc_table.FreeDescriptorSets(dev->base.handle.device, pool->base.handle.descriptor_pool,
                                         count, native) : VK_ERROR_UNKNOWN;
@@ -571,7 +612,7 @@ command, and optional lanes may publish a head later than its decode.
     for (uint32_t i = 0; i < checked; i++) {
        struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
        if (!set)
-@@ -452,7 +455,7 @@
+@@ -458,7 +461,7 @@ vkr_dispatch_vkFreeDescriptorSets(struct vn_dispatch_context *dispatch,
        }
     }
     if (args->ret == VK_SUCCESS) {
@@ -580,9 +621,11 @@ command, and optional lanes may publish a head later than its decode.
        for (uint32_t i = 0; i < count; i++) {
           struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
           if (set)
+diff --git a/src/venus/vkr_device_object.py b/src/venus/vkr_device_object.py
+index 96c8f62..b7d1e13 100644
 --- a/src/venus/vkr_device_object.py
 +++ b/src/venus/vkr_device_object.py
-@@ -57,9 +57,10 @@
+@@ -57,9 +57,10 @@ vkr_{create_func_name}_create_driver_handles(
  
     /* handles in args are replaced */
     vn_replace_{create_cmd}_args_handle(args);
@@ -596,7 +639,7 @@ command, and optional lanes may publish a head later than its decode.
     return args->ret;
  }}
  '''
-@@ -77,9 +78,10 @@
+@@ -77,9 +78,10 @@ vkr_{create_func_name}_create_driver_handles(
  
     /* handles in args are replaced */
     vn_replace_{create_cmd}_args_handle(args);
@@ -610,7 +653,7 @@ command, and optional lanes may publish a head later than its decode.
     return args->ret;
  }}
  '''
-@@ -314,6 +316,9 @@
+@@ -314,6 +316,9 @@ def simple_create_driver_handle(obj):
              '&obj->base.handle.{vkr_type})').format(**obj)
      if obj['proc_create'] == 'AllocateMemory':
          call = f'VENUS_TIME(VENUS_ALLOC, {call})'
@@ -620,6 +663,9 @@ command, and optional lanes may publish a head later than its decode.
      return SIMPLE_OBJECT_CREATE_DRIVER_HANDLE_TEMPL.format(driver_call=call, **obj)
  
  
+diff --git a/src/venus/vkr_pf.h b/src/venus/vkr_pf.h
+new file mode 100644
+index 0000000..a5428d4
 --- /dev/null
 +++ b/src/venus/vkr_pf.h
 @@ -0,0 +1,160 @@
@@ -783,9 +829,11 @@ command, and optional lanes may publish a head later than its decode.
 +#endif
 +
 +#endif /* VKR_PF_H */
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 0001f63..57c52f7 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
-@@ -67,6 +67,44 @@
+@@ -67,6 +67,44 @@ vkr_device_free_queue_sync(struct vkr_device *dev, struct vkr_queue_sync *sync)
     mtx_unlock(&dev->free_sync_mutex);
  }
  
@@ -830,7 +878,7 @@ command, and optional lanes may publish a head later than its decode.
  static inline void
  vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
  {
-@@ -90,9 +128,9 @@
+@@ -90,9 +128,9 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
     if (!sync)
        return false;
  
@@ -842,7 +890,7 @@ command, and optional lanes may publish a head later than its decode.
  
     if (result == VK_ERROR_DEVICE_LOST) {
        sync->device_lost = true;
-@@ -159,7 +197,9 @@
+@@ -159,9 +197,11 @@ vkr_queue_thread(void *arg)
  
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
@@ -852,7 +900,9 @@ command, and optional lanes may publish a head later than its decode.
     while (true) {
 +      VKR_PF_TICK("queue-sync");
        while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join)
-@@ -177,8 +217,20 @@
+          cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
+ 
+@@ -177,8 +217,20 @@ vkr_queue_thread(void *arg)
        if (sync->device_lost) {
           result = VK_ERROR_DEVICE_LOST;
        } else {
@@ -873,7 +923,7 @@ command, and optional lanes may publish a head later than its decode.
        }
  
        mtx_lock(&queue->sync_thread.mutex);
-@@ -375,10 +427,10 @@
+@@ -375,10 +427,10 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
  
     vn_replace_vkQueueSubmit_args_handle(args);
  
@@ -886,7 +936,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
-@@ -391,10 +443,10 @@
+@@ -391,10 +443,10 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
  
     vn_replace_vkQueueBindSparse_args_handle(args);
  
@@ -899,7 +949,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
-@@ -416,10 +468,10 @@
+@@ -416,10 +468,10 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
  
     vn_replace_vkQueueSubmit2_args_handle(args);
  
@@ -912,6 +962,8 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index a643733..4dec32c 100644
 --- a/src/venus/vkr_renderer.c
 +++ b/src/venus/vkr_renderer.c
 @@ -4,6 +4,11 @@
@@ -926,19 +978,18 @@ command, and optional lanes may publish a head later than its decode.
  
  #include "vkr_common.h"
  
-@@ -13,6 +18,7 @@
+@@ -12,6 +17,7 @@
+ #include "venus_hw.h"
  
  #include "vkr_context.h"
- #include "gpud_direct.h"
 +#include "vkr_pf.h"
  
  struct vkr_renderer_state {
     const struct vkr_renderer_callbacks *cbs;
-@@ -23,6 +29,60 @@
- 
+@@ -23,6 +29,60 @@ struct vkr_renderer_state {
  struct vkr_renderer_state vkr_state;
  static pthread_mutex_t context_registry = PTHREAD_MUTEX_INITIALIZER;
-+
+ 
 +#if PS5WL_PF
 +_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "Venus PF needs a lock-free sink");
 +_Atomic(ps5pf_rec_fn) vkr_pf_sink;
@@ -992,10 +1043,11 @@ command, and optional lanes may publish a head later than its decode.
 +      pthread_setspecific(vkr_pf_key, NULL);
 +}
 +#endif
- 
++
  size_t
  vkr_get_capset(void *capset, uint32_t flags)
-@@ -109,9 +169,9 @@
+ {
+@@ -108,9 +168,9 @@ vkr_renderer_lookup_context_locked(uint32_t ctx_id)
  static struct vkr_context *
  vkr_renderer_lookup_context(uint32_t ctx_id)
  {
@@ -1007,9 +1059,9 @@ command, and optional lanes may publish a head later than its decode.
     return ctx;
  }
  
-@@ -136,11 +196,11 @@
+@@ -133,11 +193,11 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    if (!ctx)
        return false;
-    ctx->direct_bo = (ctx_flags & GPUD_DIRECT_CONTEXT_FLAG) != 0;
  
 -   pthread_mutex_lock(&context_registry);
 +   VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
@@ -1021,7 +1073,7 @@ command, and optional lanes may publish a head later than its decode.
     if (exists)
        vkr_context_destroy(ctx);
  
-@@ -152,11 +212,11 @@
+@@ -149,11 +209,11 @@ vkr_renderer_destroy_context(uint32_t ctx_id)
  {
     TRACE_FUNC();
  
@@ -1035,9 +1087,13 @@ command, and optional lanes may publish a head later than its decode.
     if (ctx)
        vkr_context_destroy(ctx);
  }
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index c685327..5052faa 100644
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -211,8 +211,14 @@
+@@ -209,10 +209,16 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+    struct vkr_lane_ring *s = vkr_lane_current;
+ 
     while (vkr_cs_decoder_has_command(dec)) {
 +      VKR_PF_TICK("ring-worker");
        if (s && !ring->started)
@@ -1052,7 +1108,7 @@ command, and optional lanes may publish a head later than its decode.
        if (s && !ring->started)
           break;
        if (vkr_cs_decoder_get_fatal(dec)) {
-@@ -262,6 +268,7 @@
+@@ -262,6 +268,7 @@ vkr_ring_thread(void *arg)
  
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
@@ -1060,7 +1116,7 @@ command, and optional lanes may publish a head later than its decode.
     if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
  #ifdef DEBUG
        /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
-@@ -280,8 +287,12 @@
+@@ -280,10 +287,14 @@ vkr_ring_thread(void *arg)
     struct vkr_lane_ring lanes = {0};
     vkr_lanes_start(&lanes, ring);
     uint64_t notify_tick = 0;
@@ -1073,7 +1129,9 @@ command, and optional lanes may publish a head later than its decode.
     while (ring->started) {
 +      VKR_PF_TICK("ring-worker");
        const uint64_t loop_now = vkr_ring_now();
-@@ -300,8 +311,12 @@
+       bool wait = false;
+       if (loop_now >= last_submit + ring->idle_timeout) {
+@@ -300,8 +311,12 @@ vkr_ring_thread(void *arg)
           mtx_lock(&ring->mutex);
           if (ring->started && !ring->pending_notify)
              cnd_wait(&ring->cond, &ring->mutex);
@@ -1087,7 +1145,7 @@ command, and optional lanes may publish a head later than its decode.
           vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           mtx_unlock(&ring->mutex);
  
-@@ -327,6 +342,13 @@
+@@ -327,6 +342,13 @@ vkr_ring_thread(void *arg)
           notify_tick = 0;
  
           const uint32_t ring_head = ring->buffer.cur;
@@ -1101,7 +1159,7 @@ command, and optional lanes may publish a head later than its decode.
           metrics.seqno = ring_head;
           metrics.pending_bytes = cmd_size;
           metrics.command_count = 0;
-@@ -337,8 +359,16 @@
+@@ -337,8 +359,16 @@ vkr_ring_thread(void *arg)
              venus_stage_metrics = metrics.stage;
           }
           if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
@@ -1118,7 +1176,7 @@ command, and optional lanes may publish a head later than its decode.
           if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
           if (metrics.sample_batch) venus_stage_metrics = NULL;
           if (!ok) {
-@@ -409,15 +439,17 @@
+@@ -409,15 +439,17 @@ vkr_ring_start(struct vkr_ring *ring)
  bool
  vkr_ring_stop(struct vkr_ring *ring)
  {
@@ -1139,7 +1197,7 @@ command, and optional lanes may publish a head later than its decode.
  
     thrd_join(ring->thread, NULL);
  
-@@ -427,11 +459,22 @@
+@@ -427,11 +459,22 @@ vkr_ring_stop(struct vkr_ring *ring)
  void
  vkr_ring_notify(struct vkr_ring *ring)
  {
@@ -1164,7 +1222,7 @@ command, and optional lanes may publish a head later than its decode.
  
     {
        TRACE_SCOPE("ring notify done");
-@@ -465,8 +508,10 @@
+@@ -465,8 +508,10 @@ vkr_ring_write_extra(struct vkr_ring *ring, size_t offset, uint32_t val)
  void
  vkr_ring_submit_virtqueue_seqno(struct vkr_ring *ring, uint64_t seqno)
  {
@@ -1176,7 +1234,7 @@ command, and optional lanes may publish a head later than its decode.
  
     /* There are 3 cases:
      * 1. ring is not waiting on the cond thus no-op
-@@ -474,7 +519,8 @@
+@@ -474,7 +519,8 @@ vkr_ring_submit_virtqueue_seqno(struct vkr_ring *ring, uint64_t seqno)
      * 3. ring is waiting for roundtrip and then checks seqno again
      */
     cnd_signal(&ring->cond);
@@ -1186,9 +1244,11 @@ command, and optional lanes may publish a head later than its decode.
  
     {
        TRACE_SCOPE("submit vq seqno done");
+diff --git a/src/venus/vkr_ring.h b/src/venus/vkr_ring.h
+index 18cf09f..9a993f4 100644
 --- a/src/venus/vkr_ring.h
 +++ b/src/venus/vkr_ring.h
-@@ -96,6 +96,9 @@
+@@ -96,6 +96,9 @@ struct vkr_ring {
     mtx_t mutex;
     /* Protected by mutex; only paired with this ring's idle-wake path. */
     uint64_t notify_tick;
@@ -1198,9 +1258,11 @@ command, and optional lanes may publish a head later than its decode.
     cnd_t cond;
     thrd_t thread;
     bool prio_valid;
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index d3daeb6..a62887a 100644
 --- a/src/venus/vkr_transport.c
 +++ b/src/venus/vkr_transport.c
-@@ -88,7 +88,26 @@
+@@ -88,7 +88,26 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
        unsigned nested_count = 0;
        while (vkr_cs_decoder_has_command(dec)) {
           const uint64_t start = timed ? venus_tick() : 0;
@@ -1227,7 +1289,7 @@ command, and optional lanes may publish a head later than its decode.
           if (timed) venus_command_end(m, true, opcode, start, venus_tick());
           nested_count++;
           if (vkr_lane_current && !vkr_lane_current->ring->started)
-@@ -109,14 +128,14 @@
+@@ -109,14 +128,14 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
  static struct vkr_ring *
  lookup_ring(struct vkr_context *ctx, uint64_t ring_id)
  {
@@ -1245,7 +1307,7 @@ command, and optional lanes may publish a head later than its decode.
     return NULL;
  }
  
-@@ -231,9 +250,9 @@
+@@ -231,9 +250,9 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
  
     ring->id = args->ring;
  
@@ -1257,7 +1319,7 @@ command, and optional lanes may publish a head later than its decode.
  
     const VkRingMonitorInfoMESA *monitor_info =
        vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_RING_MONITOR_INFO_MESA);
-@@ -294,9 +313,9 @@
+@@ -294,9 +313,9 @@ vkr_dispatch_vkDestroyRingMESA(struct vn_dispatch_context *dispatch,
        return;
     }
  
@@ -1269,7 +1331,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
-@@ -379,7 +398,8 @@
+@@ -379,7 +398,8 @@ vkr_dispatch_vkWaitVirtqueueSeqnoMESA(struct vn_dispatch_context *dispatch,
  #pragma GCC diagnostic ignored "-Wpedantic"
     struct vkr_ring *ring = container_of(dispatch, struct vkr_ring, dispatch);
  #pragma GCC diagnostic pop
@@ -1279,7 +1341,7 @@ command, and optional lanes may publish a head later than its decode.
        vkr_context_set_fatal(ctx);
  }
  
-@@ -404,7 +424,8 @@
+@@ -404,7 +424,8 @@ vkr_dispatch_vkWaitRingSeqnoMESA(struct vn_dispatch_context *dispatch,
     /* ensure to wake ring up to properly error out invalid ring wait */
     vkr_ring_notify(ring);
  
@@ -1289,57 +1351,21 @@ command, and optional lanes may publish a head later than its decode.
        vkr_context_set_fatal(ctx);
  }
  
---- a/vtest/vtest_server.c
-+++ b/vtest/vtest_server.c
-@@ -49,3 +49,6 @@
- #include "vtest_server.h"
- #include "virgl_util.h"
-+#if PS5WL_PF
-+#include "pf.h"
-+#endif
- #ifdef HAVE_SYS_SELECT_H
-@@ -639,7 +642,10 @@
-    }
- 
-    while (run) {
-+#if PS5WL_PF
-+      ps5pf_thread_cpu_tick("vtest-client");
-+#endif
-       const bool was_empty = list_is_empty(&server.active_clients);
-       bool is_empty;
- 
-       vtest_server_wait_clients();
---- a/vtest/threadpool.c
-+++ b/vtest/threadpool.c
-@@ -6,4 +6,7 @@
- #include "threadpool.h"
- #include "list.h"
- #include "macros.h"
-+#if PS5WL_PF
-+#include "pf.h"
-+#endif
- 
-@@ -37,7 +40,10 @@
-    mtx_lock(&w->tp->lock);
- 
-    do {
-+#if PS5WL_PF
-+      ps5pf_thread_cpu_tick("vtest-worker");
-+#endif
-       if (!w->work)
-          cnd_wait(&w->cnd, &w->tp->lock);
- 
-       if (w->work == exit_work)
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b0ba3d2..e061492 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -34,3 +34,6 @@
+@@ -33,6 +33,9 @@
+ #include <stdio.h>
  #include <pthread.h>
  #include "gpud_shm.h"
 +#if PS5WL_PF
 +#include "pf.h"
 +#endif
  #ifndef WIN32
-@@ -8415,7 +8418,10 @@
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -8419,6 +8422,9 @@ static void wait_sync(struct vrend_fence *fence, uint32_t ctx_id)
  static void vrend_sync_timelines(void)
  {
     while (!vrend_state.stop_sync_thread) {
@@ -1349,9 +1375,7 @@ command, and optional lanes may publish a head later than its decode.
        unsigned remaining = vrend_state.sync_context_count;
        if (!remaining) {
           if (cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != thrd_success)
-             break;
-@@ -8493,7 +8499,10 @@
-    if (!vrend_state.use_async_fence_cb)
+@@ -8498,6 +8504,9 @@ static int thread_sync(UNUSED void *arg)
        vrend_sync_timelines();
  
     while (vrend_state.use_async_fence_cb && !vrend_state.stop_sync_thread) {
@@ -1361,21 +1385,51 @@ command, and optional lanes may publish a head later than its decode.
        if (list_is_empty(&vrend_state.fence_wait_list) &&
            cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
           virgl_warn("Error while waiting on condition\n");
---- a/server/render_server.c
-+++ b/server/render_server.c
-@@ -13,3 +13,6 @@
- #include "render_client.h"
- #include "render_worker.h"
+diff --git a/vtest/threadpool.c b/vtest/threadpool.c
+index dbe3baa..806e42b 100644
+--- a/vtest/threadpool.c
++++ b/vtest/threadpool.c
+@@ -6,6 +6,9 @@
+ #include "threadpool.h"
+ #include "list.h"
+ #include "macros.h"
 +#if PS5WL_PF
 +#include "pf.h"
 +#endif
  
-@@ -68,5 +71,8 @@
+ struct threadpool_worker {
+    struct list_head node;
+@@ -37,6 +40,9 @@ worker_main(void *arg)
+    mtx_lock(&w->tp->lock);
  
-    while (srv->state == RENDER_SERVER_STATE_RUN) {
+    do {
 +#if PS5WL_PF
-+      ps5pf_thread_cpu_tick("gpud-render-server");
++      ps5pf_thread_cpu_tick("vtest-worker");
 +#endif
-       if (!render_server_poll(srv, poll_fds, poll_fd_count))
-          return false;
+       if (!w->work)
+          cnd_wait(&w->cnd, &w->tp->lock);
+ 
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 64a29e1..a330f0f 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -48,6 +48,9 @@
+ #include "virglrenderer.h"
+ #include "vtest_server.h"
+ #include "virgl_util.h"
++#if PS5WL_PF
++#include "pf.h"
++#endif
+ #ifdef HAVE_SYS_SELECT_H
+ #include <sys/select.h>
+ #endif
+@@ -639,6 +642,9 @@ static void vtest_server_run(void)
+    }
+ 
+    while (run) {
++#if PS5WL_PF
++      ps5pf_thread_cpu_tick("vtest-client");
++#endif
+       const bool was_empty = list_is_empty(&server.active_clients);
+       bool is_empty;
  

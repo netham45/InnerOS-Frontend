@@ -165,9 +165,9 @@ if get_option('virgl_gl')
                            command: [find_program('python3'), '@INPUT0@', '@INPUT1@'],
                            depend_files: format_parser, capture: true)
 endif
-lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/ps5wl_render_server.c', 'core/gpud_threads.c', 'core/gpu_wire_trace.c', 'core/venus_metrics.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
+lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/gpud_guest.c', 'core/ps5wl_render_server.c', 'core/gpud_threads.c', 'core/gpu_wire_trace.c', 'core/venus_metrics.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
-install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
+install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h', 'include/ps5wl_gpu_guest.h')
 pkg = import('pkgconfig')
 private_requires = []
 if get_option('virgl_gl')
@@ -184,18 +184,28 @@ pkg.generate(lib, name: 'ps5wl-gpud',
              description: get_option('virgl_gl') ? 'In-process Venus and virgl GPU server' : 'In-process Venus GPU server',
              extra_cflags: ['-pthread'], libraries_private: private_libs,
              requires_private: private_requires, install_dir: get_option('libdir') / 'pkgconfig')
-executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, link_args: pf_link_args, install: true)
+# Mesa (RADV, Zink) binds the guest-page calls weakly from the executable (include/ps5wl_gpu_guest.h).
+guest_link_args = []
+foreach symbol : ['ps5wl_arena_alloc', 'ps5wl_arena_free', 'ps5wl_arena_device', 'ps5wl_storage_take', 'ps5wl_storage_probe',
+                  'ps5wl_host_pointer_imported', 'ps5wl_host_pointer_retired', 'ps5wl_gpu_map_room']
+  guest_link_args += '-Wl,--export-dynamic-symbol=' + symbol
+endforeach
+gpud_host = executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, link_args: pf_link_args + guest_link_args, install: true)
 if get_option('wire_replay')
   executable('ps5-wire-replay', 'tests/ps5-wire-replay.c',
              dependencies: gpud_dep, link_args: pf_link_args, install: true)
 endif
 if not meson.is_cross_build()
-  test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',
-    override_options: ['b_ndebug=false'], include_directories: inc))
-  test('ps5-balloon-heap', executable('ps5-balloon-heap-test', 'tests/ps5-balloon-heap.c',
-    override_options: ['b_ndebug=false'], include_directories: inc))
-  test('ps5-balloon-policy', executable('ps5-balloon-policy-test', 'tests/ps5-balloon-policy.c',
-    override_options: ['b_ndebug=false'], include_directories: inc))
+  test('gpud-guest', executable('gpud-guest-test', 'tests/gpud-guest.c', 'core/gpud_guest.c',
+    override_options: ['b_ndebug=false'], include_directories: inc, dependencies: threads))
+  # The guest-page wire on a real gpud-host (pool chunks, Venus blobs, GUEST_BLOB proofs, CONTEXT_CLOSING, GUEST_PAGES_RELEASE).
+  test('vtest-guest-pages', find_program('python3'), args: [files('tests/vtest-guest-pages.py'), gpud_host], timeout: 300)
+  if get_option('virgl_gl')
+    # COPY_TRANSFER3D through the transfer buffer's pages in both directions (vrend 0200); a failed command inside a stream is skipped (0202).
+    test('vtest-copy-transfer', find_program('python3'), args: [files('tests/vtest-copy-transfer.py'), gpud_host], timeout: 120)
+    # Programs linked by vrend's workers draw, with the host GL threaded (vrend 0205; Zink over lavapipe).
+    test('vtest-gl-draw', find_program('python3'), args: [files('tests/vtest-gl-draw.py'), gpud_host], timeout: 120)
+  endif
   test('venus-cost-clock', executable('venus-cost-clock-test', 'tests/venus-cost-clock.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
@@ -224,11 +234,17 @@ if not meson.is_cross_build()
     c_args: ['-DVENUS_STREAMS_TEST_JITTER'], dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']),
     args: ['1', '100000'])
   if host_machine.system() == 'linux'
+    # Heap measured with glibc's counters (mallinfo2): a destroyed ring frees its decoder (a context per few seconds leaked 64 KiB each before)
+    # and a live one keeps at most 256 KiB of temp pool; a job slot frees a payload buffer over 64 KiB once its job ran (core/venus_streams.c).
+    test('venus-ring-destroy-leak', executable('venus-ring-destroy-leak-test', 'tests/venus-ring-destroy-leak.c',
+      dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']), timeout: 120)
+    test('venus-streams-release', executable('venus-streams-release-test', 'tests/venus-streams-release.c', 'core/venus_streams.c', 'core/venus_place.c',
+      dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']))
     # The PS5 variant of the renderer (the submit gate and the other PS5WL_PS5 code of the vkr sources) built for the Linux host: real contexts torn down in bursts
     # (tests/venus-context-teardown.c; run under ThreadSanitizer for 0159/0162).  Skipped (exit 77) when libvulkan cannot be loaded.
     ps5_host_args = ['-DPS5WL_PS5=1', '-DPS5WL_HOST_PS5_VKR=1']
     ps5_host_inc = [inc, include_directories('tests/host-ps5-stubs')]
-    vkr_ps5_host = static_library('vkr-ps5-host', sources, gen, 'core/gpud_threads.c', 'core/venus_metrics.c', 'tests/host-ps5-stubs/host_ps5_stubs.c',
+    vkr_ps5_host = static_library('vkr-ps5-host', sources, gen, 'core/gpud_threads.c', 'core/venus_metrics.c', 'core/gpud_guest.c', 'tests/host-ps5-stubs/host_ps5_stubs.c',
       c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps)
     context_teardown = executable('venus-context-teardown-test', 'tests/venus-context-teardown.c',
       link_with: vkr_ps5_host, c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
@@ -245,6 +261,15 @@ if not meson.is_cross_build()
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
         override_options: ['b_ndebug=false'])
       test('venus-context-lifecycle', lifecycle, args: ['8', '4'], timeout: 600)
+      # Venus memory over guest pages: a GPU fill lands in the guest's pages (tests/venus-guest-memory.c).
+      test('venus-guest-memory', executable('venus-guest-memory-test', 'tests/venus-guest-memory.c',
+        link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
+        override_options: ['b_ndebug=false']), timeout: 120)
+      # A Venus producer and a GL consumer over the same guest pages, through gpud-host's vtest socket: a pixel check (tests/vtest-venus-gl-pages.c).
+      if get_option('virgl_gl')
+        test('vtest-venus-gl-pages', executable('vtest-venus-gl-pages', 'tests/vtest-venus-gl-pages.c', link_with: venus_wire,
+          include_directories: inc, override_options: ['b_ndebug=false']), args: [gpud_host], timeout: 120)
+      endif
       if host_machine.cpu_family() == 'x86_64'
         # The main ring as the guest feeds it (tests/venus-ring-bench.c, A/B runner tests/ring-bench/ab.py): the smoke run only checks that it runs.
         ring_bench_enc = static_library('venus-ring-bench-enc', 'tests/ring-bench/enc.c', c_args: ['-w'],

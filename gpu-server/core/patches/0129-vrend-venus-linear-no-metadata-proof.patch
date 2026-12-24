@@ -5,9 +5,12 @@ disables CMASK for linear images (ac_surface.c:1291,2644); FMASK requires
 MSAA (radv_image.c:339-351). With exact offset, pitch and allocation size,
 there is no auxiliary compression plane for the external acquire to alter.
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 4d93171..045b7e5 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -15070,14 +15070,19 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+@@ -15199,7 +15199,8 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    if (qret != MESA_GLINTEROP_SUCCESS || result.out_driver_data_written != sizeof(proof) ||
         proof.magic != VREND_VENUS_LINEAR_MAGIC || proof.format != expected_format ||
         proof.tiling != VK_IMAGE_TILING_LINEAR || proof.offset != offset ||
 -       proof.row_pitch != stride || proof.size != size || proof.allocation_offset != 0 ||
@@ -16,10 +19,7 @@ there is no auxiliary compression plane for the external acquire to alter.
         !(proof.flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
         !(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         proof.width != args->width || proof.height != args->height) {
-       virgl_warn("venus linear alias refused: qret=%d format=%u/%u offset=%llu/%llu stride=%llu/%llu size=%llu/%llu\n",
-                  qret, proof.format, expected_format,
-                  (unsigned long long)proof.offset, (unsigned long long)offset,
-                  (unsigned long long)proof.row_pitch, (unsigned long long)stride,
+@@ -15210,6 +15211,10 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
                   (unsigned long long)proof.size, (unsigned long long)size);
        goto fail;
     }
@@ -28,3 +28,5 @@ there is no auxiliary compression plane for the external acquire to alter.
 +   assert(proof.tiling == VK_IMAGE_TILING_LINEAR && proof.size == res->map_size &&
 +          proof.offset == 0 && proof.allocation_offset == 0);
     struct vrend_texture *texture = (struct vrend_texture *)gr;
+    texture->state.max_lod = -1;
+    texture->cur_swizzle[0] = texture->cur_swizzle[1] = texture->cur_swizzle[2] = texture->cur_swizzle[3] = -1;

@@ -2,9 +2,12 @@ Serialize native Venus submits with GL read handoffs only for their owning
 producer context. Synchronous GL flush and RADV's shared in-order AGC queue
 require submission ordering, not GPU completion or a process-global gate.
 
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index 57c52f7..0145d20 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
-@@ -428,7 +428,15 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+@@ -427,10 +427,18 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+ 
     vn_replace_vkQueueSubmit_args_handle(args);
  
 +#ifdef PS5WL_PS5
@@ -20,7 +23,10 @@ require submission ordering, not GPU completion or a process-global gate.
 +      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
-@@ -444,7 +455,15 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+ 
+ static void
+@@ -443,10 +451,18 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+ 
     vn_replace_vkQueueBindSparse_args_handle(args);
  
 +#ifdef PS5WL_PS5
@@ -36,7 +42,10 @@ require submission ordering, not GPU completion or a process-global gate.
 +      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
-@@ -469,7 +491,15 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+ static void
+@@ -468,10 +484,18 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ 
     vn_replace_vkQueueSubmit2_args_handle(args);
  
 +#ifdef PS5WL_PS5
@@ -52,3 +61,5 @@ require submission ordering, not GPU completion or a process-global gate.
 +      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
+ 
+ static void

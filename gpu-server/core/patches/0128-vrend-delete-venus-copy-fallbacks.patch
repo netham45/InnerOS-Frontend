@@ -3,32 +3,45 @@ Host builds retain the original Venus refresh, upload and clear behavior.
 A failed PS5 alias is skipped with a rate-limited log, never copied or cleared,
 and never puts the consumer context into error.
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b5b07f7..4d93171 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -4298,3 +4298,4 @@
+@@ -4301,6 +4301,7 @@ static GLenum vrend_get_arb_format(enum virgl_formats format)
+ 
  /* Both live SHM refreshes and the unsupported-modifier error image need
   * the same GL upload and restored pixel/texture state. */
 +#ifndef PS5WL_PS5
  static int vrend_venus_upload(struct vrend_resource *gr, const void *src)
-@@ -4320,4 +4321,5 @@
+ {
+    GLint old_tex, old_unpack, old_align, old_pbo;
+@@ -4323,6 +4324,7 @@ static int vrend_venus_upload(struct vrend_resource *gr, const void *src)
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
     return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
  }
 +#endif
  void vrend_renderer_venus_begin_submit(void)
-@@ -4339,3 +4341,4 @@
+ {
+    /* Allocate under the decoder registry, but keep the chosen token
+@@ -4342,6 +4344,7 @@ static void vrend_venus_soft_fail(struct vrend_resource *gr, const char *reason)
+                  (unsigned long long)count, reason);
  }
  
 +#ifndef PS5WL_PS5
  static int vrend_venus_clear(struct vrend_resource *gr)
-@@ -4369,5 +4372,6 @@
+ {
+    const GLenum format = tex_conv_table[gr->base.format].glformat;
+@@ -4373,6 +4376,7 @@ static int vrend_venus_clear(struct vrend_resource *gr)
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
     return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
  }
 +#endif
  
  static int (*venus_wait_producer)(int fd);
-@@ -12029,5 +12033,16 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+ static void (*venus_release_producer)(void);
+@@ -12069,8 +12073,19 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+       return;
+    }
     if (src_res->venus_soft_failed) {
 +#ifdef PS5WL_PS5
 +      {
@@ -45,7 +58,10 @@ and never puts the consumer context into error.
 +#endif
        return;
     }
-@@ -12595,5 +12603,16 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+ 
+@@ -12635,8 +12650,19 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+    if (ctx->in_error)
+       return;
     if (src_res->venus_soft_failed) {
 +#ifdef PS5WL_PS5
 +      {
@@ -62,7 +78,9 @@ and never puts the consumer context into error.
 +#endif
        return;
     }
-@@ -15013,6 +15025,8 @@
+    if (vrend_venus_refresh(ctx, src_res)) {
+@@ -15054,8 +15080,10 @@ static int vrend_venus_placeholder(const struct vrend_renderer_resource_create_a
+    ret = vrend_resource_alloc_texture(gr, small.format, NULL);
     if (!ret && glGetError() != GL_NO_ERROR)
        ret = ENOMEM;
 +#ifndef PS5WL_PS5
@@ -71,3 +89,4 @@ and never puts the consumer context into error.
 +#endif
     if (ret) {
        vrend_renderer_resource_destroy(gr);
+       return ret;

@@ -169,7 +169,7 @@ def source_check(files):
         'TF cache cleared for its BO': ('ring_va - base < bo->memory.bytes' in queue and
             '      queue->tess_factor_ring_va = 0;' in queue and
             '      queue->tess_factor_ring_size = 0;' in queue),
-        'TF ring is registered again after cache invalidation': 'radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size)' in cs,
+        'TF ring is registered again after cache invalidation': 'radv_ps5_set_tess_factor_ring(job->tf_ring_va, job->tf_ring_size)' in cs,
         'ring growth destroys old winsys BO': ('radv_bo_destroy(device, NULL, queue->compute_scratch_bo)' in radv_queue and
             'radv_ps5_buffer_destroy' in bo),
     }

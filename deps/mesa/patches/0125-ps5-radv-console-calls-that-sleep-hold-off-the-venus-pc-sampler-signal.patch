@@ -10,17 +10,19 @@ when the call returns.  radv_ps5_sleep_us, the poll loops' sleep, now sleeps out
 The other blocking calls of the winsys already tolerate EINTR (the sync-file wait loops it, libthr's mutexes and condition variables return spuriously, the memory calls
 are VM operations the kernel does not interrupt).  Console only, untested on the console.
 ---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 8133c75..78b4581 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -9,6 +9,7 @@
+@@ -8,6 +8,7 @@
+ #if defined(__PROSPERO__)
  #include "radv_ps5_winsys.h"
  #endif
- #include "ps5_balloon_heap.h"
 +#include "ps5_sampler_signal.h"
  #include "radv_ps5_pf.h"
  #if defined(__PROSPERO__) && PS5WL_PF
  #include <dlfcn.h>
-@@ -243,6 +244,17 @@
+@@ -242,6 +243,17 @@ radv_ps5_now_ns(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
  }
  
@@ -38,7 +40,7 @@ are VM operations the kernel does not interrupt).  Console only, untested on the
  void
  radv_ps5_sleep_us(unsigned microseconds)
  {
-@@ -250,7 +262,7 @@
+@@ -249,7 +261,7 @@ radv_ps5_sleep_us(unsigned microseconds)
        .tv_sec = microseconds / 1000000u,
        .tv_nsec = (long)(microseconds % 1000000u) * 1000l,
     };
@@ -47,7 +49,7 @@ are VM operations the kernel does not interrupt).  Console only, untested on the
  }
  
  void
-@@ -1950,7 +1962,7 @@
+@@ -1342,7 +1354,7 @@ radv_ps5_suspend_point(void)
     simple_mtx_lock(&radv_ps5_sp_lock);
     const uint64_t started = os_time_get_nano();
     __atomic_store_n(&radv_ps5_sp_since_ns, started, __ATOMIC_RELAXED);
@@ -56,7 +58,7 @@ are VM operations the kernel does not interrupt).  Console only, untested on the
     __atomic_store_n(&radv_ps5_sp_since_ns, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&radv_ps5_sp_last_ns, os_time_get_nano(), __ATOMIC_RELAXED);
     p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
-@@ -2115,7 +2127,7 @@
+@@ -1507,7 +1519,7 @@ radv_ps5_submit_words(uint32_t *words, uint32_t count, bool kick)
        .words = words,
        .word_count = count,
     };
@@ -65,7 +67,7 @@ are VM operations the kernel does not interrupt).  Console only, untested on the
     const uint64_t submitted = os_time_get_nano();
     p_atomic_add(&radv_ps5_submit_ns[0], flushed - started);
     p_atomic_add(&radv_ps5_submit_ns[1], submitted - flushed);
-@@ -2209,13 +2221,13 @@
+@@ -1601,13 +1613,13 @@ radv_ps5_submit_times(uint64_t times[3])
  int
  radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
  {

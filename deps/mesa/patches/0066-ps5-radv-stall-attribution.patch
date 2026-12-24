@@ -5,45 +5,102 @@ Publish process-queue submission ownership before AGC calls; sample completion
 from a dedicated monitor so a blocked producer cannot conceal a stall.
 Device sparse history is deliberately conservative: any prior aperture bind.
 ---
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -37,6 +37,15 @@
-    uint32_t end;
-    struct radv_ps5_memory dedicated;
- };
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index cf36626..7a8b5ba 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -34,6 +34,9 @@
+ #include "vk_util.h"
+ #if defined(RADV_PS5)
+ #include "winsys/ps5/radv_ps5_winsys_public.h"
 +#ifdef __PROSPERO__
-+/* Published before native submit. Sequence publication makes the fixed ledger
-+ * readable even while AGC holds the submit mutex for a stalled call. */
-+struct radv_ps5_stall_record {
-+   uint64_t published_seq, at_ns;
-+   uint32_t device_id, owner_ctx;
-+   bool sparse_seen, venus;
-+};
-+#endif
- 
- /* The GPU queue, shared by every winsys in the process: each VkDevice gets a
-  * winsys of its own, but they all submit to the one queue, so the sequence
-@@ -50,6 +59,9 @@
-    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
-    uint32_t in_flight_first;
-    uint32_t in_flight_count;
-+#ifdef __PROSPERO__
-+   struct radv_ps5_stall_record stall[RADV_PS5_MAX_IN_FLIGHT];
-+#endif
- 
-    /* The marker the completion packets write, in its own buffer. */
-    struct radv_ps5_memory marker_memory;
-@@ -95,6 +107,10 @@
-    uint64_t debug_flags;
-    uint64_t perftest_flags;
-    struct radv_ps5_queue *queue;
-+#ifdef __PROSPERO__
-+   uint32_t telemetry_id, owner_ctx;
-+   bool sparse_seen, venus;
++#include "winsys/ps5/radv_ps5_winsys.h"
 +#endif
  #if defined(__PROSPERO__) && PS5WL_PF
-    bool pf_comp;
+ #include "winsys/ps5/radv_ps5_pf.h"
+ #include "winsys/ps5/radv_ps5_winsys.h"
+@@ -55,6 +58,20 @@ radv_trap_handler_enabled()
+    return !!os_get_option("RADV_TRAP_HANDLER");
+ }
+ 
++#ifdef __PROSPERO__
++void ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id);
++__attribute__((visibility("default"))) void
++ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id)
++{
++   struct radv_device *device = radv_device_from_handle(handle);
++   struct radv_ps5_winsys *ws = radv_ps5_winsys(device->ws);
++   __atomic_store_n(&ws->owner_ctx, ctx_id, __ATOMIC_RELEASE);
++   __atomic_store_n(&ws->venus, true, __ATOMIC_RELEASE);
++   fprintf(stderr, "radv/ps5: device=%u owner=%s ctx=%u\n",
++           ws->telemetry_id, "venus", ctx_id);
++}
++#endif
++
+ bool
+ radv_device_should_clear_vram(const struct radv_device *device)
+ {
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index c1a48b0..a16552f 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -6,6 +6,7 @@
+ 		ps5wl_radv_trace_clock_ns;
+ 		ps5wl_radv_pf_*;
+ 		ps5wl_radv_gpu_retire_state;
++		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_direct_free_total;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 4ecdd1e..03e7a17 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -357,6 +357,10 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
  #endif
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
++#ifdef __PROSPERO__
++   if (done && bo)
++      __atomic_store_n(&radv_ps5_winsys(rws)->sparse_seen, true, __ATOMIC_RELAXED);
++#endif
+    /* A fixed remap can fail after earlier pages changed. Never submit or
+     * recycle their old backing if the range is left partially rebound. */
+    if (!done)
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 1361f4e..8450608 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1131,6 +1131,15 @@ retry:
+    util_dynarray_fini(&units);
+ 
+    const uint64_t copy_end = os_time_get_nano();
++#ifdef __PROSPERO__
++   struct radv_ps5_stall_record *stall = &queue->stall[seq % RADV_PS5_MAX_IN_FLIGHT];
++   __atomic_store_n(&stall->at_ns, copy_end, __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->device_id, ctx->ws->telemetry_id, __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->owner_ctx, __atomic_load_n(&ctx->ws->owner_ctx, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->venus, __atomic_load_n(&ctx->ws->venus, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->sparse_seen, __atomic_load_n(&ctx->ws->sparse_seen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->published_seq, seq, __ATOMIC_RELEASE);
++#endif
+    p_atomic_set(&queue->submitted_seq, seq);
+    int submitted = 0;
+    const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index e69b3f1..31c7add 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -138,6 +138,7 @@ bool ps5_prt_any_resident(void *va, uint64_t len);
+ void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
+ bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
+ bool ps5_prt_release(void *va, uint64_t len);
++void ps5_prt_dump_recent(void);
+ void ps5_prt_sparse_created(uint64_t bytes);
+ void ps5_prt_sparse_destroyed(uint64_t bytes);
+ bool radv_ps5_prt_available(void);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index 0606248..3c89942 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -8,6 +8,12 @@
@@ -59,7 +116,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
-@@ -47,6 +53,70 @@
+@@ -47,6 +53,70 @@ static simple_mtx_t radv_ps5_queues_lock = SIMPLE_MTX_INITIALIZER;
  static struct radv_ps5_queue *radv_ps5_queues[RADV_PS5_MAX_QUEUES];
  /* Set once a wait gave up on the GPU (the stall timeout); never cleared. */
  static int radv_ps5_gpu_lost;
@@ -130,7 +187,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  
  static void
  radv_ps5_queue_register(struct radv_ps5_queue *queue)
-@@ -94,6 +164,13 @@
+@@ -93,6 +163,13 @@ radv_ps5_queue_create(void)
     cnd_init(&queue->sync_cond);
     radv_ps5_queue_register(queue);
     radv_ps5_queue_instance = queue;
@@ -144,7 +201,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  }
  
  struct radv_ps5_queue *
-@@ -851,6 +928,9 @@
+@@ -810,6 +887,9 @@ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uin
     ws->debug_flags = debug_flags;
     ws->perftest_flags = perftest_flags;
     ws->queue = queue;
@@ -154,87 +211,44 @@ Device sparse history is deliberately conservative: any prior aperture bind.
     simple_mtx_lock(&queue->submit_lock);
     queue->device_refs++;
     simple_mtx_unlock(&queue->submit_lock);
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-@@ -1117,6 +1117,15 @@
-    util_dynarray_fini(&units);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index f9ea3b0..abd183d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -36,6 +36,15 @@ struct radv_ps5_in_flight {
+    uint32_t end;
+    struct radv_ps5_memory dedicated;
+ };
++#ifdef __PROSPERO__
++/* Published before native submit. Sequence publication makes the fixed ledger
++ * readable even while AGC holds the submit mutex for a stalled call. */
++struct radv_ps5_stall_record {
++   uint64_t published_seq, at_ns;
++   uint32_t device_id, owner_ctx;
++   bool sparse_seen, venus;
++};
++#endif
  
-    const uint64_t copy_end = os_time_get_nano();
+ /* The GPU queue, shared by every winsys in the process: each VkDevice gets a
+  * winsys of its own, but they all submit to the one queue, so the sequence
+@@ -49,6 +58,9 @@ struct radv_ps5_queue {
+    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
+    uint32_t in_flight_first;
+    uint32_t in_flight_count;
 +#ifdef __PROSPERO__
-+   struct radv_ps5_stall_record *stall = &queue->stall[seq % RADV_PS5_MAX_IN_FLIGHT];
-+   __atomic_store_n(&stall->at_ns, copy_end, __ATOMIC_RELAXED);
-+   __atomic_store_n(&stall->device_id, ctx->ws->telemetry_id, __ATOMIC_RELAXED);
-+   __atomic_store_n(&stall->owner_ctx, __atomic_load_n(&ctx->ws->owner_ctx, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-+   __atomic_store_n(&stall->venus, __atomic_load_n(&ctx->ws->venus, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-+   __atomic_store_n(&stall->sparse_seen, __atomic_load_n(&ctx->ws->sparse_seen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-+   __atomic_store_n(&stall->published_seq, seq, __ATOMIC_RELEASE);
++   struct radv_ps5_stall_record stall[RADV_PS5_MAX_IN_FLIGHT];
 +#endif
-    p_atomic_set(&queue->submitted_seq, seq);
-    int submitted = 0;
-    const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -421,6 +421,10 @@
-    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
-    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
-                         : radv_ps5_vrange_unbind(at, size);
+ 
+    /* The marker the completion packets write, in its own buffer. */
+    struct radv_ps5_memory marker_memory;
+@@ -95,6 +107,10 @@ struct radv_ps5_winsys {
+    uint64_t debug_flags;
+    uint64_t perftest_flags;
+    struct radv_ps5_queue *queue;
 +#ifdef __PROSPERO__
-+   if (done && bo)
-+      __atomic_store_n(&radv_ps5_winsys(rws)->sparse_seen, true, __ATOMIC_RELAXED);
-+#endif
-    /* A fixed remap can fail after earlier pages changed. Never submit or
-     * recycle their old backing if the range is left partially rebound. */
-    if (!done)
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -159,6 +159,7 @@
- bool ps5_prt_map(void *va, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off);
- bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
- bool ps5_prt_release(void *va, uint64_t len);
-+void ps5_prt_dump_recent(void);
- void ps5_prt_sparse_created(uint64_t bytes);
- void ps5_prt_sparse_destroyed(uint64_t bytes);
- bool radv_ps5_prt_available(void);
---- a/src/amd/vulkan/radv_device.c
-+++ b/src/amd/vulkan/radv_device.c
-@@ -34,6 +34,9 @@
- #include "vk_util.h"
- #if defined(RADV_PS5)
- #include "winsys/ps5/radv_ps5_winsys_public.h"
-+#ifdef __PROSPERO__
-+#include "winsys/ps5/radv_ps5_winsys.h"
++   uint32_t telemetry_id, owner_ctx;
++   bool sparse_seen, venus;
 +#endif
  #if defined(__PROSPERO__) && PS5WL_PF
- #include "winsys/ps5/radv_ps5_pf.h"
- #include "winsys/ps5/radv_ps5_winsys.h"
-@@ -54,6 +57,20 @@
- {
-    return !!os_get_option("RADV_TRAP_HANDLER");
- }
-+
-+#ifdef __PROSPERO__
-+void ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id);
-+__attribute__((visibility("default"))) void
-+ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id)
-+{
-+   struct radv_device *device = radv_device_from_handle(handle);
-+   struct radv_ps5_winsys *ws = radv_ps5_winsys(device->ws);
-+   __atomic_store_n(&ws->owner_ctx, ctx_id, __ATOMIC_RELEASE);
-+   __atomic_store_n(&ws->venus, true, __ATOMIC_RELEASE);
-+   fprintf(stderr, "radv/ps5: device=%u owner=%s ctx=%u\n",
-+           ws->telemetry_id, "venus", ctx_id);
-+}
-+#endif
- 
- bool
- radv_device_should_clear_vram(const struct radv_device *device)
---- a/src/amd/vulkan/vulkan_ps5.sym
-+++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -6,6 +6,7 @@
- 		ps5wl_radv_trace_clock_ns;
- 		ps5wl_radv_pf_*;
- 		ps5wl_radv_gpu_retire_state;
-+		ps5wl_radv_label_device;
- 		ps5wl_radv_memory_direct;
- 		ps5wl_radv_memory_by_device;
- 		ps5wl_radv_memory_donated;
+    bool pf_comp;
+ #endif

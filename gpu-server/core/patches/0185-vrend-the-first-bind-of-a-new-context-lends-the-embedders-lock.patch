@@ -3,9 +3,11 @@ Subject: [PATCH] vrend: the first bind of a connection's new GL context lends th
 
 vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) and the embedder's lock is let go for that bind when its hook allows; CONTEXT_INIT arms it. The context is private until it is published. vrend_destroy_context and vrend_destroy_sub_context bound the context they destroy even when it was current on the thread (a connection's teardown has its own bound): they bind only when it is not, and let the lock go for that bind (the context is its owner's alone; a teardown arms the hook). Host tests: PS5WL_TEST_ANY_BIND_LOG logs every context bind after the arm with what it was for and whether the binding thread held the embedder's lock.
 ---
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index 635700f..2630d35 100644
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
-@@ -867,8 +867,22 @@
+@@ -867,8 +867,22 @@ static void test_bind_log(void)
     }
  }
  
@@ -28,9 +30,11 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
     test_bind_log();
     static atomic_int done;
     const char *ms = getenv("PS5WL_TEST_BIND_STALL_MS"), *arm = getenv("PS5WL_TEST_WAIT_ARM");
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index b613bc4..80c87ed 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -538,6 +538,7 @@
+@@ -538,6 +538,7 @@ void vrend_forget_current_context(void)
     current_ctx = NULL;
     current_hw_ctx = NULL;
  }
@@ -38,7 +42,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
  #ifdef PS5WL_PS5
  static atomic_uint vrend_sync_trace_count;
  #endif
-@@ -1663,6 +1664,19 @@
+@@ -1667,6 +1668,19 @@ static struct {
     void (*reacquire)(void *cookie);
     void *cookie;
  } vrend_blocking;
@@ -58,7 +62,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
  static bool (*vrend_exclusive_native)(void);
  static pthread_mutex_t vrend_gl_helper_lock = PTHREAD_MUTEX_INITIALIZER;
  static virgl_gl_context vrend_gl_helpers[VREND_BLOCKING_POOL];
-@@ -10025,7 +10039,9 @@
+@@ -10029,7 +10043,9 @@ vrend_renderer_fini(void)
  
  static void vrend_destroy_sub_context(struct vrend_sub_context *sub, bool can_lend)
  {
@@ -69,7 +73,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
  
     if (has_feature(feat_images)) {
        for (int shader_type = PIPE_SHADER_VERTEX;
-@@ -10175,7 +10191,9 @@
+@@ -10198,7 +10214,9 @@ void vrend_destroy_context(struct vrend_context *ctx)
        current_hw_ctx = NULL;
     }
  
@@ -80,7 +84,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
     /* reset references on framebuffers */
     vrend_set_framebuffer_state(ctx, 0, NULL, 0);
  
-@@ -14423,7 +14441,9 @@
+@@ -14446,7 +14464,9 @@ static void vrend_finish_context_switch(struct vrend_context *ctx)
  
     current_hw_ctx = ctx;
  
@@ -90,7 +94,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
  }
  
  void
-@@ -15809,6 +15829,7 @@
+@@ -15832,6 +15852,7 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
   * its lock, and gives it back (virgl_renderer_thread_gl_release) after the lock: no EGL call runs under the lock for it and no thread shares ctx0's context.  GL objects that are not shared
   * (FBOs, VAOs, queries) are not ctx0's and are not used through it. */
  static _Thread_local virgl_gl_context vrend_thread_gl;
@@ -98,7 +102,7 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
  _Thread_local bool vrend_binding_host;      /* the bind in progress is a host-section one (host tests: gpu-server/tests/vrend-wait) */
  
  static bool vrend_thread_gl_valid(void)
-@@ -16107,7 +16128,15 @@
+@@ -16137,7 +16158,15 @@ static bool vrend_init_sub_ctx_why(struct vrend_context *ctx, int sub_ctx_id,
        return false;
     }
     sub->parent = ctx;
@@ -114,10 +118,12 @@ vrend_init_sub_ctx binds a prepared context (an EGL call: Mesa's display mutex) 
 +   if (bound) {
        vrend_clicbs->destroy_gl_context(sub->gl_context);
        free(sub);
-       return false;
+       if (why)
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 204a32a..5e90298 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -566,6 +566,7 @@
+@@ -566,6 +566,7 @@ void vrend_thread_gl_bind(void);
  bool vrend_thread_gl_is_current(void);
  void vrend_thread_gl_release(void);
  extern _Thread_local bool vrend_binding_host;

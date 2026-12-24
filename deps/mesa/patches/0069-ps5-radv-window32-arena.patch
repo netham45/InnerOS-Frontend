@@ -8,9 +8,11 @@ Exile 2's device alone holds 1.5 GiB of 32-bit memory, and a 1.5 GiB arena fille
 Arena granules are 64 KiB: with 2 MiB granules every small 32-bit buffer took 2 MiB and the
 3.75 GiB arena filled.
 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index d7db6e7..3c3146d 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -771,7 +771,15 @@
+@@ -398,7 +398,15 @@ static int32_t radv_ps5_agc_result = -1;
   * taken when it is replayed. Here the port places them, captures from the top
   * down and replays at their captured addresses; the range stays reserved
   * where nothing is mapped. */
@@ -27,7 +29,7 @@ Arena granules are 64 KiB: with 2 MiB granules every small 32-bit buffer took 2 
  #define RADV_PS5_WINDOW_REPLAY_BASE  (RADV_PS5_WINDOW_BASE + RADV_PS5_WINDOW_BYTES - RADV_PS5_WINDOW_REPLAY_BYTES)
  static struct radv_ps5_granules radv_ps5_window_replay;
  static bool radv_ps5_window_replay_ready;
-@@ -779,12 +787,24 @@
+@@ -406,12 +414,24 @@ static bool radv_ps5_window_replay_ready;
  static void
  radv_ps5_window_replay_init(void)
  {
@@ -55,7 +57,7 @@ Arena granules are 64 KiB: with 2 MiB granules every small 32-bit buffer took 2 
        sceKernelMunmap(at, RADV_PS5_WINDOW_REPLAY_BYTES);
        return;
     }
-@@ -1031,6 +1051,9 @@
+@@ -650,6 +670,9 @@ radv_ps5_memory_alloc_scattered(uint64_t bytes, uint64_t alignment, uint64_t poo
     return false;
  }
  
@@ -65,7 +67,7 @@ Arena granules are 64 KiB: with 2 MiB granules every small 32-bit buffer took 2 
  bool
  radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, struct radv_ps5_memory *out)
  {
-@@ -1096,6 +1119,16 @@
+@@ -714,6 +737,16 @@ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool
     const bool placed = result == 0 && address != NULL &&
                         (window32 ? radv_ps5_window_contains(va, bytes)
                                   : va < RADV_PS5_GPU_ADDRESS_LIMIT && bytes <= RADV_PS5_GPU_ADDRESS_LIMIT - va);
@@ -82,7 +84,7 @@ Arena granules are 64 KiB: with 2 MiB granules every small 32-bit buffer took 2 
     if (!placed) {
        if (result != 0)
           radv_ps5_memory_fail("sceKernelMapDirectMemory(%" PRIu64 " bytes) failed: 0x%08x", bytes,
-@@ -1136,27 +1169,27 @@
+@@ -754,27 +787,27 @@ radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t
  {
     if (!radv_ps5_window_replay_ready)
        return false;

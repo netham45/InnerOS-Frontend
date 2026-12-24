@@ -1,25 +1,22 @@
-/* The process heap: blocks of up to 64 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
- * the Venus compile rings slept on), blocks of 64 KiB and more from the large-block heap (direct memory on the console), everything else from the SDK allocator
- * (__real_*: GNU ld --wrap of malloc & co.; the host test supplies them).  free, realloc and usable_size route by address.  The compositor's census
- * wrappers (compositor/src/backend/ps5/alloc_site.c) and, through the dynamic exports, the Mesa DSOs (deps/mesa/ps5_alloc_dso_wrap.c) call these, so a
- * pointer may be allocated in one and freed in the other.  The slab and the large-block heap only ever add capacity: whenever one declines, the next serves. */
+/* The process heap: blocks of up to 64 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock), everything else and whatever the slab declines
+ * from the page heaps (ps5wl_bigheap.h: the direct-memory budget, then flexible memory).  Nothing is ever allocated through the SDK allocator, whose pages are wired
+ * from the console's small VM domain 0: when both page heaps are full the request fails (NULL, ENOMEM).  Pointers the SDK allocator made anyway (libc's own
+ * allocations, freed by our callers) are recognised by address and handed back to it.  The heaps are started by ps5wl_heap_route_start() on the first call,
+ * whichever comes first: the executable's census wrappers (compositor/src/backend/ps5/alloc_site.c) or, through the dynamic exports, the Mesa DSOs
+ * (deps/mesa/ps5_alloc_dso_wrap.c), so a pointer may be allocated in one and freed in the other. */
 #include "ps5wl_heap_route.h"
 #include "ps5wl_bigheap.h"
 #include "ps5wl_slab.h"
 
+#include <errno.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
 #include <pthread.h>
 
-void *__real_malloc(size_t size);
-void *__real_calloc(size_t count, size_t size);
-void *__real_realloc(void *ptr, size_t size);
 void __real_free(void *ptr);
-int __real_posix_memalign(void **out, size_t alignment, size_t size);
-void *__real_aligned_alloc(size_t alignment, size_t size);
-void *__real_memalign(size_t alignment, size_t size);
 size_t __real_malloc_usable_size(void *ptr);
 
 static inline bool pow2(size_t v) { return v && !(v & (v - 1)); }
@@ -191,8 +188,84 @@ unsigned ps5wl_route_inflight(struct ps5wl_route_inflight *out, unsigned n, uint
 	return have;
 }
 
-/* The SDK allocator call for a request of `size`, timed. */
-#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); const uintptr_t site_ = (uintptr_t)__builtin_return_address(0); const int slot_ = if_enter((bucket), t0_, site_); __typeof__(call) r_ = (call); if_leave(slot_); rs_note((bucket), t0_, site_); r_; })
+
+/* 0 not started, 1 starting, 2 started. */
+static atomic_int route_state;
+
+static void route_begin(void)
+{
+	int expected = 0;
+	if (atomic_compare_exchange_strong_explicit(&route_state, &expected, 1, memory_order_acquire, memory_order_relaxed)) {
+		ps5wl_heap_route_start();
+		atomic_store_explicit(&route_state, 2, memory_order_release);
+		return;
+	}
+	while (atomic_load_explicit(&route_state, memory_order_acquire) != 2)
+		sched_yield();
+}
+
+static inline void route_ready(void)
+{
+	if (atomic_load_explicit(&route_state, memory_order_acquire) != 2)
+		route_begin();
+}
+
+/* Whole pages: the direct budget, then flexible memory. */
+static void *page_alloc(size_t size, size_t alignment)
+{
+	void *ptr = ps5wl_bigheap_alloc(ps5wl_bigheap_direct, size, alignment);
+	return ptr ? ptr : ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, size, alignment);
+}
+
+static struct ps5wl_bigheap *page_owner(const void *ptr)
+{
+	return ps5wl_bigheap_owns(ps5wl_bigheap_direct, ptr) ? ps5wl_bigheap_direct :
+		ps5wl_bigheap_owns(ps5wl_bigheap_flexible, ptr) ? ps5wl_bigheap_flexible : NULL;
+}
+
+static void *block_alloc(size_t size)
+{
+	void *ptr = ps5wl_slab_alloc(size);
+	if (!ptr)
+		ptr = page_alloc(size ? size : 1, 0);
+	if (!ptr)
+		errno = ENOMEM;
+	return ptr;
+}
+
+/* A block of ours freed; false for a pointer that is not ours. */
+static bool owned_free(void *ptr, uintptr_t site)
+{
+	if (ps5wl_slab_free(ptr))
+		return true;
+	struct ps5wl_bigheap *heap = page_owner(ptr);
+	return heap && ps5wl_bigheap_free_site(heap, ptr, site);
+}
+
+/* A pointer the SDK allocator made (libc's own allocations), handed back to it. */
+static void foreign_free(void *ptr)
+{
+	const uint64_t t0 = rs_now();
+	const uintptr_t site = (uintptr_t)__builtin_return_address(0);
+	const int slot = if_enter(5, t0, site);
+	__real_free(ptr);
+	if_leave(slot);
+	rs_note(5, t0, site);
+}
+
+static void *aligned_block(size_t alignment, size_t size)
+{
+	if (!pow2(alignment) || alignment > PS5WL_BIGHEAP_UNIT) {
+		errno = pow2(alignment) ? ENOMEM : EINVAL;
+		return NULL;
+	}
+	void *ptr = alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
+	if (!ptr)
+		ptr = page_alloc(size ? size : 1, alignment);
+	if (!ptr)
+		errno = ENOMEM;
+	return ptr;
+}
 
 PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 {
@@ -201,140 +274,95 @@ PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 	const size_t small = ps5wl_slab_usable(ptr);
 	if (small)
 		return small;
-	return ps5wl_bigheap_owns(ptr) ? ps5wl_bigheap_usable(ptr) : __real_malloc_usable_size(ptr);
+	const struct ps5wl_bigheap *heap = page_owner(ptr);
+	return heap ? ps5wl_bigheap_usable(heap, ptr) : __real_malloc_usable_size(ptr);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_malloc(size_t size)
 {
-	void *ptr = ps5wl_slab_alloc(size);
-	if (!ptr)
-		ptr = ps5wl_bigheap_alloc(size, 0);
-	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_malloc(size));
+	route_ready();
+	return block_alloc(size);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
 {
 	size_t bytes;
-	if (!__builtin_mul_overflow(count, size, &bytes)) {
-		void *ptr = ps5wl_slab_alloc(bytes);
-		if (!ptr)
-			ptr = ps5wl_bigheap_alloc(bytes, 0);
-		if (ptr)
-			return memset(ptr, 0, bytes);   /* a recycled block is dirty, and fresh direct memory is not promised zero */
+	route_ready();
+	if (__builtin_mul_overflow(count, size, &bytes)) {
+		errno = ENOMEM;
+		return NULL;
 	}
-	return SDK_TIMED(rs_bucket(count * size), __real_calloc(count, size));
+	void *ptr = block_alloc(bytes);
+	return ptr ? memset(ptr, 0, bytes) : NULL;   /* a recycled block is dirty, and fresh memory is not promised zero */
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 {
-	if (!ptr || ps5wl_slab_free(ptr) || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)))
-		return;
-	{
-		const uint64_t t0 = rs_now();
-		const uintptr_t site = (uintptr_t)__builtin_return_address(0);
-		const int slot = if_enter(5, t0, site);
-		__real_free(ptr);
-		if_leave(slot);
-		rs_note(5, t0, site);
-	}
+	if (ptr && !owned_free(ptr, (uintptr_t)__builtin_return_address(0)))
+		foreign_free(ptr);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 {
 	if (!old)
 		return ps5wl_malloc(size);
-	const size_t slab_have = ps5wl_slab_usable(old);
-	if (slab_have) {   /* a small block: it stays while the new size still fits its class without wasting more than half of it */
-		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
-			ps5wl_slab_free(old);
-			return NULL;
-		}
-		if (size <= slab_have && size >= slab_have / 2)
-			return old;
-		void *ptr = ps5wl_malloc(size);
-		if (!ptr)
-			return NULL;
-		memcpy(ptr, old, slab_have < size ? slab_have : size);
-		ps5wl_slab_free(old);
-		return ptr;
+	route_ready();
+	const uintptr_t site = (uintptr_t)__builtin_return_address(0);
+	size_t have = ps5wl_slab_usable(old);
+	const struct ps5wl_bigheap *heap = have ? NULL : page_owner(old);
+	if (heap)
+		have = ps5wl_bigheap_usable(heap, old);
+	const bool ours = ps5wl_slab_usable(old) || heap;
+	if (!ours)
+		have = __real_malloc_usable_size(old);
+	if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
+		if (!ours || !owned_free(old, site))
+			foreign_free(old);
+		return NULL;
 	}
-	if (ps5wl_bigheap_owns(old)) {
-		const size_t have = ps5wl_bigheap_usable(old);
-		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
-			ps5wl_bigheap_free_site(old, (uintptr_t)__builtin_return_address(0));
-			return NULL;
-		}
-		if (size <= have && size >= have / 2 && size >= PS5WL_BIGHEAP_MIN)
-			return old;
-		void *ptr = ps5wl_malloc(size);
-		if (!ptr)
-			return NULL;
-		memcpy(ptr, old, have < size ? have : size);
-		ps5wl_bigheap_free_site(old, (uintptr_t)__builtin_return_address(0));
-		return ptr;
-	}
-	if (size >= PS5WL_BIGHEAP_MIN) {   /* a libc block that outgrows the threshold moves to the big heap; a big block moves back when it shrinks below it */
-		const size_t have = __real_malloc_usable_size(old);
-		if (size > have) {
-			void *ptr = ps5wl_bigheap_alloc(size, 0);
-			if (ptr) {
-				memcpy(ptr, old, have);
-				__real_free(old);
-				return ptr;
-			}
-		}
-	}
-	return SDK_TIMED(rs_bucket(size), __real_realloc(old, size));
+	/* a block of ours stays while the new size still fits it without wasting more than half of it */
+	if (ours && size <= have && size >= have / 2 && (heap ? size >= PS5WL_BIGHEAP_MIN : true))
+		return old;
+	void *ptr = block_alloc(size);
+	if (!ptr)
+		return NULL;
+	memcpy(ptr, old, have < size ? have : size);
+	if (!ours || !owned_free(old, site))
+		foreign_free(old);
+	return ptr;
 }
 
 PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, size_t size)
 {
-	if (pow2(alignment) && alignment >= sizeof(void *) && alignment <= PS5WL_SLAB_ALIGN_MAX) {
-		void *small = ps5wl_slab_alloc_aligned(size, alignment);
-		if (small) {
-			*out = small;
-			return 0;
-		}
-	}
-	if (pow2(alignment) && alignment >= sizeof(void *)) {
-		void *ptr = ps5wl_bigheap_alloc(size, alignment);
-		if (ptr) {
-			*out = ptr;
-			return 0;
-		}
-	}
-	return SDK_TIMED(rs_bucket(size), __real_posix_memalign(out, alignment, size));
+	route_ready();
+	if (!pow2(alignment) || alignment < sizeof(void *))
+		return EINVAL;
+	void *ptr = aligned_block(alignment, size);
+	if (!ptr)
+		return ENOMEM;
+	*out = ptr;
+	return 0;
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
-	if (ptr)
-		return ptr;
-	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_aligned_alloc(alignment, size));
+	route_ready();
+	return aligned_block(alignment, size);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
-	if (ptr)
-		return ptr;
-	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_memalign(alignment, size));
+	route_ready();
+	return aligned_block(alignment, size);
 }
 
-/* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c).  The SDK's operator new and delete live in libSceLibcInternal next to malloc and
- * serve the same mspace behind the same mutex: ACO's containers and every other `new` in the DSOs slept on it too.  ps5wl_cxx_new serves a block of up to 64 KiB
- * from the slab and a larger one from the large-block heap, and returns NULL for anything else (the caller then asks the SDK's operator new, which also keeps its
- * failure semantics: new_handler, bad_alloc);
- * ps5wl_free_owned frees a block of the slab or of the large-block heap and returns false for any other pointer (the caller then asks the SDK's operator delete,
- * which is what a block of the SDK's operator new needs). */
+/* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c): the same heaps as malloc.  ps5wl_cxx_new returns NULL when both page heaps
+ * are full; ps5wl_free_owned frees a block of ours and returns false for any other pointer (the caller then asks the SDK's operator delete, which is what a
+ * block of the SDK's operator new needs). */
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 {
-	void *ptr = ps5wl_slab_alloc(size);
-	if (!ptr)
-		ptr = ps5wl_bigheap_alloc(size, 0);
+	route_ready();
+	void *ptr = block_alloc(size);
 	if (!ptr)
 		atomic_fetch_add_explicit(&rs_cxx[rs_bucket(size)], 1, memory_order_relaxed);
 	return ptr;
@@ -342,5 +370,5 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT bool ps5wl_free_owned(void *ptr)
 {
-	return ptr && (ps5wl_slab_free(ptr) || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)));
+	return ptr && owned_free(ptr, (uintptr_t)__builtin_return_address(0));
 }

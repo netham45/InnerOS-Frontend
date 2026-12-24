@@ -146,7 +146,6 @@ static void rig_stop(struct rig *r, bool head_is_tail)
     if (head_is_tail) /* stopped: the head has reached the tail */
         assert(atomic_load((atomic_uint *)(r->mem + 0)) == atomic_load((atomic_uint *)(r->mem + 64)));
     vkr_cs_encoder_fini(&r->ring->encoder);
-    vkr_cs_decoder_fini(&r->ring->decoder);
     vkr_ring_destroy(r->ring);
 }
 

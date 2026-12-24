@@ -26,6 +26,38 @@ Host test: deps/mesa/tests/radv-prt-zero.c (the scrub against a model of the
 block: exact page counts, write-back only when something was zeroed, one
 caller per interval under racing threads) and radv-prt-zero.py (source rules).
 ---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index abb2361..601d808 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1140,6 +1140,9 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
+ #endif
+    if (result != VK_SUCCESS)
+       return result;
++#if defined(__PROSPERO__)
++   ps5_prt_zero_scrub();
++#endif
+ 
+ retry:
+    simple_mtx_lock(&queue->submit_lock);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 8504353..a3e7dde 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -142,8 +142,10 @@ bool ps5_prt_any_resident(void *va, uint64_t len);
+ void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
+ bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
+ bool ps5_prt_release(void *va, uint64_t len);
+-/* Maps every page of a sparse range to the shared zeroed block, GPU-read-only. */
++/* Maps every page of a sparse range to the shared zeroed block, GPU read-write (a write to a non-resident page is discarded by the scrub). */
+ bool ps5_prt_bind_zero(void *va, uint64_t len);
++/* Zeroes what the GPU wrote to that block since the last call; cheap but for one call in 100 ms. Every submit calls it. */
++void ps5_prt_zero_scrub(void);
+ void ps5_prt_dump_recent(void);
+ void ps5_prt_sparse_created(uint64_t bytes);
+ void ps5_prt_sparse_destroyed(uint64_t bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+index 7fc23e0..363850f 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
 @@ -1,6 +1,7 @@
@@ -36,7 +68,7 @@ caller per interval under racing threads) and radv-prt-zero.py (source rules).
  
  #if defined(__PROSPERO__)
  #include "ps5_sce.h"
-@@ -471,13 +472,18 @@
+@@ -470,13 +471,18 @@ ps5_prt_release(void *address, uint64_t len)
   * control bit is safe to mask. Instead, the unbound pages of such a buffer
   * (RADEON_FLAG_EMULATE_SPARSE_RESIDENCY: sparse residency with storage,
   * uniform or device-address usage) map one shared zeroed 2-MiB block,
@@ -60,7 +92,7 @@ caller per interval under racing threads) and radv-prt-zero.py (source rules).
  
  static bool
  prt_zero_block_locked(void)
-@@ -495,11 +501,34 @@
+@@ -494,11 +500,34 @@ prt_zero_block_locked(void)
     }
     memset(cpu, 0, PRT_ZERO_BYTES);
     radv_ps5_cpu_flush(cpu, PRT_ZERO_BYTES);
@@ -96,7 +128,7 @@ caller per interval under racing threads) and radv-prt-zero.py (source rules).
  bool
  ps5_prt_bind_zero(void *address, uint64_t len)
  {
-@@ -548,7 +577,8 @@
+@@ -547,7 +576,8 @@ ps5wl_radv_prt_state(char *out, size_t size)
     snprintf(out, size,
              "prt aperture_mib=%" PRIu64 " sparse_mib=%" PRIu64 " bound_mib=%" PRIu64 " bind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
              " unbind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64 " infl=%d infl_op=%s infl_age_ms=%" PRIu64 " waiters=%d"
@@ -106,7 +138,7 @@ caller per interval under racing threads) and radv-prt-zero.py (source rules).
              (uint64_t)atomic_load_explicit(&aperture_bytes, memory_order_relaxed) >> 20,
              (uint64_t)atomic_load_explicit(&sparse_bytes, memory_order_relaxed) >> 20,
              (uint64_t)atomic_load_explicit(&bound_bytes, memory_order_relaxed) >> 20,
-@@ -556,7 +586,9 @@
+@@ -555,7 +585,9 @@ ps5wl_radv_prt_state(char *out, size_t size)
              atomic_load(&unbind_attempts), atomic_load(&unbind_success), atomic_load(&unbind_failure),
              op != 0, ops[op >= 0 && op <= 4 ? op : 0], op && now > since ? (now - since) / UINT64_C(1000000) : 0,
              atomic_load_explicit(&waiters, memory_order_relaxed),
@@ -117,32 +149,9 @@ caller per interval under racing threads) and radv-prt-zero.py (source rules).
     return 1;
  }
  #endif
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -169,8 +169,10 @@
- void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
- bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
- bool ps5_prt_release(void *va, uint64_t len);
--/* Maps every page of a sparse range to the shared zeroed block, GPU-read-only. */
-+/* Maps every page of a sparse range to the shared zeroed block, GPU read-write (a write to a non-resident page is discarded by the scrub). */
- bool ps5_prt_bind_zero(void *va, uint64_t len);
-+/* Zeroes what the GPU wrote to that block since the last call; cheap but for one call in 100 ms. Every submit calls it. */
-+void ps5_prt_zero_scrub(void);
- void ps5_prt_dump_recent(void);
- void ps5_prt_sparse_created(uint64_t bytes);
- void ps5_prt_sparse_destroyed(uint64_t bytes);
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-@@ -1140,6 +1140,9 @@
- #endif
-    if (result != VK_SUCCESS)
-       return result;
-+#if defined(__PROSPERO__)
-+   ps5_prt_zero_scrub();
-+#endif
- 
- retry:
-    simple_mtx_lock(&queue->submit_lock);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_prt_zero.h b/src/amd/vulkan/winsys/ps5/radv_ps5_prt_zero.h
+new file mode 100644
+index 0000000..713c71b
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt_zero.h
 @@ -0,0 +1,63 @@

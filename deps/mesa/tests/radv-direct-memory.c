@@ -1,39 +1,37 @@
 /* SPDX-License-Identifier: MIT */
+/* Host test of radv_ps5_direct_ranges.h: the free-extent walk, scattered pieces and their mapping (patch 0042), and the walk of memory by the direct
+ * memory behind its address (patch 0140: a host-pointer import of guest RAM in a sparse bind; patch 0194: the GPU server's arena aliased into the
+ * 32-bit window, a placed mapping, the one-extent query).
+ *   cc -std=gnu11 -Wall -Wextra -Werror -I<mesa>/src/amd/vulkan/winsys/ps5 deps/mesa/tests/radv-direct-memory.c -o radv-direct-memory && ./radv-direct-memory */
 #include <assert.h>
 #include <stdio.h>
 
 #include "radv_ps5_direct_ranges.h"
-#include "radv_ps5_heap_budget.h"
 
 #define MIB (UINT64_C(1) << 20)
+#define PAGE RADV_PS5_PAGE_BYTES
+
+static uint64_t
+min64(uint64_t a, uint64_t b)
+{
+   return a < b ? a : b;
+}
 
 static const struct radv_ps5_direct_piece holes[] = {
    {64 * MIB, 12 * MIB}, {96 * MIB, 16 * MIB}, {150 * MIB, 41 * MIB},
    {290 * MIB, 9 * MIB}, {322 * MIB, 13 * MIB},
 };
 
-static uint64_t last_alignment;
-
-/* The pool as the 2026-12-18 Borderlands 4 crash found it: no free extent above 2 MiB. */
-static bool
-find_two_mib(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
-{
-   (void)data; (void)start; (void)end; (void)alignment;
-   *piece = (struct radv_ps5_direct_piece){64 * MIB, 2 * MIB};
-   return true;
-}
-
 static bool
 find_hole(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
 {
    (void)data;
-   assert(alignment == RADV_PS5_PAGE_BYTES || alignment == RADV_PS5_LARGE_BYTES);
-   last_alignment = alignment;
+   assert(alignment == PAGE);
    *piece = (struct radv_ps5_direct_piece){0};
    for (unsigned i = 0; i < sizeof(holes) / sizeof(holes[0]); ++i) {
       const uint64_t base = (uint64_t)holes[i].physical;
       const uint64_t a = base > start ? base : start;
-      const uint64_t b = radv_ps5_heap_min(base + holes[i].bytes, end);
+      const uint64_t b = min64(base + holes[i].bytes, end);
       if (a < b && b - a > piece->bytes)
          *piece = (struct radv_ps5_direct_piece){a, b - a};
    }
@@ -50,25 +48,9 @@ find_page(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct r
    return true;
 }
 
-/* 200 one-page holes, 1 MiB apart, around one 3000 MiB hole in the middle of them. */
-static bool
-find_shredded(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
-{
-   (void)data;
-   *piece = (struct radv_ps5_direct_piece){0};
-   for (unsigned i = 0; i <= 200; ++i) {
-      const uint64_t base = i == 200 ? 1024 * MIB : (i < 100 ? i * MIB : 4024 * MIB + (i - 100) * MIB / 2);
-      const uint64_t bytes = i == 200 ? 3000 * MIB : RADV_PS5_PAGE_BYTES;
-      const uint64_t a = base > start ? base : start;
-      const uint64_t b = radv_ps5_heap_min(base + bytes, end);
-      if (a < b && b - a >= alignment && b - a > piece->bytes)
-         *piece = (struct radv_ps5_direct_piece){(int64_t)a, b - a};
-   }
-   return piece->bytes != 0;
-}
-
 struct maps {
-   struct radv_ps5_direct_piece piece[3];
+   struct radv_ps5_direct_piece piece[8];
+   uint64_t offset[8];
    unsigned count, fail_at;
    uint64_t bytes;
 };
@@ -77,9 +59,10 @@ static bool
 map(void *data, uint64_t offset, uint64_t bytes, int64_t physical)
 {
    struct maps *m = data;
-   assert(offset == m->bytes && m->count < 3);
+   assert(offset == m->bytes && m->count < 8);
    if (m->count == m->fail_at)
       return false;
+   m->offset[m->count] = offset;
    m->piece[m->count++] = (struct radv_ps5_direct_piece){physical, bytes};
    m->bytes += bytes;
    return true;
@@ -110,6 +93,36 @@ claim_small_hole(void *data, const struct radv_ps5_direct_piece *extent, uint64_
    return f->used == f->fail_at ? -1 : small_holes[f->used++].physical;
 }
 
+/* A mapping of guest RAM as the GPU server makes it: runs of the guest's pages mapped back to back from VA_BASE, one map entry each (what
+ * sceKernelVirtualQuery reports). Runs 1 and 2 continue each other physically, as two neighbouring 2 MiB blocks of the guest often do. */
+#define VA_BASE UINT64_C(0x7000000000)
+static const struct {
+   uint64_t va_offset, bytes;
+   int64_t physical;
+} runs[] = {
+   {0, 2 * MIB, 900 * (int64_t)MIB},
+   {2 * MIB, 2 * MIB, 40 * (int64_t)MIB},
+   {4 * MIB, 64 * 1024, 42 * (int64_t)MIB},
+   {4 * MIB + 64 * 1024, 64 * 1024, 7 * (int64_t)MIB},
+};
+static unsigned queries;
+
+static bool
+guest_extent(void *data, uint64_t va, int64_t *physical, uint64_t *bytes)
+{
+   (void)data;
+   queries++;
+   for (unsigned i = 0; i < sizeof(runs) / sizeof(runs[0]); ++i) {
+      const uint64_t start = VA_BASE + runs[i].va_offset;
+      if (va >= start && va < start + runs[i].bytes) {
+         *physical = runs[i].physical + (int64_t)(va - start);
+         *bytes = start + runs[i].bytes - va;
+         return true;
+      }
+   }
+   return false; /* a hole: nothing mapped, or not direct memory */
+}
+
 int
 main(void)
 {
@@ -119,41 +132,24 @@ main(void)
    total = radv_ps5_direct_free_total(0, find_hole, NULL, &complete);
    assert(complete && !total);
    total = radv_ps5_direct_free_total(1000 * MIB, find_page, NULL, &complete);
-   assert(!complete && total > 0 && total <= RADV_PS5_WALK_QUERIES * RADV_PS5_PAGE_BYTES);
-   /* A shredded pool with its big extents above the shreds: more pieces on each side than the old walk had queries.  The walk finishes and is exact. */
-   total = radv_ps5_direct_free_total(4096 * MIB, find_shredded, NULL, &complete);
-   assert(complete && total == 200 * RADV_PS5_PAGE_BYTES + 3000 * MIB);
-
-   /* gpud routes a host-visible Venus allocation to a direct BO only when one extent can hold it: a BO the pool cannot place spills or balloons, and
-    * neither can be exported as a direct blob. */
-   assert(radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 41 * MIB, RADV_PS5_PAGE_BYTES));
-   assert(last_alignment == RADV_PS5_LARGE_BYTES);                          /* 2 MiB and larger are placed on a 2 MiB boundary, as the allocation is */
-   assert(!radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 41 * MIB + 1, RADV_PS5_PAGE_BYTES)); /* rounded up to the page: one page over the extent */
-   assert(radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, MIB, RADV_PS5_PAGE_BYTES));
-   assert(last_alignment == RADV_PS5_PAGE_BYTES);
-   assert(!radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 0, RADV_PS5_PAGE_BYTES));
-   assert(!radv_ps5_direct_fits(0, find_hole, NULL, RADV_PS5_PAGE_BYTES, RADV_PS5_PAGE_BYTES)); /* nothing free */
-   assert(!radv_ps5_direct_fits(12280922112ull, find_two_mib, NULL, 8 * MIB, RADV_PS5_PAGE_BYTES)); /* the refused 8 MiB blob */
-   assert(radv_ps5_direct_fits(12280922112ull, find_two_mib, NULL, 2 * MIB, RADV_PS5_PAGE_BYTES));
+   assert(!complete && total > 0 && total <= RADV_PS5_MAX_DIRECT_PIECES * PAGE); /* bounded: a lower bound */
 
    struct fragmented f = {.fail_at = 2};
    struct radv_ps5_direct_piece acquired[RADV_PS5_MAX_DIRECT_PIECES];
    const uint64_t request = 704 * 1024; /* Act 1→2: largest contiguous extent was 576 KiB. */
    unsigned count;
    assert(small_holes[0].bytes < request && request < RADV_PS5_LARGE_BYTES);
-   assert(radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole,
-                                     &f, acquired, &count));
+   assert(radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole, &f, acquired, &count));
    assert(count == 2 && acquired[0].bytes == 576 * 1024 && acquired[1].bytes == 128 * 1024);
    struct maps small_maps = {.fail_at = 3};
    assert(radv_ps5_direct_map_range(acquired, count, 0, request, map, &small_maps));
    assert(small_maps.count == 2 && small_maps.bytes == request);
    f = (struct fragmented){.fail_at = 1};
-   assert(!radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole,
-                                      &f, acquired, &count));
+   assert(!radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole, &f, acquired, &count));
    assert(count == 1 && acquired[0].physical == small_holes[0].physical);
 
    const struct radv_ps5_direct_piece pieces[] = {{96 * MIB, 16 * MIB}, {150 * MIB, 41 * MIB}, {64 * MIB, 12 * MIB}};
-   struct maps m = {.fail_at = 3};
+   struct maps m = {.fail_at = 8};
    assert(radv_ps5_direct_map_range(pieces, 3, 12 * MIB, 48 * MIB, map, &m));
    assert(m.count == 3 && m.bytes == 48 * MIB);
    assert(m.piece[0].physical == 108 * MIB && m.piece[0].bytes == 4 * MIB);
@@ -162,92 +158,42 @@ main(void)
    m = (struct maps){.fail_at = 1};
    assert(!radv_ps5_direct_map_range(pieces, 3, 12 * MIB, 48 * MIB, map, &m));
    assert(m.count == 1 && m.bytes == 4 * MIB);
-   m = (struct maps){.fail_at = 3};
+   m = (struct maps){.fail_at = 8};
    assert(!radv_ps5_direct_map_range(pieces, 3, 80 * MIB, 20 * MIB, map, &m));
    assert(m.count == 0);
 
-   const struct radv_ps5_heap_bytes empty = {0};
-   const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(6912 * MIB, (11712 - 6144) * MIB, true);
-   assert(size.local == 4176 * MIB && size.gtt == 1392 * MIB);   /* disjoint: together the title's capacity, GTT at least a quarter */
-   struct radv_ps5_heap_bytes fixed = radv_ps5_heap_sizes(6912 * MIB, 0, true);
-   assert(fixed.local == RADV_PS5_PAGE_BYTES && fixed.gtt == RADV_PS5_PAGE_BYTES);
-   fixed = radv_ps5_heap_sizes(6912 * MIB, (11712 - 6144) * MIB, false);
-   assert(fixed.local == 5568 * MIB && fixed.gtt == 0);
-   const struct radv_ps5_heap_bytes usage = {.local = 2600 * MIB, .gtt = 230 * MIB};
-   struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, 33 * MIB, 0);
-   assert(budget.local == usage.local && budget.gtt == usage.gtt);
-   budget = radv_ps5_heap_budgets(size, empty, 33 * MIB, 0);
-   assert(budget.local == 1 && budget.gtt == 1); /* No usage attributed from another instance. */
-   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB, 0);
-   assert(budget.local == size.local && budget.gtt == 392 * MIB);
-   /* Groups the guest's balloon lent are in usage already and add no headroom: only the free direct pool does. */
-   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){usage.local + 64 * MIB, usage.gtt}, 33 * MIB, 0);
-   assert(budget.local == usage.local + 64 * MIB && budget.gtt == usage.gtt);
-   assert(budget.local <= size.local && budget.gtt <= size.gtt);
-   for (uint64_t largest = 0; largest < 5000 * MIB; largest += 13 * MIB + 79) {
-      budget = radv_ps5_heap_budgets(size, usage, largest, 0);
-      assert(budget.local >= usage.local && budget.local <= size.local);
-      assert(budget.gtt >= usage.gtt && budget.gtt <= size.gtt);
-      const uint64_t headroom = largest > 64 * MIB ? largest - 64 * MIB : 0;
-      assert(budget.local + budget.gtt - usage.local - usage.gtt <= headroom);
-   }
+   /* Guest RAM behind an address: the whole range, the physically continuous runs 1 and 2 handed over as one piece (one map entry, not two). */
+   const uint64_t guest_bytes = 4 * MIB + 128 * 1024;
+   m = (struct maps){.fail_at = 8};
+   assert(radv_ps5_direct_map_va(VA_BASE, 0, guest_bytes, guest_extent, NULL, map, &m));
+   assert(m.count == 3 && m.bytes == guest_bytes);
+   assert(m.offset[0] == 0 && m.piece[0].physical == 900 * MIB && m.piece[0].bytes == 2 * MIB);
+   assert(m.offset[1] == 2 * MIB && m.piece[1].physical == 40 * MIB && m.piece[1].bytes == 2 * MIB + 64 * 1024);
+   assert(m.offset[2] == 4 * MIB + 64 * 1024 && m.piece[2].physical == 7 * MIB && m.piece[2].bytes == 64 * 1024);
 
-   /* The heap sizes of a device created now: what the pool has beyond the donated RAM, and no more than is free this moment.  The 2026-12-18 Borderlands 4
-    * run: pool 12280922112, guest 8192 MiB, configured 3840 MiB, 1962 MiB free when the game's instance was created (2560 local / 3520 GTT advertised). */
-   const uint64_t pool = 12280922112ull, donated = 8192 * MIB;
-   assert(radv_ps5_heap_capacity(pool, donated, 4000 * MIB) == (pool - donated));          /* plenty free: the static capacity (3520 MiB) stands */
-   assert(radv_ps5_heap_capacity(pool, donated, 1962 * MIB) == 1962 * MIB);                /* the desktop already holds the rest */
-   assert(radv_ps5_heap_capacity(pool, donated, 0) == pool - donated);                     /* a failed query is not an empty pool */
-   assert(radv_ps5_heap_capacity(pool, donated, 1) == RADV_PS5_PAGE_BYTES);               /* never below one page */
-   assert(radv_ps5_heap_capacity(pool, pool + 1, 500 * MIB) == RADV_PS5_PAGE_BYTES);       /* donated beyond the pool (the caller clamps; no underflow here either) */
-   assert(radv_ps5_heap_capacity(pool, pool, 500 * MIB) == RADV_PS5_PAGE_BYTES);           /* the whole pool donated: one page, never zero */
-   struct radv_ps5_heap_bytes live = radv_ps5_heap_sizes(3840 * MIB, radv_ps5_heap_capacity(pool, donated, 1962 * MIB), true);
-   struct radv_ps5_heap_bytes stat = radv_ps5_heap_sizes(3840 * MIB, radv_ps5_heap_capacity(pool, donated, 0), true);
-   assert(stat.local == 2560 * MIB && stat.gtt == 960 * MIB);                             /* the pool's 3520 MiB, in two parts */
-   assert(live.local + live.gtt == 1962 * MIB);                                           /* what was there */
-   /* The budget counts every free extent, not the one a 2 MiB-aligned allocation would take: a fragmented pool (3 MiB largest, 400 MiB in pieces) is not 0. */
-   budget = radv_ps5_heap_budgets(live, (struct radv_ps5_heap_bytes){0}, 464 * MIB, 0);
-   assert(budget.local + budget.gtt == 400 * MIB);                                         /* 464 free - the 64 MiB reserve, in the same pool */
-   /* The guest's balloon as system RAM: its capacity and its headroom split between the two heaps, each byte in one of them. */
-   {
-      const uint64_t cap = radv_ps5_balloon_capacity(10240 * MIB);
-      assert(cap == 6144 * MIB);                                   /* 60 % of the guest's RAM: the core's cap while the GPU is starved (BALLOON_MAX_PCT_STARVED) */
-      const struct radv_ps5_heap_bytes split_size = {.local = 2560 * MIB, .gtt = 3520 * MIB};
-      struct radv_ps5_heap_bytes sized = radv_ps5_heap_sizes_balloon(split_size, cap);
-      assert(sized.local == split_size.local + 4096 * MIB && sized.gtt == split_size.gtt + 2048 * MIB);
-      assert(sized.local + sized.gtt == split_size.local + split_size.gtt + cap);          /* counted once */
-      sized = radv_ps5_heap_sizes_balloon((struct radv_ps5_heap_bytes){.local = 3000 * MIB}, cap);
-      assert(sized.local == 3000 * MIB + cap && sized.gtt == 0);   /* unified: the only heap */
-      sized = radv_ps5_heap_sizes_balloon(split_size, cap);
-      /* headroom: the capacity not on loan, whatever the balloon holds now (the guest supplies the pages when a buffer asks), never negative */
-      assert(radv_ps5_balloon_headroom_of(cap, 0, UINT64_MAX) == cap);                           /* a core that does not say: the capacity, as before */
-      assert(radv_ps5_balloon_headroom_of(cap, 272 * MIB, UINT64_MAX) == cap - 272 * MIB);
-      assert(radv_ps5_balloon_headroom_of(cap, cap, UINT64_MAX) == 0 && radv_ps5_balloon_headroom_of(cap, cap + MIB, UINT64_MAX) == 0 &&
-             radv_ps5_balloon_headroom_of(0, 0, UINT64_MAX) == 0);
-      assert(radv_ps5_balloon_headroom_of(cap, 0, 3000 * MIB) == 3000 * MIB);                    /* what the guest can back, not what it has RAM for */
-      assert(radv_ps5_balloon_headroom_of(cap, 0, 0) == 0);                                      /* a guest with nothing to give is promised nothing */
-      assert(radv_ps5_balloon_headroom_of(cap, cap - 100 * MIB, 3000 * MIB) == 100 * MIB);       /* ... within the capacity */
-      /* the budget: the pool's headroom as before, the balloon's on top, split between the heaps */
-      const struct radv_ps5_heap_bytes u = {.local = 1000 * MIB, .gtt = 200 * MIB};
-      const struct radv_ps5_heap_bytes plain = radv_ps5_heap_budgets(sized, u, 600 * MIB, 0);
-      const struct radv_ps5_heap_bytes with = radv_ps5_heap_budgets(sized, u, 600 * MIB, 512 * MIB);
-      assert(with.local + with.gtt == plain.local + plain.gtt + 512 * MIB && with.local > plain.local && with.gtt > plain.gtt);
-      /* no double count: a 128 MiB buffer is lent (usage up 128 MiB in the GTT heap, headroom down 128 MiB): the budget does not move */
-      const uint64_t before = radv_ps5_balloon_headroom_of(cap, 0, UINT64_MAX);
-      const uint64_t after = radv_ps5_balloon_headroom_of(cap, 128 * MIB, UINT64_MAX);
-      assert(before - after == 128 * MIB);
-      const struct radv_ps5_heap_bytes b0 = radv_ps5_heap_budgets(sized, u, 600 * MIB, before);
-      const struct radv_ps5_heap_bytes b1 = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, u.gtt + 128 * MIB}, 600 * MIB, after);
-      assert(b0.local + b0.gtt == b1.local + b1.gtt);                             /* usage up what headroom is down: the sum does not move */
-      /* never above the heap size, whatever the balloon holds */
-      const struct radv_ps5_heap_bytes full = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, sized.gtt - 10 * MIB}, 600 * MIB, cap);
-      assert(full.gtt <= sized.gtt && full.local <= sized.local);
-      /* unified heaps: the balloon extends the only heap */
-      const struct radv_ps5_heap_bytes one = radv_ps5_heap_sizes_balloon((struct radv_ps5_heap_bytes){.local = 3000 * MIB}, cap);
-      const struct radv_ps5_heap_bytes ub = radv_ps5_heap_budgets(one, (struct radv_ps5_heap_bytes){.local = 1000 * MIB}, 600 * MIB, 512 * MIB);
-      assert(ub.gtt == 0 || ub.gtt == 1);
-      assert(ub.local == 1000 * MIB + 536 * MIB + 512 * MIB);
-   }
-   puts("PS5 RADV memory: sampled extents, scattered range mapping and heap budget passed");
+   /* A part of it, starting inside a run and ending inside another: offsets are the bound range's, physical addresses follow the offset. */
+   m = (struct maps){.fail_at = 8};
+   assert(radv_ps5_direct_map_va(VA_BASE, MIB + PAGE, 2 * MIB, guest_extent, NULL, map, &m));
+   assert(m.count == 2 && m.bytes == 2 * MIB);
+   assert(m.piece[0].physical == 901 * (int64_t)MIB + (int64_t)PAGE && m.piece[0].bytes == MIB - PAGE);
+   assert(m.offset[1] == MIB - PAGE && m.piece[1].physical == 40 * MIB && m.piece[1].bytes == MIB + PAGE);
+
+   /* A single run: one piece, the extent of memory that is one piece of guest RAM (a screen buffer). */
+   m = (struct maps){.fail_at = 8};
+   queries = 0;
+   assert(radv_ps5_direct_map_va(VA_BASE + 2 * MIB, 0, 2 * MIB, guest_extent, NULL, map, &m));
+   assert(m.count == 1 && m.piece[0].physical == 40 * MIB && m.piece[0].bytes == 2 * MIB && queries == 1);
+
+   /* A hole behind the range (memory the server unmapped, or not direct memory) fails before anything is mapped past it; a refused map fails. */
+   m = (struct maps){.fail_at = 8};
+   assert(!radv_ps5_direct_map_va(VA_BASE, 0, guest_bytes + PAGE, guest_extent, NULL, map, &m));
+   assert(m.bytes == 2 * MIB + 2 * MIB + 64 * 1024); /* the runs before the hole were handed over; the caller undoes them */
+   m = (struct maps){.fail_at = 1};
+   assert(!radv_ps5_direct_map_va(VA_BASE, 0, guest_bytes, guest_extent, NULL, map, &m));
+   assert(m.count == 1);
+   m = (struct maps){.fail_at = 8};
+   assert(radv_ps5_direct_map_va(VA_BASE, 0, 0, guest_extent, NULL, map, &m) && m.count == 0); /* nothing to map */
+
+   puts("PS5 RADV memory: free extents, scattered pieces, guest RAM behind an address passed");
    return 0;
 }

@@ -1,0 +1,354 @@
+/* Guest pages for the GPU (core/gpud_guest.c) on the host backend: a file stands for the guest's physical memory (GPUD_GUEST_MEM), so a
+ * mapping is checked to be the guest's own pages (no copy), the run wire chunk by chunk, the alignment of mappings, refused overlapping
+ * hand-overs, the GPU-import holds (RADV's retired call), and the arena over pool chunks: give and take of any index, holes, the wanted
+ * count, busy chunks, a request larger than any free run, and the bounded wait of a client's own thread. */
+#define _GNU_SOURCE
+#include "gpud_guest.h"
+#include "ps5wl_gpu_guest.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define MIB (UINT64_C(1) << 20)
+#define GUEST_BYTES (UINT64_C(1536) * MIB)
+
+static int guest_fd;
+
+static uint32_t guest_word(uint64_t addr)
+{
+    uint32_t value;
+    assert(pread(guest_fd, &value, sizeof(value), (off_t)addr) == sizeof(value));
+    return value;
+}
+
+/* [total, start, n, runs...] for runs[start .. start+n) */
+static uint32_t wire(uint32_t *w, const struct gpud_guest_run *runs, uint32_t total, uint32_t start, uint32_t n)
+{
+    w[0] = total; w[1] = start; w[2] = n;
+    for (uint32_t i = 0; i < n; i++) {
+        w[3 + 3 * i] = (uint32_t)runs[start + i].addr;
+        w[4 + 3 * i] = (uint32_t)(runs[start + i].addr >> 32);
+        w[5 + 3 * i] = (uint32_t)runs[start + i].length;
+    }
+    return 3 + 3 * n;
+}
+
+static void test_runs(void)
+{
+    struct gpud_guest_run runs[200];
+    for (uint32_t i = 0; i < 200; i++) runs[i] = (struct gpud_guest_run){(uint64_t)(199 - i) * GPUD_GUEST_PAGE, GPUD_GUEST_PAGE};
+    uint32_t w[3 + 3 * 128];
+    struct gpud_guest_runs rx = {0};
+    assert(gpud_guest_runs_add(&rx, w, wire(w, runs, 200, 0, 128)) == EINPROGRESS);
+    assert(gpud_guest_runs_add(&rx, w, wire(w, runs, 200, 128, 72)) == 0);
+    assert(rx.total == 200 && rx.runs[199].addr == 0 && rx.runs[0].addr == 199 * GPUD_GUEST_PAGE);
+    /* out of order, unaligned, oversized chunk: refused and the set dropped */
+    assert(gpud_guest_runs_add(&rx, w, wire(w, runs, 200, 0, 128)) == EINPROGRESS);
+    assert(gpud_guest_runs_add(&rx, w, wire(w, runs, 200, 129, 71)) == EINVAL && !rx.runs);
+    /* the test bed's runs are the host's 4 KiB frames (/dev/mem): a 4 KiB run is whole, a 2 KiB one is not */
+    const struct gpud_guest_run frame = {4096, 4096}, odd = {2048, 4096};
+    assert(gpud_guest_runs_add(&rx, w, wire(w, &frame, 1, 0, 1)) == 0 && rx.total == 1 && rx.runs[0].addr == 4096);
+    assert(gpud_guest_runs_add(&rx, w, wire(w, &odd, 1, 0, 1)) == EINVAL);
+    w[0] = 200; w[1] = 0; w[2] = 129;
+    assert(gpud_guest_runs_add(&rx, w, 3 + 3 * 129) == EINVAL);
+    gpud_guest_runs_reset(&rx);
+}
+
+static void test_maps(void)
+{
+    /* three scattered runs, back to back in one range: writes land in the guest's pages */
+    const struct gpud_guest_run runs[] = {
+        {64 * MIB, 2 * MIB}, {8 * MIB, GPUD_GUEST_PAGE}, {100 * MIB + 5 * GPUD_GUEST_PAGE, 3 * GPUD_GUEST_PAGE},
+    };
+    struct gpud_guest_map *map;
+    const uint64_t before = gpud_guest_mapped_bytes();
+    assert(gpud_guest_map_create(runs, 3, true, &map) == 0);
+    uint8_t *va = gpud_guest_map_va(map);
+    assert(!((uintptr_t)va & (2 * MIB - 1)) && gpud_guest_map_bytes(map) == 2 * MIB + 4 * GPUD_GUEST_PAGE);   /* >= 2 MiB: 2 MiB aligned */
+    assert(gpud_guest_mapped_bytes() == before + gpud_guest_map_bytes(map));
+    *(uint32_t *)(va + 4) = 0x11111111;
+    *(uint32_t *)(va + 2 * MIB + 8) = 0x22222222;
+    *(uint32_t *)(va + 2 * MIB + GPUD_GUEST_PAGE + 2 * GPUD_GUEST_PAGE) = 0x33333333;
+    assert(guest_word(64 * MIB + 4) == 0x11111111);
+    assert(guest_word(8 * MIB + 8) == 0x22222222);
+    assert(guest_word(100 * MIB + 7 * GPUD_GUEST_PAGE) == 0x33333333);
+
+    /* scattered 4 KiB frames (a guest buffer on a host that backs guest RAM with 4 KiB pages) map back to back too */
+    const struct gpud_guest_run frames[] = {{120 * MIB + 4096, 4096}, {121 * MIB + 3 * 4096, 2 * 4096}, {119 * MIB, 4096}};
+    struct gpud_guest_map *scattered;
+    assert(gpud_guest_map_create(frames, 3, true, &scattered) == 0);
+    uint8_t *sva = gpud_guest_map_va(scattered);
+    *(uint32_t *)(sva + 8) = 0x44444444;
+    *(uint32_t *)(sva + 4096 + 4096 + 12) = 0x55555555;
+    *(uint32_t *)(sva + 3 * 4096 + 16) = 0x66666666;
+    assert(guest_word(120 * MIB + 4096 + 8) == 0x44444444);
+    assert(guest_word(121 * MIB + 4 * 4096 + 12) == 0x55555555);
+    assert(guest_word(119 * MIB + 16) == 0x66666666);
+    assert(gpud_guest_map_drop(scattered) == 0);
+
+    /* an importer's view: its last drop proves it let go, the pages stay mapped for the creator */
+    struct gpud_guest_map *view;
+    assert(gpud_guest_map_child(map, &view) == 0 && gpud_guest_map_va(view) == va);
+    gpud_guest_map_observe(view);
+    gpud_guest_map_observe(map);
+    assert(gpud_guest_map_drop(view) == 0);
+    assert(gpud_guest_map_state(view) == GPUD_GUEST_UNMAPPED && gpud_guest_map_state(map) == GPUD_GUEST_MAPPED);
+    assert(*(volatile uint32_t *)(va + 4) == 0x11111111);
+    gpud_guest_map_unobserve(view);
+    gpud_guest_map_hold(map);
+    assert(gpud_guest_map_drop(map) == 0 && gpud_guest_map_state(map) == GPUD_GUEST_MAPPED);
+    assert(gpud_guest_map_drop(map) == 0 && gpud_guest_map_state(map) == GPUD_GUEST_UNMAPPED);
+    assert(!gpud_guest_map_try_hold(map));
+    assert(gpud_guest_mapped_bytes() == before);
+    gpud_guest_map_unobserve(map);
+}
+
+/* Every small mapping starts on 64 KiB (any tiled image layout of the GPU), every one of 2 MiB or more on 2 MiB (the guest's large blocks
+ * then map with 2 MiB leaves), whatever was mapped before: 16 KiB maps in between must not shift the next one. */
+static void test_alignment(void)
+{
+    struct gpud_guest_map *maps[6];
+    for (unsigned i = 0; i < 6; i++) {
+        const struct gpud_guest_run run = {200 * MIB + i * 4 * MIB, i % 2 ? 4 * MIB : GPUD_GUEST_PAGE};
+        assert(gpud_guest_map_create(&run, 1, true, &maps[i]) == 0);
+        const uintptr_t va = (uintptr_t)gpud_guest_map_va(maps[i]);
+        assert(!(va & ((i % 2 ? 2 * MIB : 64 << 10) - 1)));
+    }
+    for (unsigned i = 0; i < 6; i++) assert(gpud_guest_map_drop(maps[i]) == 0);
+    /* a large map whose first run starts 16 KiB into a 2 MiB block lies 16 KiB into a 2 MiB block of VA too: VA and guest offset line up */
+    const struct gpud_guest_run off = {230 * MIB + 2 * MIB + GPUD_GUEST_PAGE, 4 * MIB};
+    struct gpud_guest_map *m;
+    assert(gpud_guest_map_create(&off, 1, true, &m) == 0);
+    assert(((uintptr_t)gpud_guest_map_va(m) & (2 * MIB - 1)) == GPUD_GUEST_PAGE);
+    *(volatile uint32_t *)gpud_guest_map_va(m) = 0x77;
+    assert(guest_word(off.addr) == 0x77);
+    assert(gpud_guest_map_drop(m) == 0);
+}
+
+/* A page handed over to the GPU is refused a second time while mapped, within one set or across sets; a window (a dumb scanout) is not
+ * a hand-over; a map that fails leaves nothing mapped, counted or claimed. */
+/* Blobs of 4 KiB frames (the test bed's guest RAM backed by 4 KiB host pages: one run per frame): 128 maps of 2,048 runs each, handed over
+ * from the highest map down and dropped from the lowest up.  Claiming and releasing a run was one memmove of the claim table above it each,
+ * quadratic in the runs held: a 64 MiB blob took seconds to give back on the test bed.  The table must still refuse a page that is held. */
+static void test_many_runs(void)
+{
+    enum { MAPS = 128, RUNS = 2048 };
+    static struct gpud_guest_run runs[MAPS][RUNS];
+    struct gpud_guest_map *maps[MAPS];
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int m = MAPS; m-- > 0; ) {
+        for (int r = 0; r < RUNS; r++)   /* [512 MiB, 1536 MiB), one 4 KiB run per page */
+            runs[m][r] = (struct gpud_guest_run){512 * MIB + (uint64_t)(m * RUNS + r) * 4096, 4096};
+        assert(gpud_guest_map_create(runs[m], RUNS, true, &maps[m]) == 0);
+    }
+    const struct gpud_guest_run held = {runs[7][100].addr, 4096};
+    struct gpud_guest_map *again;
+    assert(gpud_guest_map_create(&held, 1, true, &again) == EINVAL);
+    for (int m = 0; m < MAPS; m++) assert(gpud_guest_map_drop(maps[m]) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double seconds = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    printf("gpud-guest: %d maps of %d 4 KiB runs created and dropped in %.2f s\n", MAPS, RUNS, seconds);
+    assert(seconds < 4.0);
+    assert(gpud_guest_map_create(&held, 1, true, &again) == 0 && gpud_guest_map_drop(again) == 0);   /* given back */
+}
+
+static void test_claims(void)
+{
+    const struct gpud_guest_run first[] = {{300 * MIB, 64 << 10}};
+    const struct gpud_guest_run overlap[] = {{300 * MIB + 48 * 1024, 32 << 10}};
+    const struct gpud_guest_run twice[] = {{310 * MIB, 32 << 10}, {310 * MIB + 16 * 1024, 16 << 10}};
+    struct gpud_guest_map *a, *b, *w;
+    const uint64_t before = gpud_guest_mapped_bytes();
+    assert(gpud_guest_map_create(first, 1, true, &a) == 0);
+    assert(gpud_guest_map_create(overlap, 1, true, &b) == EINVAL);
+    assert(gpud_guest_map_create(twice, 2, true, &b) == EINVAL);
+    assert(gpud_guest_map_create(overlap, 1, false, &w) == 0);           /* a window onto the guest's own pages */
+    assert(gpud_guest_map_drop(w) == 0);
+    assert(gpud_guest_map_drop(a) == 0);
+    assert(gpud_guest_map_create(overlap, 1, true, &b) == 0);            /* free again once unmapped */
+    assert(gpud_guest_map_drop(b) == 0);
+    /* the second run cannot be mapped (an offset past what the file can address): the first is unmapped again, the claims released */
+    const struct gpud_guest_run bad[] = {{320 * MIB, 64 << 10}, {UINT64_C(1) << 63, 64 << 10}};
+    assert(gpud_guest_map_create(bad, 2, true, &b) != 0);
+    assert(gpud_guest_mapped_bytes() == before);
+    assert(gpud_guest_map_create(bad, 1, true, &b) == 0 && gpud_guest_map_drop(b) == 0);
+}
+
+/* munmap does not wait for the GPU: every GPU import of a mapping holds it until the GPU's queue passed the free (RADV's retired call),
+ * and a lost queue (no call) keeps it mapped for good. */
+static void test_gpu_imports(void)
+{
+    const struct gpud_guest_run run = {330 * MIB, 4 * MIB};
+    struct gpud_guest_map *map;
+    assert(gpud_guest_map_create(&run, 1, true, &map) == 0);
+    gpud_guest_map_observe(map);
+    uint8_t *va = gpud_guest_map_va(map);
+    ps5wl_host_pointer_imported(va, 4 * MIB);
+    ps5wl_host_pointer_imported(va + MIB, MIB);
+    ps5wl_host_pointer_imported(va + MIB, MIB);                           /* the same range again: one more BO */
+    ps5wl_host_pointer_imported((void *)0x1000, 4096);                    /* not a guest mapping: ignored */
+    assert(gpud_guest_map_drop(map) == 0 && gpud_guest_map_state(map) == GPUD_GUEST_MAPPED);   /* gpud let go, the GPU did not */
+    ps5wl_host_pointer_retired(va, 4 * MIB);
+    ps5wl_host_pointer_retired(va + MIB, MIB);
+    ps5wl_host_pointer_retired((void *)0x1000, 4096);
+    assert(gpud_guest_map_state(map) == GPUD_GUEST_MAPPED);
+    ps5wl_host_pointer_retired(va + MIB, MIB);
+    assert(gpud_guest_map_state(map) == GPUD_GUEST_UNMAPPED);
+    gpud_guest_map_unobserve(map);
+
+    /* a lost queue: no retired call, the pages stay mapped */
+    const struct gpud_guest_run lost_run = {340 * MIB, 64 << 10};
+    struct gpud_guest_map *lost;
+    assert(gpud_guest_map_create(&lost_run, 1, true, &lost) == 0);
+    gpud_guest_map_observe(lost);
+    ps5wl_host_pointer_imported(gpud_guest_map_va(lost), 64 << 10);
+    assert(gpud_guest_map_drop(lost) == 0 && gpud_guest_map_state(lost) == GPUD_GUEST_MAPPED);
+    gpud_guest_map_unobserve(lost);
+}
+
+/* chunk i of the pool: 64 MiB of guest memory from 512 MiB + i * 64 MiB, given as 4 runs in reverse order */
+static int give(uint32_t index)
+{
+    struct gpud_guest_run runs[4];
+    for (uint32_t r = 0; r < 4; r++)
+        runs[r] = (struct gpud_guest_run){512 * MIB + (uint64_t)index * GPUD_GUEST_CHUNK + (3 - r) * 16 * MIB, 16 * MIB};
+    return gpud_guest_pool_give(index, runs, 4);
+}
+
+static void *give_later(void *arg)
+{
+    (void)arg;
+    const struct timespec nap = {0, 50 * 1000 * 1000};
+    nanosleep(&nap, NULL);
+    for (uint32_t i = 4; i < 12; i++) assert(give(i) == 0);
+    return NULL;
+}
+
+static void test_arena(void)
+{
+    void *va;
+    bool settled;
+    assert(gpud_guest_pool_wanted() == 4);
+    assert(ps5wl_arena_alloc(64 << 10, 0, &va) == ENOMEM);          /* no chunk yet: fails at once on a shared thread */
+    assert(gpud_guest_pool_wanted() == 4);
+    assert(gpud_guest_pool_take(0) == EINVAL);
+    /* any free index, in any order; a hole at chunk 1 */
+    assert(give(2) == 0 && give(0) == 0 && give(3) == 0);
+    assert(give(2) == EINVAL);
+    void *a, *b;
+    assert(ps5wl_arena_alloc(1, 0, &a) == 0);                        /* one 64 KiB granule in chunk 0 */
+    assert(ps5wl_arena_alloc(100 * MIB, 0, &b) == 0);                /* never across the missing chunk 1: chunks 2 and 3 */
+    assert((uint8_t *)b - (uint8_t *)a >= (ptrdiff_t)(2 * GPUD_GUEST_CHUNK));
+    ((uint8_t *)b)[100 * MIB - 1] = 0x5a;
+    const uint64_t off = (uint64_t)((uint8_t *)b - (uint8_t *)a) + 100 * MIB - 1;   /* a is at the arena base */
+    const uint64_t chunk = off / GPUD_GUEST_CHUNK, in_chunk = off % GPUD_GUEST_CHUNK;
+    uint8_t byte;
+    const uint64_t phys = 512 * MIB + chunk * GPUD_GUEST_CHUNK + (3 - in_chunk / (16 * MIB)) * 16 * MIB + in_chunk % (16 * MIB);
+    assert(pread(guest_fd, &byte, 1, (off_t)phys) == 1 && byte == 0x5a);
+    assert(gpud_guest_pool_wanted() == 6);                           /* 3 chunks with allocations + 3 empty */
+    assert(gpud_guest_pool_wait_wanted(6, 10, &settled) == 6 && !settled);
+    assert(give(1) == 0);
+    assert(gpud_guest_pool_take(2) == EBUSY);                        /* b lies in it */
+    ps5wl_arena_free(b, 100 * MIB);
+    assert(gpud_guest_pool_take(2) == 0 && gpud_guest_pool_take(3) == 0);   /* empty chunks go back from the middle */
+    assert(gpud_guest_pool_wanted() == 4);
+    assert(give(2) == 0 && give(3) == 0);
+
+    /* a request larger than any free run asks for its size at once (not only "192 MiB free"), and fails on a shared thread */
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == ENOMEM);
+    assert(gpud_guest_pool_wanted() >= 4 + 6);
+    /* on a client's own thread it waits, bounded, for the chunks it asked for */
+    pthread_t giver;
+    assert(!pthread_create(&giver, NULL, give_later, NULL));
+    gpud_guest_arena_wait_scope(true);
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);
+    gpud_guest_arena_wait_scope(false);
+    pthread_join(giver, NULL);
+    ps5wl_arena_free(b, 300 * MIB);
+    ps5wl_arena_free(a, 1);
+    assert(gpud_guest_pool_wanted() == 4);
+    for (uint32_t i = 12; i-- > 0; ) assert(gpud_guest_pool_take(i) == 0);
+    assert(gpud_guest_pool_wanted() == 4 && gpud_guest_mapped_bytes() == 64 << 10);   /* only the lost-queue mapping of test_gpu_imports */
+}
+
+/* A Venus device's own host memory: small blocks from the heap, large ones from the arena only (never the heap), aligned, reallocated
+ * across the threshold with their bytes, and given back. */
+static void test_host_memory(void)
+{
+    void *small = gpud_guest_host_alloc(100, 64);
+    assert(small && !((uintptr_t)small & 63));
+    assert(!gpud_guest_host_alloc(1 * MIB, 16));                     /* no pool chunk: a large block fails, no heap fallback */
+    for (uint32_t i = 0; i < 4; i++) assert(give(i) == 0);
+    void *large = gpud_guest_host_alloc(1 * MIB, 256);
+    assert(large && !((uintptr_t)large & 255));
+    memset(large, 0x3c, 1 * MIB);
+    assert(gpud_guest_pool_take(0) == EBUSY);                          /* it lies in the first pool chunk (first fit) */
+    memset(small, 0x11, 100);
+    void *grown = gpud_guest_host_realloc(small, 200 * 1024, 64);     /* heap -> arena, bytes kept */
+    assert(grown && ((uint8_t *)grown)[0] == 0x11 && ((uint8_t *)grown)[99] == 0x11);
+    void *shrunk = gpud_guest_host_realloc(grown, 50, 16);            /* arena -> heap */
+    assert(shrunk && ((uint8_t *)shrunk)[49] == 0x11);
+    assert(gpud_guest_host_realloc(shrunk, 0, 16) == NULL);           /* size 0 frees */
+    gpud_guest_host_free(large);
+    for (uint32_t i = 4; i-- > 0; ) assert(gpud_guest_pool_take(i) == 0);   /* every block went back */
+    assert(gpud_guest_mapped_bytes() == 64 << 10);                    /* only the lost-queue mapping of test_gpu_imports */
+}
+
+static void test_limits(void)
+{
+    uint64_t heap = 1, vram = 1;
+    assert(!gpud_guest_limits(&heap, &vram));
+    gpud_guest_set_limits(0, 1408 * MIB);                            /* a heap of 0 is a limit, not "unset" */
+    assert(gpud_guest_limits(&heap, &vram) && heap == 0 && vram == 1408 * MIB);
+}
+
+static void test_handover(void)
+{
+    void *va;
+    uint64_t bytes, alignment;
+    assert(!ps5wl_storage_take(&va, &bytes) && !ps5wl_storage_probe(1, 1));
+    gpud_guest_storage_begin((void *)0x10000, 3 * GPUD_GUEST_PAGE);
+    assert(ps5wl_storage_take(&va, &bytes) == 1 && va == (void *)0x10000 && bytes == 3 * GPUD_GUEST_PAGE);
+    assert(!ps5wl_storage_take(&va, &bytes));                        /* one-shot */
+    assert(gpud_guest_storage_end() && !gpud_guest_storage_end());
+    gpud_guest_probe_begin();
+    assert(ps5wl_storage_probe(1234567, 4096) == 1 && !ps5wl_storage_probe(1, 1));
+    assert(gpud_guest_probe_end(&bytes, &alignment) && bytes == 1234567 && alignment == 4096);
+    gpud_guest_probe_begin();
+    assert(!gpud_guest_probe_end(&bytes, &alignment) && !bytes);
+    assert(!ps5wl_arena_device());
+    gpud_guest_device_scope(true);
+    assert(ps5wl_arena_device());
+    gpud_guest_device_scope(false);
+}
+
+int main(void)
+{
+    char path[] = "gpud-guest-memXXXXXX";
+    guest_fd = mkstemp(path);
+    assert(guest_fd >= 0 && !ftruncate(guest_fd, (off_t)GUEST_BYTES));
+    setenv(GPUD_GUEST_MEM_ENV, path, 1);
+    assert(gpud_guest_backend_ready());   /* the backend has the file open */
+    unlink(path);
+    test_runs();
+    test_maps();
+    test_many_runs();
+    test_alignment();
+    test_claims();
+    test_gpu_imports();
+    test_arena();
+    test_host_memory();
+    test_handover();
+    test_limits();
+    puts("gpud-guest ok");
+    return 0;
+}

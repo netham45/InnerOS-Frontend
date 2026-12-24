@@ -907,8 +907,8 @@ separate Vulkan device without a copy. gpud sets the hint while creating an
 explicitly scanout-bound resource or a compatible 2D shared render target
 (`ps5wl_scanout_wanted`, an executable export resolved with `dlsym`); Zink
 then creates that RGBA8/BGRA8 optimal
-2D image on a slice of gpud's direct-memory pool (`ps5wl_venus_alloc`) imported
-as host memory with `VK_IMAGE_CREATE_ALIAS_BIT`, sampled usage and RADV's WSI
+2D image on its own memory (the guest storage the server hands over, 0198, or
+the server's arena) with `VK_IMAGE_CREATE_ALIAS_BIT`, sampled usage and RADV's WSI
 scanout hint, and forces Zink's `general_layout` so the image only ever holds
 UNDEFINED/GENERAL. `interop_export_object` (reached through Mesa GL interop
 `MesaGLInteropEGLExportObject` on the live GL texture) answers the exact image
@@ -917,27 +917,62 @@ it. Anything else is an ordinary Zink image and refuses the export. gpud's
 header `gpu-server/include/ps5wl_venus_direct.h` is taken with `-iquote` from
 the source tree, never from the sysroot copy.
 
-## A host-visible Venus allocation is direct only when the pool can place it (patches 0117 and virglrenderer 0154)
+## Memory: one heap, the GPU server's arena, guest storage (patches 0041, 0042, 0140, 0194, 0195, 0198, 0199, 0200, 0201, 0204)
 
-Borderlands 4 crashed to the desktop on 2026-12-18 with the guest at 8000 MiB (the pool's largest free extent was 2 MiB). A private direct BO of the Venus
-context (an 8 MiB host-visible allocation) that the direct pool cannot place falls through `radv_ps5_memory_alloc_bo`'s scatter (a CPU-accessible BO is never
-scattered), the balloon and the flexible spill: the spill placed it (`spilled=1`), `vkAllocateMemory` succeeded, and `ps5wl_radv_direct_export` then refused the
-shared memory, so gpud refused the blob with ENOMEM and the guest kernel logged `response 0x1201` (RESOURCE_CREATE_BLOB) for the game's render thread; the game died
-in `free()` ten milliseconds later. `ps5wl_radv_direct_fits(bytes)` (0117) answers whether one aligned free extent holds the allocation (the same size and 2 MiB
-alignment rules as the allocation; one kernel query), `gpud_direct_fits` hands it to vkr, and vkr's direct route (0154) is taken only when it says yes: otherwise the
-allocation is FD-backed, the path every small or unaligned allocation takes already. An older RADV without the symbol answers yes (the previous behaviour). Console
-only, untested on the console. Host test: `deps/mesa/tests/radv-direct-memory.c` (the refused 8 MiB blob against a 2 MiB pool, the alignment, the rounding, an empty
-pool; three mutants of `radv_ps5_direct_fits` fail it).
+The console has one memory, and Linux owns all of it but the host's fixed part; there is no "VRAM" split. What Mesa does with that:
 
-## Heap sizes and budget from the live free pool (patch 0119)
+- **One heap (0041).** RADV reports one DEVICE_LOCAL heap, the size of the direct-memory pool (`sceKernelGetDirectMemorySize`), and every memory type is
+  DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (two HOST_CACHED, two of each in the 32-bit window). No setting caps or splits it. The budget's usage is the
+  application memory of the physical device's devices, host-pointer imports included (every Venus allocation of the server), its budget the whole heap.
+  A Venus client sees the heap its server reports (the game limit), not this one. A host pointer can be imported as any type the application can name
+  but the 32-bit ones. That is what broke pf74's one heap: RADV's `radv_enable_unified_heap_on_apu` layout has no GTT type, upstream offers host pointers
+  only the first cached GTT type, so every host-pointer import (how the compositor shows a guest screen window, wlroots 0005/0010) had no memory type.
+- **The GPU server's devices allocate from its arena (0194).** A winsys asks `ps5wl_arena_device()` (gpu-server/include/ps5wl_gpu_guest.h, weak) when its
+  device is created, on the creating thread. 1: every buffer of that device is `ps5wl_arena_alloc`'d guest RAM, 64 KiB pieces of the chunks the guest
+  gave the server, never the direct pool; a 32-bit window or capture/replay buffer is an alias of the same pages at the address it needs (the window's
+  arena range, the top of the device-memory region), found behind the arena's address with `sceKernelVirtualQuery`. Freeing removes the alias and every
+  sparse alias, then gives the range back. Before mapping an alias RADV asks `ps5wl_gpu_map_room(bytes)` (weak) whether the console's page tables have
+  room for it. When no run fits, the server asks the guest for more and waits for it (at most 2 s) only on a client's own thread; a failed allocation is
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`. Otherwise (the compositor's device, a process without the server) buffers are direct memory as before: one extent,
+  else scattered pieces (0042). The queue's ring, marker and oversized command streams are the process's and stay direct memory.
+- **Imported memory is retired after the GPU (0199).** Destroying a host-pointer buffer takes the deferred-free path of 0060: once the queue's marker
+  passed the last submission made before the destroy, its sparse aliases go and the server's `ps5wl_host_pointer_retired(pointer, bytes)` is called
+  (weak; `ps5wl_host_pointer_imported` came inside the `vkAllocateMemory` that made it). A lost queue never retires, so the server never frees those pages.
+  `ps5wl_radv_reap_retired()` (exported) retires what is done without waiting, for the server's proofs.
+- **Command streams (0200)** start with 8 KiB; a split opens a chunk the size of the one it closes; a reset stream starts small again; finished chunks go
+  to one spare list per device, at most 16 MiB (before: 80 KiB per command buffer, doubling per split, every chunk kept per command buffer).
+- **A game's big command-stream chunks are guest RAM (0204).** On a Venus context's device of the server, a chunk of 64 KiB or more comes from the
+  arena (`ps5wl_arena_alloc`), as a native driver keeps its IBs in GTT: the game's command buffers are charged to the game, not to the server's heap. The
+  recording runs on the context's thread, where the arena waits for the guest's next chunk; a failure is the stream's out-of-memory. The server's Zink
+  (shared threads) and the other devices keep the heap; each chunk goes back where it came from.
+- **Zink's cache of freed buffers (0201)** holds at most 64 MiB (an eighth of the one heap was 1.46 GiB of the server's arena).
+- **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
+  `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
+  A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
+  `ps5wl_radv_memory_direct` reports such memory when it is one physical extent (a screen buffer the guest gave one piece), so its image can be scanned out.
+- **Sparse binds (0140)** map the direct memory behind a buffer that has none of its own, one map per physically continuous run, and the aperture records
+  which buffer each bound range maps: freeing a buffer (the deferred reap, imported buffers' too) puts every range still bound to it back to
+  the null PRT PTE, as amdgpu drops a freed BO's mappings.
+- **Screen buffers (0195)** are 2 MiB aligned and sized only on a device that can give one piece of direct memory (the compositor's); the server's arena
+  never rounds a small image up.
+- **Zink guest storage (0198).** The guest kernel asks the server per shape how much a desktop GL resource needs and then creates it on its own pages. The
+  server answers through Zink on the creating thread: `ps5wl_storage_probe(bytes, alignment)` (a probe: Zink reports what a host-memory import of the
+  resource needs, in whole import pages, and allocates nothing) and `ps5wl_storage_take(&va, &bytes)` (the resource's memory is that guest RAM: imported as
+  an allocation of its own, never suballocated or cached; too small or misaligned storage fails the resource). Imports, sparse, dma-buf and video
+  resources never take storage. A texture that may take storage is created as a storage image (where its format allows) and with its sRGB twin format
+  from the start, so Zink never replaces its backing object later (which would hold the texture twice, the guest's pages unused). Compiled on Linux too;
+  the FreeBSD test bed's Zink uses the same patch.
+- **Venus LINEAR images shared with GL** are no longer special: the shared-memory backing and mapping reuse (old 0046-0048) and Zink's opaque-fd offset
+  import of them (old 0050-0052) are gone; the server aliases Venus images over guest pages. Exportable opaque-fd memory (0027) remains for Venus clients
+  without guest pages.
 
-The heap snapshot of every device said `capacity_mib=3520 device_local_mib=2560 gtt_mib=3520` (pool minus the donated RAM) however much of it the desktop already held: in
-the 2026-12-18 Borderlands 4 run 1962 MiB were free when the game's instance was created, 1020 MiB after its first allocations and 3 MiB at the crash. A new device now
-advertises min(pool - donated, the free estimate) (`radv_ps5_heap_capacity`), and `VK_EXT_memory_budget` adds this device's usage to the same estimate:
-`radv_ps5_memory_free_estimate()`, the sum of all free extents from the bounded `radv_ps5_direct_free_total` walk (a lower bound when truncated), cached 250 ms. The
-budget used the one largest 2 MiB-aligned extent before, 3 MiB at the crash with the rest in pieces scattered allocations use. Console only, untested on the console; the
-budget alone does not stop a title that allocates past it (BL4 took 1.96 GiB against a budget already under 1 GiB). Host test: `deps/mesa/tests/radv-direct-memory.c` (the
-BL4 numbers, a failed query, the page floor, no underflow, a budget over a fragmented pool; four mutants of `radv_ps5_heap_capacity` fail it).
+Host tests: `tests/radv-direct-memory.c` (free extents, scattered pieces, guest RAM walked by the memory behind its address, merged runs, holes),
+`tests/radv-prt-isolation.c` (the real `radv_ps5_prt.c` over mocked SDK calls: binds of guest RAM, a failed bind losing one device, aliases forgotten
+exactly after rebinds and unbinds cut them), `tests/zink-guest-storage.c` (Zink on lavapipe through surfaceless EGL/GLES: a probe reports and allocates
+nothing, a taken storage receives the texture's pixels, storage too small fails the texture, a first use as a storage image still writes the storage,
+deleted buffers give their memory back), `tests/radv-import-retire.py` (host model: retired only after the marker, once, never on a lost queue; imports in
+the budget; a host-memory image import finds a type; mutants), `tests/radv-cs-chunks.py` (the real chunk code: sizes, splits, reset, cap, arena chunks on Venus devices; mutants).
+Untested on the console.
 
 ## The geometry-shader-as-compute heap is sized from record-time bounds (patch 0122)
 
@@ -1026,14 +1061,20 @@ a shader is read once per process.  Host test: `deps/mesa/tests/cache-db-reads.s
 without 0129 at 300 ms; six readers racing a writer with compactions; the index file's access times; run clean under `SAN=address,undefined` and, with `setarch x86_64 -R`, `SAN=thread`; a `ralloc`
 in place of the `rzalloc` fails it under `MALLOC_PERTURB_`).
 
-## A buffer the balloon should back waits for it, bounded; the spill takes 64 MiB (patch 0128)
+### The index in memory is one flat array (patch 0202)
 
-BL4's first frame died on a 64 MiB device-local buffer (`flags=644`: not exportable, scatter allowed) with the direct pool dry: it took 0120's balloon path (a chain of 16 KiB groups) and the balloon
-held nothing (the core had kept a target of 0 while the guest thrashed), `radv_ps5_balloon_alloc` returned at once, and the flexible spill refused anything over 16 MiB with 325 MB of flexible memory
-free.  Now (`winsys/ps5/radv_ps5_placement.h`): the order is `radv_ps5_place_fallbacks` (scatter, balloon, spill); the balloon path records the demand when the reserve is short and waits, bounded
-(600 ms until the core's kept target is seen to be below what is needed, 1.5 s without inflation progress, 3 s at most; `PS5WL_BALLOON_WAIT_MS` overrides, 0 = old behaviour; a run waits for the core's
-RUNS stretch; a core without runs does not wait); the spill's per-buffer limit is 64 MiB (live 128 MiB and the 256 MiB floor unchanged).  A guest under pressure still wins: the balloon is given up at
-600 ms and the spill is the only relief.  Host test: `deps/mesa/tests/radv-balloon-place.c` (the header's real functions against gpud's real policy and a model of the core, 11 mutants killed).
+Each cache entry was a ralloc'd 32-byte struct (80 bytes with the ralloc header) in a pointer hash table, about 128 bytes of heap per entry: the GPU server's 2 GiB RADV cache held
+546,419 entries, 68 MiB of the server's heap for the index. The entries are now inline in one open-addressed array keyed by their hash (linear probing, at most seven eighths full,
+removal by moving the following entries back): 32 bytes a slot, 42 bytes an entry measured at 200,000. The cache size stays 2 GiB. Entries move when the array grows or one goes, so
+the list of unwritten access times keeps hashes and a compaction finds its entries again by hash at the swap. Host test: `deps/mesa/tests/cache-db-index.sh` (heap per entry, owned
+and loaded shared; reads, removals, a duplicate write; the table before it measures 130.7 bytes an entry and fails); `cache-db-reads.sh` and `cache-db-time.sh` pass on it.
+
+### One pool of writer threads for every disk cache (patch 0203)
+
+Every `disk_cache` started its own queue of four "disk$" writer threads; the GPU server has a RADV physical device per Venus context and Zink screen, with two caches each (the
+shader cache and the built-in shaders'): 36 of those threads, each with a stack slot of the server's. The queue is now the process's (four threads, started by the first cache, growing
+instead of making a producer wait); a cache's jobs are still the drainers of its own backlog, and `disk_cache_wait_for_idle` / `disk_cache_destroy` wait for that cache's drainers
+only. Host test: `deps/mesa/tests/disk-cache-writers.c` (eight caches run four writer threads in all, 32 before; entries read back; caches destroyed with full backlogs).
 
 ## The stages of a graphics pipeline compile on idle helper threads (patch 0130)
 
@@ -1052,10 +1093,10 @@ It changes RADV's shader cache id.  Host tests: `tests/radv-stage-pool-model.c` 
 
 ## A lost GPU queue is recovered, a failed bind loses only its device (patches 0140, 0141, 0142)
 
-pf183: a game context's sparse bind of a balloon-backed buffer failed, the compositor's next submit answered `VK_ERROR_DEVICE_LOST`, the compositor ended and every Linux process with it. pf184: the same
+pf183: a game context's sparse bind failed, the compositor's next submit answered `VK_ERROR_DEVICE_LOST`, the compositor ended and every Linux process with it. pf184: the same
 loss left the queue lost for good (`fe: gpuq lost=1`, `sub=done` frozen for 830 s) and a Quit could not complete: the guest's HALT waits for gpud's GPU-retire proof, which a lost queue never gave.
 
-- **0140** `ps5_prt_map` maps balloon-backed buffers (group by group, each at its own SDK offset); host test `tests/radv-balloon-prt-map.c`.
+- **0140** `ps5_prt_map` maps a buffer of guest RAM by the direct memory behind its address, and a freed buffer's aliases leave the aperture (see "Memory" above).
 - **0141** a failed sparse bind or unbind loses its own device (`radv_ps5_device_lost_{mark,test,forget}`, keyed by winsys, in `radv_ps5_prt.c`; kept out of `struct radv_ps5_winsys`, whose header is hashed into
   the RADV cache id) and no longer clears the shared PRT aperture or marks the process's one queue lost; host test `tests/radv-prt-isolation.c` (the real `radv_ps5_prt.c` over mocked SDK calls).
 - **0142** queue recovery (`radv_ps5_queue_recover.h` has the design). A lost queue (a stall of `RADV_PS5_STALL_NS`, AGC refusing a submission, no memory for a job) used to be lost for the life of the process. Now, and only
@@ -1080,7 +1121,7 @@ loss left the queue lost for good (`fe: gpuq lost=1`, `sub=done` frozen for 830 
 Zink waits for its batches (vkWaitSemaphores, vkWaitForFences) in `radv_ps5_sync_wait_many`, on the thread that holds gpud's renderer lock (`virgl_lock`), inside a vrend GL call.  In
 the Spotify session of 2026-12-19 (collector pf95b, pf199, log 2650-2666 s) one such wait lasted past 13.7 s while the GPU was idle and nothing was submitted; every other client of the
 renderer, KWin among them, waited behind the lock and the guest's desktop stopped (`gpud stall-sample virgl_lock held_ms=13762 waiting=2`).  Now a wait that has lasted 20 ms
-(`RADV_PS5_WAIT_PAUSE_NS`; the longest ordinary wait of a 15 s window is 8 ms) lets go of the lock through `ps5wl_gpud_renderer_wait_begin` / `_end` (the pair of the balloon wait, 0136:
+(`RADV_PS5_WAIT_PAUSE_NS`; the longest ordinary wait of a 15 s window is 8 ms) lets go of the lock through `ps5wl_gpud_renderer_wait_begin` / `_end` (gpud's vtest.c and vrend:
 released where vrend allows it, kept and counted where not) with no RADV lock held at either end, and takes it back in the lock's FIFO before the wait returns; a GPU wait is in slices
 until then.  A wait of 2 s says what it waits for on stderr (`radv/ps5: a wait on N sync(s) has lasted ...: a signal has not been submitted | every signal is submitted ...; gpud's
 renderer lock is let go | kept`), and gpud logs `gpud renderer-wait: lock let go for a long wait` (1st, 2nd, 4th ... release).  `winsys/ps5` is denied by `cache_id.py`: the RADV cache id
@@ -1089,25 +1130,3 @@ Host test `tests/radv-sync-wait-lock.py` (`radv-sync-wait-lock.c`): the real `ra
 submitted under the renderer lock (A times out when the lock is kept, completes when it is let go), B and C complete 2124 sections during a 1.2 s wait, the lock is back with A, a short
 wait never lets go, a refused release keeps the old behaviour, the hooks run with the sync lock not held; 6 mutants killed.  Untested on the console.
 
-## A buffer asks the guest's balloon for what it needs, and waits while the guest keeps giving (patch 0193)
-
-The balloon's target is now the loans, plus what waiting buffers need (`ps5wl_radv_balloon_waiting_bytes`, read by gpud), plus 64 MiB; the guest driver swaps to make room instead of the
-core lowering the target at the guest's floor.  A buffer therefore waits as long as the guest inflates (stall bound 20 s, backstop 120 s), and one buffer takes its groups at a time.
-`VK_EXT_memory_budget` promises from the balloon no more than the guest can back now (never under 1 GiB of the capacity left); heap sizes are unchanged.  The free-memory walk is best
-first and finishes (it spent its 64 queries down one side of the pool).  Winsys files and neutral headers only: the RADV cache id does not change.  Host tests:
-`tests/radv-balloon-place.c`, `radv-balloon-wait-lock.c`, `radv-direct-memory.c`.  Untested on the console.
-
-## Each byte in one heap, no promise a guest cannot keep, flexible memory before any wait (patch 0196)
-
-The device-local and GTT-like heaps are disjoint: the direct pool is split between them (GTT at least a quarter) and the balloon's capacity two to one; their budgets split the same way.
-`VK_EXT_memory_budget` promises from the balloon only what the guest can back now (the 1 GiB minimum of 0193 is gone).  A buffer the direct pool cannot place takes what the balloon holds
-ready, then the flexible spill, and only then waits for the balloon: stall bound 4 s, maximum 10 s.  Winsys headers and files only: the RADV cache id does not change.  Untested on the console.
-
-## Small buffers share slabs, and the balloon lends by the 2 MiB block (patch 0197)
-
-Every direct allocation and mapping costs the console kernel memory, and each buffer had its own.  Buffers of up to 4 MiB now come out of slabs (`winsys/ps5/radv_ps5_suballoc.h`): 32 MiB of the direct pool,
-or 8 MiB of lent blocks when the pool is short; window buffers have their own slabs.  Only a buffer no one outside the device can name shares a slab: never an exportable or imported one (the display's and the
-compositor's images), a renderer export candidate, a scanout image or a replayable one; a sparse bind of a slabbed buffer maps that buffer's own pages (`tests/radv-slab-rules.c`).  Balloon loans are taken and
-mapped a 2 MiB block at a time (`ps5_balloon_take_blocks`, gpu-server/core/ps5_balloon_heap.h).  Exportable (shared-memory), replayable and spilled buffers are as before.  Winsys files and neutral headers
-only: the RADV cache id does not change.  Host tests: `tests/radv-suballoc.c` (4000 buffers, 3.9 GiB, in 154 kernel allocations; contents, frees, both windows), `gpu-server/tests/ps5-balloon-heap.c`.
-Untested on the console.

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* A Vulkan layer for tests/vrend-wait: pauses the first vkAllocateMemory of a given size on the calling thread the way RADV's balloon wait does (Mesa 0136) -- through
+/* A Vulkan layer for tests/vrend-wait: pauses the first vkAllocateMemory of a given size on the calling thread the way RADV's long sync wait does (Mesa 0144) -- through
  * gpud's exported ps5wl_gpud_renderer_wait_begin/_end, which let the renderer lock go for the length of the pause when vrend allows it -- and then makes the real call.
  * Zink calls vkAllocateMemory from inside a GL call of vrend on the thread that holds gpud's renderer lock, which is the shape of the BL4 shutdown stall.
  *
@@ -67,7 +67,7 @@ static void maybe_pause(uint64_t size, bool is_wait)
       end = (void (*)(void *))dlsym(RTLD_DEFAULT, "ps5wl_gpud_renderer_wait_end");
       lock_state = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_gpud_test_lock_state");
    }
-   /* PS5WL_TEST_WAIT_MODE: coop = the pause goes through the wait hooks (RADV's balloon wait, Mesa 0136) and may let the renderer lock go; blind = a pause that knows nothing of the
+   /* PS5WL_TEST_WAIT_MODE: coop = the pause goes through the wait hooks (RADV's long sync wait, Mesa 0144) and may let the renderer lock go; blind = a pause that knows nothing of the
     * lock (an allocator that sleeps on a mutex: the 2026-12-20 SDK allocator stalls); control = the hooks are used and the lock is taken back, the pause sleeps holding it.
     * PS5WL_TEST_WAIT_WHERE: lock = only an allocation made by a thread that holds the renderer lock; request = by a thread serving a guest GL request; any. */
    const char *mode = getenv("PS5WL_TEST_WAIT_MODE");

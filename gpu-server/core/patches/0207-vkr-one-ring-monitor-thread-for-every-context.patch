@@ -1,0 +1,285 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: one ring monitor thread for every context
+
+Each context that asked for ring monitoring had a thread of its own that woke at its period to mark its rings ALIVE (12 of them in a game
+session, each a 512 KiB stack slot).  One thread now serves every context: it marks the rings of the context that is due, with its own lock
+dropped while it holds that context's ring_mutex, and sleeps until the next one is due.  A context leaves it before its rings go (waiting out a
+walk of its rings); the thread ends when no context is left and the next context starts it again.
+---
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 9bcac5c..c768c96 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -667,101 +667,135 @@ timespec_add(struct timespec a, struct timespec b)
+    return a;
+ }
+ 
+-static int
+-vkr_context_ring_monitor_thread(void *arg)
++/* ps5wl: one ring monitor for every context of the process (a thread per context was 12 stack slots in a game session).  It marks each
++ * monitored context's rings ALIVE at that context's period.  A context's rings are walked with the monitor's lock dropped (the context is
++ * marked busy meanwhile), so the monitor never holds its lock and a ring_mutex together; removing a context waits until it is not busy.
++ * The thread ends when no context is left, and the next context to register joins it and starts a new one. */
++static struct {
++   once_flag once;
++   mtx_t mutex;
++   cnd_t wake;  /* a context came, went or changed its period */
++   cnd_t idle;  /* a context's walk ended */
++   struct list_head contexts;
++   bool live;   /* the thread runs; false once it saw no context and is ending */
++   bool joinable;
++   thrd_t thread;
++} vkr_ringmon = { .once = ONCE_FLAG_INIT };
++
++static void
++vkr_ringmon_init_once(void)
++{
++   mtx_init(&vkr_ringmon.mutex, mtx_plain);
++   cnd_init(&vkr_ringmon.wake);
++   cnd_init(&vkr_ringmon.idle);
++   list_inithead(&vkr_ringmon.contexts);
++}
++
++static uint64_t
++vkr_ringmon_now_ns(void)
+ {
+-   struct vkr_context *ctx = arg;
++   struct timespec ts;
++   clock_gettime(CLOCK_REALTIME, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++}
+ 
+-   char thread_name[16];
+-   snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ringmon-%d", ctx->ctx_id);
+-   u_thread_setname(thread_name);
++static int
++vkr_context_ring_monitor_thread(UNUSED void *arg)
++{
++   u_thread_setname("vkr-ringmon");
+    VKR_PF_THREAD();
+ 
+-   struct timespec ts;
+-   int ret = thrd_busy;
+-   /* started is written by the context thread under ring_monitor.mutex (stop) and read here under it: a monitor stopped before its thread first runs
+-    * finds it false and returns (the assert that was here fired for a context torn down right after its ring monitor started). */
+-   mtx_lock(&ctx->ring_monitor.mutex);
+-   bool running = ctx->ring_monitor.started;
+-   mtx_unlock(&ctx->ring_monitor.mutex);
+-   while (running) {
++   mtx_lock(&vkr_ringmon.mutex);
++   while (!list_is_empty(&vkr_ringmon.contexts)) {
+       VKR_PF_TICK("ring-monitor");
+-      /* only notify at the configured rate, not faster. */
+-      if (ret == thrd_busy) {
+-         VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+-         list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
+-            if (ring->monitor)
+-               vkr_ring_set_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+-         }
+-         VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+-         ret = 0;
+-      } else if (ret)
+-         break;
+-
+-      mtx_lock(&ctx->ring_monitor.mutex);
+-      /* stop is requested under this mutex: a stop that came while the rings were walked is seen here, not slept through for a period */
+-      if (!ctx->ring_monitor.started) {
+-         mtx_unlock(&ctx->ring_monitor.mutex);
+-         break;
++      const uint64_t now = vkr_ringmon_now_ns();
++      struct vkr_context *due = NULL;
++      list_for_each_entry (struct vkr_context, ctx, &vkr_ringmon.contexts, ring_monitor.head) {
++         if (!due || ctx->ring_monitor.next_ns < due->ring_monitor.next_ns)
++            due = ctx;
+       }
+-      if ((ret = clock_gettime(CLOCK_REALTIME, &ts))) {
+-         mtx_unlock(&ctx->ring_monitor.mutex);
+-         break;
++      if (due->ring_monitor.next_ns > now) {
++         const uint64_t until = due->ring_monitor.next_ns;
++         const struct timespec ts = { (time_t)(until / 1000000000u), (long)(until % 1000000000u) };
++         cnd_timedwait(&vkr_ringmon.wake, &vkr_ringmon.mutex, &ts);
++         continue;
++      }
++      /* only notify at the configured rate, not faster */
++      due->ring_monitor.next_ns = now + (uint64_t)due->ring_monitor.report_period_us * 1000u;
++      due->ring_monitor.busy = true;
++      mtx_unlock(&vkr_ringmon.mutex);
++
++      VKR_PF_LOCK(pf_lock, mtx_lock(&due->ring_mutex));
++      list_for_each_entry (struct vkr_ring, ring, &due->rings, head) {
++         if (ring->monitor)
++            vkr_ring_set_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+       }
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&due->ring_mutex), due->ctx_id, VKR_PF_RING_LIST_MUTEX);
+ 
+-      const uint32_t period_us = ctx->ring_monitor.report_period_us;
+-      ts = timespec_add(
+-         ts, (struct timespec){ period_us / 1000000, (period_us % 1000000) * 1000 });
+-      ret = cnd_timedwait(&ctx->ring_monitor.cond, &ctx->ring_monitor.mutex, &ts);
+-      running = ctx->ring_monitor.started;
+-      mtx_unlock(&ctx->ring_monitor.mutex);
++      mtx_lock(&vkr_ringmon.mutex);
++      due->ring_monitor.busy = false;
++      cnd_broadcast(&vkr_ringmon.idle);
+    }
+-
+-   return ret;
++   vkr_ringmon.live = false;
++   mtx_unlock(&vkr_ringmon.mutex);
++   return 0;
+ }
+ 
+ bool
+ vkr_context_ring_monitor_init(struct vkr_context *ctx, uint32_t report_period_us)
+ {
+-   int ret;
+    assert(report_period_us > 0);
+    assert(!ctx->ring_monitor.started);
++   call_once(&vkr_ringmon.once, vkr_ringmon_init_once);
+ 
+-   if (mtx_init(&ctx->ring_monitor.mutex, mtx_plain) != thrd_success)
+-      goto err_mtx_init;
+-   if (cnd_init(&ctx->ring_monitor.cond) != thrd_success)
+-      goto err_cnd_init;
+-
+-   ctx->ring_monitor.report_period_us = report_period_us;
+-   ctx->ring_monitor.started = true;
+-   ret = thrd_create(&ctx->ring_monitor.thread, vkr_context_ring_monitor_thread, ctx);
+-   if (ret != thrd_success)
+-      goto err_monitor_thrd_create;
+-
+-   return true;
++   mtx_lock(&vkr_ringmon.mutex);
++   bool ok = true;
++   if (!vkr_ringmon.live) {
++      /* the previous thread saw no context and returns without the lock: join it, then start one for this context */
++      if (vkr_ringmon.joinable)
++         thrd_join(vkr_ringmon.thread, NULL);
++      vkr_ringmon.joinable = false;
++      ok = thrd_create(&vkr_ringmon.thread, vkr_context_ring_monitor_thread, NULL) == thrd_success;
++      vkr_ringmon.live = vkr_ringmon.joinable = ok;
++   }
++   if (ok) {
++      ctx->ring_monitor.report_period_us = report_period_us;
++      ctx->ring_monitor.next_ns = vkr_ringmon_now_ns();
++      ctx->ring_monitor.busy = false;
++      ctx->ring_monitor.started = true;
++      list_addtail(&ctx->ring_monitor.head, &vkr_ringmon.contexts);
++      cnd_signal(&vkr_ringmon.wake);
++   }
++   mtx_unlock(&vkr_ringmon.mutex);
++   return ok;
++}
+ 
+-err_monitor_thrd_create:
+-   ctx->ring_monitor.started = false;   /* no thread: vkr_context_destroy must not stop one */
+-   cnd_destroy(&ctx->ring_monitor.cond);
+-err_cnd_init:
+-   mtx_destroy(&ctx->ring_monitor.mutex);
+-err_mtx_init:
+-   return false;
++void
++vkr_context_ring_monitor_period(struct vkr_context *ctx, uint32_t report_period_us)
++{
++   /* report at the smallest period asked for so far, and wake the monitor to begin at the faster rate before the first driver check */
++   mtx_lock(&vkr_ringmon.mutex);
++   if (report_period_us < ctx->ring_monitor.report_period_us) {
++      ctx->ring_monitor.report_period_us = report_period_us;
++      const uint64_t next = vkr_ringmon_now_ns() + (uint64_t)report_period_us * 1000u;
++      if (next < ctx->ring_monitor.next_ns)
++         ctx->ring_monitor.next_ns = next;
++      cnd_signal(&vkr_ringmon.wake);
++   }
++   mtx_unlock(&vkr_ringmon.mutex);
+ }
+ 
+ static void
+ vkr_context_ring_monitor_fini(struct vkr_context *ctx)
+ {
+-   mtx_lock(&ctx->ring_monitor.mutex);
++   mtx_lock(&vkr_ringmon.mutex);
+    assert(ctx->ring_monitor.started);
++   list_del(&ctx->ring_monitor.head);
+    ctx->ring_monitor.started = false;
+-   cnd_signal(&ctx->ring_monitor.cond);
+-   mtx_unlock(&ctx->ring_monitor.mutex);
+-
+-   thrd_join(ctx->ring_monitor.thread, NULL);
+-
+-   cnd_destroy(&ctx->ring_monitor.cond);
+-   mtx_destroy(&ctx->ring_monitor.mutex);
++   while (ctx->ring_monitor.busy)
++      cnd_wait(&vkr_ringmon.idle, &vkr_ringmon.mutex);
++   cnd_signal(&vkr_ringmon.wake);
++   mtx_unlock(&vkr_ringmon.mutex);
+ }
+ 
+ void
+@@ -783,7 +817,7 @@ vkr_context_destroy(struct vkr_context *ctx)
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+-   /* The monitor thread walks ctx->rings under ring_mutex: it ends before a ring is
++   /* The monitor walks ctx->rings under ring_mutex: the context leaves it, and its walk ends, before a ring is
+     * freed and before ring_mutex is destroyed (a destroyed pthread mutex is freed
+     * memory under libthr, and a ring it still reached is a freed ring). */
+    if (ctx->ring_monitor.started)
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 39dc06e..a038716 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -94,17 +94,18 @@ struct vkr_context {
+       uint32_t seqno;
+    } wait_ring;
+ 
++   /* ps5wl: this context's place in the process's one ring monitor (vkr_context.c); all fields under the monitor's lock */
+    struct {
+-      mtx_t mutex;
+-      cnd_t cond;
+-      thrd_t thread;
+-      atomic_bool started;
++      struct list_head head;
++      bool started;
++      bool busy;          /* the monitor is walking this context's rings */
++      uint64_t next_ns;   /* when the rings are marked ALIVE next (CLOCK_REALTIME) */
+ 
+       /* When monitoring multiple rings, wake to report on all rings at the minimum of
+        * per-ring maxReportingPeriodMicroseconds to ensure that every ring is marked ALIVE
+        * before the next renderer check.
+        */
+-      atomic_uint report_period_us;
++      uint32_t report_period_us;
+    } ring_monitor;
+ 
+    mtx_t object_mutex;
+@@ -167,6 +168,9 @@ vkr_context_destroy(struct vkr_context *ctx);
+ bool
+ vkr_context_ring_monitor_init(struct vkr_context *ctx, uint32_t report_period_us);
+ 
++void
++vkr_context_ring_monitor_period(struct vkr_context *ctx, uint32_t report_period_us);
++
+ bool
+ vkr_context_submit_fence(struct vkr_context *ctx,
+                          uint32_t flags,
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index daf1065..a670254 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -617,13 +617,8 @@ vkr_dispatch_vkCreateRingMESA(struct vn_dispatch_context *dispatch,
+             vkr_context_set_fatal(ctx);
+             return;
+          }
+-      } else if (monitor_info->maxReportingPeriodMicroseconds <
+-                 ctx->ring_monitor.report_period_us) {
+-         mtx_lock(&ctx->ring_monitor.mutex);
+-         ctx->ring_monitor.report_period_us =
+-            monitor_info->maxReportingPeriodMicroseconds;
+-         cnd_signal(&ctx->ring_monitor.cond);
+-         mtx_unlock(&ctx->ring_monitor.mutex);
++      } else {
++         vkr_context_ring_monitor_period(ctx, monitor_info->maxReportingPeriodMicroseconds);
+       }
+ 
+       ring->monitor = true;

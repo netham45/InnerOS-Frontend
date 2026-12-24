@@ -1,0 +1,265 @@
+PS5 RADV: a command stream starts with 8 KiB, a split does not double its chunk, and a device keeps at most 16 MiB of spare buffers.
+
+Each command buffer held at least 80 KiB from its creation (RADV_PS5_CS_INITIAL_DW, 20 Ki words): 4,261 live command buffers held
+332 MiB of the GPU server's heap before anything was recorded. A split (cs_split) closed the current chunk however empty and opened
+one twice its size, up to 1 MiB: 354 chunks made by splits averaged 0.9 MiB (320 MiB). Patch 0036 kept every finished chunk in a
+spare list of its own command buffer for as long as it lived, and a reset kept the grown current chunk: 557-559 MiB measured.
+
+Now a stream starts with 2048 words (8 KiB); growth still doubles up to 1 MiB, but the chunk a split opens is the size of the one it
+closes. The spare list belongs to the device (ws->cs_spare, under its lock): finished chunks and a reset or destroyed stream's grown
+buffer go there while it holds at most 16 MiB, the rest is freed; a stream takes the smallest spare that fits and is at most four
+times what it asked for, so a small stream never takes a big buffer. A reset stream starts small again. The device's spares are freed
+with it (radv_ps5_cs_spare_free).
+
+Host test: tests/radv-cs-chunks.py (the real chunk code: sizes, splits, reset, cap, reuse, secondaries, four threads; mutants).
+
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index c4d053a..0c6dc85 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -37,8 +37,12 @@
+  * Every chunk boundary is a packet boundary, which is where a submission too
+  * large for one AGC submission is split. */
+ 
+-#define RADV_PS5_CS_INITIAL_DW (20 * 1024)
++/* A stream starts with 8 KiB (most command buffers record a few hundred words; thousands of them live at once) and grows by doubling
++ * chunks up to 1 MiB. */
++#define RADV_PS5_CS_INITIAL_DW 2048u
+ #define RADV_PS5_CS_MAX_CHUNK_DW (256u * 1024)
++/* The most a device keeps of finished recordings' buffers for the next ones (ws->cs_spare). */
++#define RADV_PS5_CS_SPARE_BYTES (UINT64_C(16) << 20)
+ 
+ /* The most words one AGC submission carries: the INDIRECT_BUFFER that runs it
+  * has a 20-bit size in words, and a larger one never completed on the console
+@@ -55,24 +59,62 @@
+  * system is willing to wait for between two suspend points (radv_ps5_suspend.h). */
+ #define RADV_PS5_SPLIT_DUE_DW RADV_PS5_SUSPEND_PART_DW
+ 
+-static bool
+-radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
++/* The smallest spare buffer of the device that holds max_dw words and is at most four times that (a small stream does not take a big
++ * buffer); NULL: none. */
++static uint32_t *
++radv_ps5_cs_spare_take(struct radv_ps5_winsys *ws, uint32_t *max_dw)
+ {
+    uint32_t *words = NULL;
+-   /* the smallest spare buffer that holds max_dw */
++   simple_mtx_lock(&ws->cs_spare_lock);
+    struct radv_ps5_cs_chunk *best = NULL;
+-   util_dynarray_foreach (&cs->spare, struct radv_ps5_cs_chunk, spare) {
+-      if (spare->max_dw >= max_dw && (!best || spare->max_dw < best->max_dw))
++   util_dynarray_foreach (&ws->cs_spare, struct radv_ps5_cs_chunk, spare) {
++      if (spare->max_dw >= *max_dw && spare->max_dw / 4 <= *max_dw && (!best || spare->max_dw < best->max_dw))
+          best = spare;
+    }
+    if (best) {
+       words = best->words;
+-      max_dw = best->max_dw;
+-      *best = util_dynarray_top(&cs->spare, struct radv_ps5_cs_chunk);
+-      (void)util_dynarray_pop(&cs->spare, struct radv_ps5_cs_chunk);
+-   } else {
+-      words = malloc((size_t)max_dw * sizeof(uint32_t));
++      *max_dw = best->max_dw;
++      ws->cs_spare_bytes -= (uint64_t)best->max_dw * sizeof(uint32_t);
++      *best = util_dynarray_top(&ws->cs_spare, struct radv_ps5_cs_chunk);
++      (void)util_dynarray_pop(&ws->cs_spare, struct radv_ps5_cs_chunk);
+    }
++   simple_mtx_unlock(&ws->cs_spare_lock);
++   return words;
++}
++
++/* A buffer a stream is done with: kept for the device's next recordings while they fit in RADV_PS5_CS_SPARE_BYTES, else freed. */
++static void
++radv_ps5_cs_spare_give(struct radv_ps5_winsys *ws, uint32_t *words, uint32_t max_dw)
++{
++   const uint64_t bytes = (uint64_t)max_dw * sizeof(uint32_t);
++   simple_mtx_lock(&ws->cs_spare_lock);
++   if (ws->cs_spare_bytes + bytes <= RADV_PS5_CS_SPARE_BYTES) {
++      struct radv_ps5_cs_chunk *const spare = util_dynarray_grow(&ws->cs_spare, struct radv_ps5_cs_chunk, 1);
++      if (spare) {
++         *spare = (struct radv_ps5_cs_chunk){.words = words, .max_dw = max_dw};
++         ws->cs_spare_bytes += bytes;
++         words = NULL;
++      }
++   }
++   simple_mtx_unlock(&ws->cs_spare_lock);
++   free(words);
++}
++
++void
++radv_ps5_cs_spare_free(struct radv_ps5_winsys *ws)
++{
++   util_dynarray_foreach (&ws->cs_spare, struct radv_ps5_cs_chunk, spare)
++      free(spare->words);
++   util_dynarray_fini(&ws->cs_spare);
++   ws->cs_spare_bytes = 0;
++}
++
++static bool
++radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
++{
++   uint32_t *words = radv_ps5_cs_spare_take(cs->ws, &max_dw);
++   if (!words)
++      words = malloc((size_t)max_dw * sizeof(uint32_t));
+    if (!words)
+       return false;
+    cs->base.buf = words;
+@@ -93,7 +135,6 @@ radv_ps5_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool is_
+    cs->is_secondary = is_secondary;
+    cs->status = VK_SUCCESS;
+    util_dynarray_init(&cs->chunks, NULL);
+-   util_dynarray_init(&cs->spare, NULL);
+    if (!radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW)) {
+       free(cs);
+       return NULL;
+@@ -101,17 +142,12 @@ radv_ps5_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool is_
+    return &cs->base;
+ }
+ 
+-/* The finished chunks' buffers go to the spare list for the next recording (they are not freed). */
++/* The finished chunks' buffers go to the device's spare list (radv_ps5_cs_spare_give). */
+ static void
+ radv_ps5_cs_free_chunks(struct radv_ps5_cs *cs)
+ {
+-   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
+-      struct radv_ps5_cs_chunk *const spare = util_dynarray_grow(&cs->spare, struct radv_ps5_cs_chunk, 1);
+-      if (spare)
+-         *spare = (struct radv_ps5_cs_chunk){.words = chunk->words, .max_dw = chunk->max_dw};
+-      else
+-         free(chunk->words);
+-   }
++   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk)
++      radv_ps5_cs_spare_give(cs->ws, chunk->words, chunk->max_dw);
+    util_dynarray_clear(&cs->chunks);
+    cs->words_in_chunks = 0;
+ }
+@@ -121,11 +157,8 @@ radv_ps5_cs_destroy(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
+-   util_dynarray_foreach (&cs->spare, struct radv_ps5_cs_chunk, spare)
+-      free(spare->words);
+-   util_dynarray_fini(&cs->spare);
+    util_dynarray_fini(&cs->chunks);
+-   free(cs->base.buf);
++   radv_ps5_cs_spare_give(cs->ws, cs->base.buf, cs->base.max_dw);
+    free(cs);
+ }
+ 
+@@ -136,24 +169,21 @@ radv_ps5_cs_domain(const struct radeon_winsys *rws)
+    return RADEON_DOMAIN_GTT;
+ }
+ 
++/* The current chunk is finished as it stands (every packet RADV writes checks for its space first, so none straddles two chunks) and
++ * a chunk of max_dw words follows it. */
+ static void
+-radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
++radv_ps5_cs_next_chunk(struct radv_ps5_cs *cs, uint32_t max_dw)
+ {
+-   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    if (cs->status != VK_SUCCESS) {
+       cs->base.cdw = 0;
+       return;
+    }
+-   /* The current chunk is finished as it stands: every packet RADV writes
+-    * checks for its space first, so none straddles two chunks. */
+    const struct radv_ps5_cs_chunk done = {
+       .words = cs->base.buf,
+       .cdw = cs->base.cdw,
+       .max_dw = cs->base.max_dw,
+       .starts_submission = cs->buf_starts_submission,
+    };
+-   const uint64_t wanted = MAX2((uint64_t)min_size + 16, (uint64_t)cs->base.max_dw * 2);
+-   const uint32_t max_dw = (uint32_t)MAX2(MIN2(wanted, RADV_PS5_CS_MAX_CHUNK_DW), (uint64_t)min_size + 16);
+    struct radv_ps5_cs_chunk *const slot = util_dynarray_grow(&cs->chunks, struct radv_ps5_cs_chunk, 1);
+    if (slot)
+       *slot = done;
+@@ -170,6 +200,15 @@ radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
+    cs->buf_starts_submission = false;
+ }
+ 
++/* Out of room: the next chunk is twice the current one (at most RADV_PS5_CS_MAX_CHUNK_DW), and holds min_size words. */
++static void
++radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
++{
++   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
++   const uint64_t wanted = MAX2((uint64_t)min_size + 16, (uint64_t)cs->base.max_dw * 2);
++   radv_ps5_cs_next_chunk(cs, (uint32_t)MAX2(MIN2(wanted, RADV_PS5_CS_MAX_CHUNK_DW), (uint64_t)min_size + 16));
++}
++
+ static void
+ radv_ps5_cs_emit_nops(struct radv_ps5_cs *cs, unsigned count)
+ {
+@@ -207,6 +246,13 @@ radv_ps5_cs_reset(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
++   /* A stream that grew starts the next recording small again; its big buffer goes to the device's spares. */
++   if (cs->base.max_dw > RADV_PS5_CS_INITIAL_DW) {
++      uint32_t *const grown = cs->base.buf;
++      const uint32_t grown_dw = cs->base.max_dw;
++      if (radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW))
++         radv_ps5_cs_spare_give(cs->ws, grown, grown_dw);
++   }
+    cs->base.cdw = 0;
+    cs->base.reserved_dw = 0;
+    cs->buf_starts_submission = false;
+@@ -273,8 +319,9 @@ static void
+ radv_ps5_cs_split(struct ac_cmdbuf *base)
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
++   /* The chunk after a split is the same size as the one it closes, however few words that one holds. */
+    if (cs->base.cdw)
+-      radv_ps5_cs_grow(&cs->base, 0);
++      radv_ps5_cs_next_chunk(cs, cs->base.max_dw);
+    if (cs->status != VK_SUCCESS)
+       return;
+    cs->buf_starts_submission = true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index e3d47a1..889ad1e 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1222,6 +1222,7 @@ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+          radv_ps5_devices[i] = NULL;
+    ps5m_add(&ps5m_obj.dev_d, 1);
+    simple_mtx_unlock(&radv_ps5_devices_lock);
++   radv_ps5_cs_spare_free(radv_ps5_winsys(rws));
+    free(rws);
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index eeb751d..cd7bf14 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -136,6 +136,12 @@ struct radv_ps5_winsys {
+    uint64_t debug_flags;
+    uint64_t perftest_flags;
+    struct radv_ps5_queue *queue;
++   /* Word buffers of finished recordings (struct radv_ps5_cs_chunk, cdw unused), shared by the device's command streams, so that one
++    * recorded every frame does not malloc and free its chunks every frame. At most RADV_PS5_CS_SPARE_BYTES (radv_ps5_cs.c); what does
++    * not fit is freed. Zero-initialised by the calloc of the winsys; freed by radv_ps5_cs_spare_free. */
++   simple_mtx_t cs_spare_lock;
++   struct util_dynarray cs_spare;
++   uint64_t cs_spare_bytes;
+ #ifdef __PROSPERO__
+    uint32_t telemetry_id, owner_ctx;
+    bool sparse_seen, venus;
+@@ -217,10 +223,6 @@ struct radv_ps5_cs {
+    VkResult status;
+    /* Finished chunks, oldest first; the current one is base.buf. */
+    struct util_dynarray chunks;
+-   /* Word buffers of earlier recordings (struct radv_ps5_cs_chunk, cdw unused), reused by the next ones: a command buffer recorded
+-    * every frame must not malloc and free its chunks every frame (each of them 80 KiB to 1 MiB, regions the console's C library
+-    * keeps). Freed with the command stream. */
+-   struct util_dynarray spare;
+    uint32_t words_in_chunks;
+    /* The current chunk starts at a split, and where in the stream the last
+     * split (or the start) is. */
+@@ -352,5 +354,7 @@ __attribute__((visibility("default"))) int ps5wl_radv_queue_state(char *out, siz
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
++/* Frees the device's spare command-stream buffers (ws->cs_spare); its command streams are gone. */
++void radv_ps5_cs_spare_free(struct radv_ps5_winsys *ws);
+ 
+ #endif /* RADV_PS5_WINSYS_H */

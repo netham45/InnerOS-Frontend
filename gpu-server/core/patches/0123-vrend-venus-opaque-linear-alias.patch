@@ -5,9 +5,13 @@ waits the Vulkan writer fence before its virgl submit, and Zink starts the
 imported image in PREINITIALIZED, preserving that completed backing across
 its first layout transition. Never fall back to glTexSubImage2D.
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index e061492..0dbb71d 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -33,2 +33,12 @@
+@@ -31,6 +31,16 @@
+ #endif
+ #include <stdatomic.h>
  #include <stdio.h>
 +#include "../venus/vkr_pf.h"
 +#ifdef PS5WL_PS5
@@ -20,14 +24,18 @@ its first layout transition. Never fall back to glTexSubImage2D.
 +#define GL_BGRA8_EXT 0x93A1
 +#endif
  #include <pthread.h>
-@@ -4362,4 +4372,4 @@
+ #include "gpud_shm.h"
+ #if PS5WL_PF
+@@ -4364,11 +4374,26 @@ static int vrend_venus_clear(struct vrend_resource *gr)
+    return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
+ }
  
 -/* The guest waits Venus's writer fence before each virgl submit. Upload on
 - * first source use per submit, directly from the retained mapping if native. */
 +/* VTest waits the Venus producer's submitted fence prefix before import.
 + * Only verified native aliases may be sampled; never upload pixels. */
  static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
-@@ -4367,40 +4377,56 @@ vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+ {
  #ifndef WIN32
 +#ifdef PS5WL_PS5
 +   if (!gr->venus_imported)
@@ -47,34 +55,7 @@ its first layout transition. Never fall back to glTexSubImage2D.
     if (!gr->venus_imported || gr->venus_soft_failed ||
         (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch))
        return 0;
- 
-    /* A validated submit pin covers both this texture and all wrappers
-     * of its file backing. Keep its current GL context over the upload. */
-    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
- #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
-    if (native && !strcmp(ctx->debug_name, "slow-native-venus-upload")) {
-       virgl_warn("synthetic guest Venus upload begin\n");
-       usleep(2000000);
-    }
- #endif
-    const size_t mapped = gr->venus_offset + gr->venus_span;
-    void *temporary = NULL;
-    const uint8_t *source = gr->venus_map;
-    if (!source) {
-       temporary = mmap(NULL, mapped, PROT_READ, MAP_SHARED, gr->venus_fd, 0);
-       if (temporary == MAP_FAILED) {
-          vrend_native_end(native);
-          vrend_venus_soft_fail(gr, "mmap");
-          return vrend_venus_clear(gr);
-       }
-       source = temporary;
-    }
-    int ret = vrend_venus_upload(gr, (const char *)source + gr->venus_offset);
-    if (temporary)
-       munmap(temporary, mapped);
-    vrend_native_end(native);
-    if (ret) {
-       vrend_venus_soft_fail(gr, "upload");
+@@ -4403,6 +4428,7 @@ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource
        return vrend_venus_clear(gr);
     }
     gr->venus_last_submit = venus_submit_epoch;
@@ -82,12 +63,10 @@ its first layout transition. Never fall back to glTexSubImage2D.
  #else
     (void)ctx;
     (void)gr;
- #endif
-    return 0;
-@@ -14962,4 +14988,137 @@
+@@ -14966,6 +14992,139 @@ static int vrend_venus_placeholder(const struct vrend_renderer_resource_create_a
     return 0;
  }
-+
+ 
 +#ifdef PS5WL_PS5
 +/* Private Zink interop data: identical layout in Mesa 26.2's
 + * zink_ps5_scanout_interop_export. No GPU/CPU pixel data crosses this ABI. */
@@ -220,9 +199,12 @@ its first layout transition. Never fall back to glTexSubImage2D.
 +   return vrend_venus_alias_refuse(ctx, args, "GL import or layout mismatch", ret);
 +}
 +#endif
- 
++
  /* Borrow RADV's existing process mapping for native shareable memory.
-@@ -15159,4 +15318,11 @@ vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx,
+  * No second mmap is necessary even though the GL texture is still uploaded. */
+ static int
+@@ -15156,6 +15315,13 @@ vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx, uint32_t res_id,
+    }
     if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM)
        return NULL;
 +#ifdef PS5WL_PS5
@@ -234,7 +216,9 @@ its first layout transition. Never fall back to glTexSubImage2D.
 +#endif
     if (res->pipe_resource) {
        gr = vrend_venus_attach_typed(ctx, res, untyped);
-@@ -15212,5 +15378,10 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       if (gr)
+@@ -15209,8 +15375,13 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+    }
     if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->pipe_resource) {
        /* A second virgl context may attach an already typed Venus blob. */
 +#ifdef PS5WL_PS5
@@ -245,7 +229,9 @@ its first layout transition. Never fall back to glTexSubImage2D.
           vrend_venus_soft_fail(NULL, "shared-texture-hash-unavailable");
 +#endif
        return 0;
-@@ -15233,10 +15404,20 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+    }
+ 
+@@ -15231,11 +15402,21 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
        struct vrend_resource *gr;
  
        if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
@@ -266,13 +252,16 @@ its first layout transition. Never fall back to glTexSubImage2D.
 +#endif
           return 0;
        }
+       if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF)
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 95e2921..5237f75 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -130,6 +130,7 @@ struct vrend_resource {
+@@ -129,6 +129,7 @@ struct vrend_resource {
+    uint32_t venus_stride;
     int venus_fd;
     bool venus_imported;
 +   bool venus_shared;
     bool venus_soft_failed;
     void (*binding_release)(void *);
     void *binding_cookie;
- };

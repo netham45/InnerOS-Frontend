@@ -12,9 +12,11 @@ The join was also what stopped a submit from running on a half-recorded buffer w
 for the scheduler): a touch that waited, or finds the scheduler stopping or cancelled, now makes the command fatal, so the submit is
 skipped as the join skipped it. (tests/venus-streams.c: stop with a submit queued behind cut-short streams.)
 ---
---- a/src/venus/vkr_streams.c	2026-12-18 12:53:15.045667623 +0000
-+++ b/src/venus/vkr_streams.c	2026-12-18 12:53:15.050667723 +0000
-@@ -45,8 +45,12 @@
+diff --git a/src/venus/vkr_streams.c b/src/venus/vkr_streams.c
+index 4d0e9d5..3dc50e9 100644
+--- a/src/venus/vkr_streams.c
++++ b/src/venus/vkr_streams.c
+@@ -45,8 +45,12 @@ build_tables(void)
            strstr(name, "RayTracing"))
           worker_class[type] = worker_class[type] ? WORKER_ORDERED : WORKER_NONE;
  
@@ -29,7 +31,7 @@ skipped as the join skipped it. (tests/venus-streams.c: stop with a submit queue
           join_class[type] = JOIN_SUBMIT;
        else if (starts_with(name, "vkDestroy") || starts_with(name, "vkFree") ||
                 starts_with(name, "vkTrim"))
-@@ -393,8 +397,10 @@
+@@ -393,8 +397,10 @@ vkr_streams_check_object(const struct vkr_cs_decoder *dec,
        }
        return;
     }
@@ -41,9 +43,11 @@ skipped as the join skipped it. (tests/venus-streams.c: stop with a submit queue
 +      vkr_cs_decoder_set_fatal(dec);
  }
  
- bool
---- a/src/venus/vkr_streams.h	2026-12-18 12:53:15.047667664 +0000
-+++ b/src/venus/vkr_streams.h	2026-12-18 12:53:15.052667763 +0000
+ const void *
+diff --git a/src/venus/vkr_streams.h b/src/venus/vkr_streams.h
+index aa840d1..93b7b87 100644
+--- a/src/venus/vkr_streams.h
++++ b/src/venus/vkr_streams.h
 @@ -19,8 +19,10 @@
   *    anything else is a protocol violation and the context goes fatal.
   *  - touch: a ring command that resolves a buffer or pool of an in-flight

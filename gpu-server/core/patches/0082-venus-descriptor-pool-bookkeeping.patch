@@ -1,12 +1,15 @@
 From: ps5wl contributors
 Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
 
+diff --git a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+index 5ec209f..25992cc 100644
 --- a/src/venus/vkr_descriptor_set.c
 +++ b/src/venus/vkr_descriptor_set.c
-@@ -8,6 +8,104 @@
+@@ -7,6 +7,104 @@
+ 
  #include "vkr_descriptor_set_gen.h"
  
- static void
++static void
 +vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
 +{
 +   if (pool->cached_count == VKR_DESCRIPTOR_SET_CACHE) {
@@ -104,11 +107,10 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
 +   return false;
 +}
 +
-+static void
+ static void
  vkr_dispatch_vkGetDescriptorSetLayoutSupport(
     UNUSED struct vn_dispatch_context *dispatch,
-    struct vn_command_vkGetDescriptorSetLayoutSupport *args)
-@@ -80,11 +178,19 @@
+@@ -80,11 +178,19 @@ vkr_dispatch_vkResetDescriptorPool(struct vn_dispatch_context *dispatch,
        return;
     }
  
@@ -130,7 +132,7 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
  }
  
  static void
-@@ -95,22 +201,58 @@
+@@ -95,22 +201,58 @@ vkr_dispatch_vkAllocateDescriptorSets(struct vn_dispatch_context *dispatch,
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vkr_descriptor_pool *pool =
        vkr_descriptor_pool_from_handle(args->pAllocateInfo->descriptorPool);
@@ -199,7 +201,7 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
  }
  
  static void
-@@ -139,10 +281,15 @@
+@@ -139,10 +281,15 @@ vkr_dispatch_vkUpdateDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -215,9 +217,11 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
  }
  
  static void
+diff --git a/src/venus/vkr_descriptor_set.h b/src/venus/vkr_descriptor_set.h
+index 1a31cfa..6e61b25 100644
 --- a/src/venus/vkr_descriptor_set.h
 +++ b/src/venus/vkr_descriptor_set.h
-@@ -17,12 +17,17 @@
+@@ -17,12 +17,17 @@ VKR_DEFINE_OBJECT_CAST(descriptor_set_layout,
                         VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
                         VkDescriptorSetLayout)
  
@@ -235,7 +239,7 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
  };
  VKR_DEFINE_OBJECT_CAST(descriptor_pool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, VkDescriptorPool)
  
-@@ -30,6 +35,10 @@
+@@ -30,6 +35,10 @@ struct vkr_descriptor_set {
     struct vkr_object base;
  
     struct vkr_device *device;
@@ -246,7 +250,7 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
  };
  VKR_DEFINE_OBJECT_CAST(descriptor_set, VK_OBJECT_TYPE_DESCRIPTOR_SET, VkDescriptorSet)
  
-@@ -52,10 +61,7 @@
+@@ -52,10 +61,7 @@ vkr_context_init_descriptor_set_dispatch(struct vkr_context *ctx);
  void
  vkr_context_init_descriptor_update_template_dispatch(struct vkr_context *ctx);
  
@@ -259,10 +263,11 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
 +vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool);
  
  #endif /* VKR_DESCRIPTOR_SET_H */
+diff --git a/src/venus/vkr_device_object.json b/src/venus/vkr_device_object.json
+index 5a52181..e869d56 100644
 --- a/src/venus/vkr_device_object.json
 +++ b/src/venus/vkr_device_object.json
-@@ -87,11 +87,9 @@
-                 "vk_type": "VkDescriptorSet",
+@@ -88,10 +88,8 @@
                  "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_SET",
                  "generator": "pool-object",
                  "pool_type": "descriptor_pool",
@@ -274,9 +279,11 @@ Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
                  "destroy_cmd": "vkFreeDescriptorSets",
                  "destroy_pool": "descriptorPool",
                  "destroy_count": "descriptorSetCount",
+diff --git a/src/venus/vkr_device_object.py b/src/venus/vkr_device_object.py
+index 1ce0a71..f9ffc64 100644
 --- a/src/venus/vkr_device_object.py
 +++ b/src/venus/vkr_device_object.py
-@@ -379,10 +379,11 @@
+@@ -379,10 +379,11 @@ def pool_object_generator(json_obj):
      '''
      contents = ''
  

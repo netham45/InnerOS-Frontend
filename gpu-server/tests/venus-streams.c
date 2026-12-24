@@ -930,7 +930,6 @@ static void fx_destroy(struct fixture *f)
 {
     fx_stop_ring(f);
     vkr_cs_encoder_fini(&f->ring->encoder);
-    vkr_cs_decoder_fini(&f->ring->decoder);
     vkr_ring_destroy(f->ring);
     for (unsigned i = 0; i < 2; i++) vkr_descriptor_pool_release(&f->c, f->dpools[i]);
     _mesa_hash_table_destroy(f->c.resource_table, NULL);

@@ -1,0 +1,407 @@
+radv/ps5: the GPU server's devices allocate from its arena of guest RAM; the compositor's from direct memory
+
+The console has one memory, and Linux owns all of it but the host's fixed part: every buffer of the GPU server's devices (its Zink, each
+Venus context's) is guest RAM. The guest gives the server 64 MiB chunks, which the server maps for the CPU and the GPU in one reservation
+and hands out in 64 KiB pieces (ps5wl_arena_alloc/ps5wl_arena_free, gpu-server/include/ps5wl_gpu_guest.h; weak). A winsys asks
+ps5wl_arena_device() when its device is created, on the creating thread: 1 = all its buffers come from the arena, otherwise (the
+compositor's device, a process without the server) from the direct pool as before.
+
+A 32-bit window buffer or a capture/replay buffer needs an address the arena does not choose: the same pages are mapped again there (the
+window's arena range, the top of the device-memory region), found behind the arena's address with sceKernelVirtualQuery, and that alias
+is the buffer's address. A placed mapping maps them the same way. Freeing gives the arena range back after the alias and every sparse
+alias of it are gone. Before mapping an alias RADV asks the server whether the console's page tables have room for it (ps5wl_gpu_map_room;
+weak, no answer means yes). The server's ps5wl_arena_alloc asks the guest for more when no run fits, and waits for it (at most 2 s) only
+on a client's own thread; a failed allocation is VK_ERROR_OUT_OF_DEVICE_MEMORY.
+
+ps5wl_radv_memory_direct reports guest RAM that is one physical extent (a screen buffer the guest gave one contiguous piece), so its
+image can be scanned out like the compositor's own.
+
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+index 8c477b6..27671e9 100644
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -1895,6 +1895,16 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
+ 
+       const uint64_t addr = radv_buffer_get_va(mem->bo);
+ 
++#ifdef RADV_PS5
++      /* A buffer's GPU address is its CPU address here, host-pointer imports included (guest RAM the GPU server mapped): nothing moves
++       * it to an aligned GPU address, so a tiled image on an import whose address is not aligned for it would be read at the wrong tiles. */
++      if ((addr + offset) % reqs.memoryRequirements.alignment) {
++         if (status)
++            *status->pResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY, "Image bound at 0x%" PRIx64 ", not %" PRIu64 "-byte aligned.\n",
++                          addr + offset, (uint64_t)reqs.memoryRequirements.alignment);
++      }
++#endif
+       radv_bind_image_memory(device, image, bind_idx, mem->bo, addr, offset, reqs.memoryRequirements.size);
+    }
+    return VK_SUCCESS;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 308d24c..e6ea568 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -6,6 +6,7 @@
+ 
+ #include "radv_ps5_winsys.h"
+ #include "radv_ps5_pf.h"
++#include "radv_ps5_direct_ranges.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -337,23 +338,33 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    /* Host-visible memory an application may export (VkExportMemoryAllocateInfo: RADV leaves RADEON_FLAG_NO_INTERPROCESS_SHARING off,
+-    * radv_device_memory.c) is a shared-memory object, the opaque fd of VK_KHR_external_memory_fd (Venus host-visible memory). Device-local
+-    * memory, including Zink's shareable/scanout images, stays direct memory as before. */
++    * radv_device_memory.c) is a shared-memory object, the opaque fd of VK_KHR_external_memory_fd (Venus host-visible memory of clients
++    * without guest pages). Any other buffer is the GPU server's arena on its devices, direct memory on the others. */
+    const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && (flags & RADEON_FLAG_CPU_ACCESS) && !window32 && !replayable;
+-   const bool scatter = (flags & RADEON_FLAG_NO_CPU_ACCESS) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
+-                        !(flags & RADEON_FLAG_PS5_CONTIGUOUS);
++   /* Direct memory the pool has only in pieces may back a buffer nobody else maps (the compositor's scanout alias needs one piece). */
++   const bool scatter = (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !(flags & RADEON_FLAG_PS5_CONTIGUOUS);
+    if (exportable) {
+       if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
+          mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());
+          free(bo);
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
+-   } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+-                         : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, &bo->memory)) {
+-      mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
+-                size, alignment, (unsigned)domain, (unsigned)flags, (unsigned)priority, radv_ps5_memory_error());
+-      free(bo);
+-      return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   } else {
++      bool placed;
++#ifdef __PROSPERO__
++      /* The GPU server's devices: guest RAM out of the server's arena, never the direct pool. */
++      if (ws->arena)
++         placed = radv_ps5_memory_alloc_arena(size, alignment, window32, replayable, replay_address, &bo->memory);
++      else
++#endif
++         placed = replayable ? radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
++                             : radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, &bo->memory);
++      if (!placed) {
++         mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
++                   size, alignment, (unsigned)domain, (unsigned)flags, (unsigned)priority, radv_ps5_memory_error());
++         free(bo);
++         return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
+    }
+    bo->ws = ws;
+    bo->queue = ws->queue;
+@@ -922,9 +933,28 @@ radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws)
+    ws->base.dump_bo_log = radv_ps5_dump_bo_log;
+ }
+ 
+-/* The direct memory behind a VkDeviceMemory: its physical address and byte size. For a consumer in the same process that aliases the memory on
+- * another device (the compositor's scanout import, via Zink's interop export). 0, or -1 when the memory has no known physical address (a
+- * host-pointer import). Exported (vulkan_ps5.sym). */
++#ifdef __PROSPERO__
++struct radv_ps5_one_run {
++   int64_t physical;
++   uint64_t bytes;
++};
++
++/* radv_ps5_direct_map_va merges what is physically contiguous: a second piece means the memory is not one extent. */
++static bool
++radv_ps5_one_run_piece(void *data, uint64_t offset, uint64_t bytes, int64_t physical)
++{
++   struct radv_ps5_one_run *const run = data;
++   if (offset)
++      return false;
++   *run = (struct radv_ps5_one_run){physical, bytes};
++   return true;
++}
++#endif
++
++/* The direct memory behind a VkDeviceMemory: its physical address and byte size, when it is one extent. For a consumer in the same process
++ * that aliases the memory on another device (the compositor's scanout import, via Zink's interop export). Guest RAM qualifies too: the
++ * GPU server's arena, and a host-pointer import of the server's mapping (a screen buffer the guest gave one contiguous piece), found behind
++ * its address. 0, or -1 when the memory is not one extent. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int
+ ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *size)
+ {
+@@ -932,9 +962,22 @@ ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *si
+    if (!memory || !memory->bo)
+       return -1;
+    const struct radv_ps5_bo *const bo = (const struct radv_ps5_bo *)memory->bo;
+-   if (bo->sparse || bo->imported || bo->memory.physical < 0)
++   if (bo->sparse || bo->memory.shared || bo->memory.piece_count)
+       return -1;
+-   *physical = (uint64_t)bo->memory.physical;
+-   *size = bo->memory.bytes;
+-   return 0;
++   if (bo->memory.physical >= 0) {
++      *physical = (uint64_t)bo->memory.physical;
++      *size = bo->memory.bytes;
++      return 0;
++   }
++#ifdef __PROSPERO__
++   struct radv_ps5_one_run run = {-1, 0};
++   const uint64_t va = (uint64_t)(uintptr_t)(bo->memory.arena ? bo->memory.arena : bo->memory.cpu);
++   if (radv_ps5_direct_map_va(va, 0, bo->memory.bytes, radv_ps5_va_direct_extent, NULL, radv_ps5_one_run_piece, &run) &&
++       run.physical >= 0 && run.bytes == bo->memory.bytes) {
++      *physical = (uint64_t)run.physical;
++      *size = run.bytes;
++      return 0;
++   }
++#endif
++   return -1;
+ }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 8727a2b..cc2f0f3 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1187,6 +1187,165 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+    return true;
+ }
+ 
++/* ---------------------------------------------------------- the GPU server's arena */
++
++/* The GPU server's allocator (gpu-server/include/ps5wl_gpu_guest.h; weak: a process without the server has none). The arena is guest RAM the
++ * guest gave the server in 64 MiB chunks, mapped by the server for the CPU and the GPU (sceKernelMapDirectMemory, type 12) in one reservation;
++ * ps5wl_arena_alloc hands out 64 KiB pieces of it; with no run that fits it asks the guest for more and, on a client's own thread, waits for
++ * it (at most 2 s), elsewhere it fails at once. */
++extern int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va) __attribute__((weak));
++extern void ps5wl_arena_free(void *va, uint64_t size) __attribute__((weak));
++extern int ps5wl_arena_device(void) __attribute__((weak));
++/* 1 when a second mapping of bytes keeps the console's page-table pool above its floor (the check the server's own guest mappings make),
++ * 0: refuse it. Every alias RADV maps of arena memory at an address of its own (32-bit window, capture/replay, placed map) asks first. */
++extern int ps5wl_gpu_map_room(uint64_t bytes) __attribute__((weak));
++
++static bool
++radv_ps5_arena_alias_room(uint64_t bytes)
++{
++   if (!ps5wl_gpu_map_room || ps5wl_gpu_map_room(bytes))
++      return true;
++   radv_ps5_memory_fail("the console's page tables have no room for a second mapping of %" PRIu64 " bytes", bytes);
++   return false;
++}
++
++#define RADV_PS5_ARENA_GRANULE UINT64_C(0x10000)
++
++bool
++radv_ps5_arena_device(void)
++{
++   return ps5wl_arena_alloc && ps5wl_arena_free && ps5wl_arena_device && ps5wl_arena_device() == 1;
++}
++
++/* The arena chooses the address; a 32-bit window buffer needs one in the window, and a capture or replay buffer one the port places. The same
++ * pages are then mapped again there, piece by piece (the direct memory behind the arena's address), and that address is the buffer's. */
++static bool
++radv_ps5_arena_alias_window(struct radv_ps5_memory *memory, uint64_t alignment, uint64_t replay_va)
++{
++   if (!radv_ps5_window_replay_ready)
++      return false;
++   const uint32_t granules = (uint32_t)(memory->bytes / RADV_PS5_WINDOW_ARENA_GRANULE);
++   uint32_t granule;
++   if (replay_va) {
++      if (replay_va < RADV_PS5_WINDOW_REPLAY_BASE || (replay_va - RADV_PS5_WINDOW_BASE) % alignment ||
++          !radv_ps5_window_contains(replay_va, memory->bytes))
++         return false;
++      granule = (uint32_t)((replay_va - RADV_PS5_WINDOW_REPLAY_BASE) / RADV_PS5_WINDOW_ARENA_GRANULE);
++      if (!radv_ps5_granules_take_at(&radv_ps5_window_replay, granule, granules))
++         return false;
++   } else {
++      granule = radv_ps5_granules_take_top(&radv_ps5_window_replay, granules,
++                                           (uint32_t)(alignment / RADV_PS5_WINDOW_ARENA_GRANULE));
++      if (granule == UINT32_MAX)
++         return false;
++   }
++   uint8_t *const at = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)granule * RADV_PS5_WINDOW_ARENA_GRANULE);
++   if (!radv_ps5_direct_map_va((uint64_t)(uintptr_t)memory->arena, 0, memory->bytes, radv_ps5_va_direct_extent, NULL,
++                               radv_ps5_map_gpu_piece, at)) {
++      void *again = at;
++      if (sceKernelReserveVirtualRange(&again, memory->bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) != 0 || again != at)
++         fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n", (void *)at);
++      radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
++      return false;
++   }
++   memory->cpu = at;
++   memory->granule = granule;
++   memory->granules = granules;
++   memory->window_replay = true;
++   return true;
++}
++
++static bool
++radv_ps5_arena_alias_region(struct radv_ps5_memory *memory, uint64_t alignment, uint64_t replay_va)
++{
++   alignment = MAX2(alignment, RADV_PS5_LARGE_BYTES);
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(memory->bytes, RADV_PS5_LARGE_BYTES);
++   uint32_t granule;
++   if (replay_va) {
++      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % alignment ||
++          (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
++         return false;
++      granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
++      if (!radv_ps5_granules_take_at(&radv_ps5_region, granule, granules))
++         return false;
++   } else {
++      granule = radv_ps5_granules_take_top(&radv_ps5_region, granules, (uint32_t)(alignment / RADV_PS5_LARGE_BYTES));
++      if (granule == UINT32_MAX)
++         return false;
++   }
++   void *const base = (void *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
++   void *va = base;
++   if (sceKernelReserveVirtualRange(&va, memory->bytes, PS5_KERNEL_MAP_FIXED, alignment) != 0 || va != base) {
++      if (va != base)
++         sceKernelMunmap(va, memory->bytes);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
++   radv_ps5_dummy_clear(granule, granules);
++   if (!radv_ps5_direct_map_va((uint64_t)(uintptr_t)memory->arena, 0, memory->bytes, radv_ps5_va_direct_extent, NULL,
++                               radv_ps5_map_gpu_piece, base)) {
++      sceKernelMunmap(base, memory->bytes);
++      radv_ps5_va_release(granule, granules);
++      return false;
++   }
++   memory->cpu = base;
++   memory->granule = granule;
++   memory->granules = granules;
++   radv_ps5_slack_fill_range(granule, granules, memory->bytes);
++   return true;
++}
++
++bool
++radv_ps5_memory_alloc_arena(uint64_t bytes, uint64_t alignment, bool window32, bool replayable, uint64_t replay_va,
++                            struct radv_ps5_memory *out)
++{
++   *out = (struct radv_ps5_memory){.physical = -1};
++   bytes = align64(MAX2(bytes, 1), RADV_PS5_ARENA_GRANULE);
++   alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_ARENA_GRANULE));
++   void *va = NULL;
++   const uint64_t alloc_started = os_time_get_nano();
++   const int rc = ps5wl_arena_alloc(bytes, alignment, &va);
++   radv_ps5_slow_call("alloc", bytes, alloc_started);
++   if (rc || !va) {
++      radv_ps5_memory_fail("the GPU server's arena has no %" PRIu64 " bytes (align %" PRIu64 "): %d", bytes, alignment, rc);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){.cpu = va, .bytes = bytes, .physical = -1, .arena = va};
++   if (!window32 && !replayable)
++      return true;
++   if (!radv_ps5_arena_alias_room(bytes)) {
++      ps5wl_arena_free(va, bytes);
++      *out = (struct radv_ps5_memory){.physical = -1};
++      return false;
++   }
++   if (window32 ? radv_ps5_arena_alias_window(out, alignment, replay_va) : radv_ps5_arena_alias_region(out, alignment, replay_va))
++      return true;
++   radv_ps5_memory_fail("no %s address for an arena buffer of %" PRIu64 " bytes%s", window32 ? "32-bit window" : "capture/replay", bytes,
++                        replay_va ? " at its captured address" : "");
++   ps5wl_arena_free(va, bytes);
++   *out = (struct radv_ps5_memory){.physical = -1};
++   return false;
++}
++
++static void
++radv_ps5_memory_free_arena(struct radv_ps5_memory *memory)
++{
++   if (memory->cpu != memory->arena) {
++      /* The alias goes first: nothing of the process may map the pages once the arena has them back. */
++      if (memory->window_replay) {
++         void *at = memory->cpu;
++         if (sceKernelReserveVirtualRange(&at, memory->bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) != 0 || at != memory->cpu)
++            fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n", (void *)memory->cpu);
++         radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
++      } else {
++         sceKernelMunmap(memory->cpu, memory->bytes);
++         radv_ps5_va_release(memory->granule, memory->granules);
++      }
++   }
++   ps5wl_arena_free(memory->arena, memory->bytes);
++   *memory = (struct radv_ps5_memory){.physical = -1};
++}
++
+ /* ------------------------------------------------------------ sparse ranges */
+ 
+ /* Sparse resources use the kernel aperture's nonresident GPU PTEs. */
+@@ -1303,6 +1462,10 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+    if (!memory->cpu)
+       return;
+    ps5_prt_forget(memory);
++   if (memory->arena) {
++      radv_ps5_memory_free_arena(memory);
++      return;
++   }
+    if (memory->shared) {
+       radv_ps5_shm_release(memory);
+       return;
+@@ -1631,8 +1794,12 @@ radv_ps5_map_cpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t phys
+ bool
+ radv_ps5_memory_map_at(const struct radv_ps5_memory *memory, void *address)
+ {
+-   if (memory->piece_count) {
+-      if (radv_ps5_direct_map_range(memory->pieces, memory->piece_count, 0, memory->bytes, radv_ps5_map_cpu_piece, address))
++   if (memory->arena && !radv_ps5_arena_alias_room(memory->bytes))
++      return false;
++   if (memory->piece_count || memory->arena) {
++      if (memory->piece_count ? radv_ps5_direct_map_range(memory->pieces, memory->piece_count, 0, memory->bytes, radv_ps5_map_cpu_piece, address)
++                              : radv_ps5_direct_map_va((uint64_t)(uintptr_t)memory->arena, 0, memory->bytes, radv_ps5_va_direct_extent, NULL,
++                                                       radv_ps5_map_cpu_piece, address))
+          return true;
+       radv_ps5_memory_unmap_at(address, memory->bytes, true);
+       return false;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 30ad271..caf02a0 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -71,6 +71,10 @@ struct radv_ps5_memory {
+     * descriptor, valid only when shared. */
+    bool shared;
+    int shm_fd;
++   /* A buffer of an arena device (radv_ps5_memory_alloc_arena): the GPU server's arena range behind it, bytes long, given back with
++    * ps5wl_arena_free. cpu is the same address, or an alias of the same pages in the window's arena (window_replay) or in the
++    * device-memory region (granule, granules). physical is -1: the pages are found behind the address (radv_ps5_va_direct_extent). */
++   void *arena;
+    /* The creator's priority class (radv_ps5_pri_class) and the device's counters it is counted in, while the buffer counts (radv_ps5_buffer_create); NULL: not counted. */
+    struct radv_ps5_pri_acct *pri_acct;
+    uint8_t pri_class;
+@@ -125,6 +129,15 @@ bool radv_ps5_memory_map_shared(int fd, struct radv_ps5_memory *out);
+  * buffers, only if nothing took the address since). */
+ bool radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window32, uint64_t replay_va,
+                                       struct radv_ps5_memory *out);
++#if defined(__PROSPERO__)
++/* Whether the device being created, on this thread, is one of the GPU server's (ps5wl_arena_device): every buffer it makes then comes
++ * from the server's arena of guest RAM, none from the direct pool. */
++bool radv_ps5_arena_device(void);
++/* A buffer of such a device, in 64 KiB pieces of the arena; a 32-bit window or capture/replay buffer (window32, replayable, replay_va as
++ * radv_ps5_memory_alloc_replayable) at an alias of the same pages. Never waits. */
++bool radv_ps5_memory_alloc_arena(uint64_t bytes, uint64_t alignment, bool window32, bool replayable, uint64_t replay_va,
++                                 struct radv_ps5_memory *out);
++#endif
+ 
+ /* Host memory the application allocated, given GPU read and write access
+  * where the CPU keeps its own: the GPU then reaches it at the CPU's address
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index eee67e1..2173666 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1411,6 +1411,9 @@ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uin
+    ws->queue = queue;
+ #ifdef __PROSPERO__
+    ws->telemetry_id = __atomic_add_fetch(&radv_ps5_next_device_id, 1, __ATOMIC_RELAXED);
++   /* The GPU server's devices (its Zink, each Venus context's) take every buffer from the server's arena of guest RAM; any other
++    * device of the process (the compositor's own) takes direct memory. The server answers for the thread creating the device. */
++   ws->arena = radv_ps5_arena_device();
+ #endif
+    simple_mtx_lock(&queue->submit_lock);
+    queue->device_refs++;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index ddcaced..eeb751d 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -139,6 +139,7 @@ struct radv_ps5_winsys {
+ #ifdef __PROSPERO__
+    uint32_t telemetry_id, owner_ctx;
+    bool sparse_seen, venus;
++   bool arena; /* the GPU server's device: every buffer from its arena (radv_ps5_arena_device, asked at creation) */
+ #endif
+ #if defined(__PROSPERO__) && PS5WL_PF
+    bool pf_comp;

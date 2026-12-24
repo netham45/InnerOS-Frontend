@@ -12,13 +12,6 @@ extern "C" {
 struct ps5wl_gpud_config {
     const char *vtest_path, *render_path;
     unsigned max_ctx;
-    bool (*direct_available)(void);
-    uint64_t (*direct_register)(void *address, uint64_t bytes);
-    bool (*direct_release)(uint64_t handle); /* true: no guest can address this BO */
-    /* The bound foreground controller's core syscall; passed to RADV only
-     * for authenticated, already-inflated donor granules. No activation until
-     * the native GPU mapping proof has passed its separate console gate. */
-    int (*balloon_ctl)(unsigned op, void *args);
 };
 /* Best-effort, nonblocking compositor summary of this process's GPU memory (virgl side). A busy GPUD lock returns -EBUSY without
  * writing *out. blob_shm_live is the SHM-route HOST3D (persistent buffer) memory, one copy: the guest's pages are the GL buffer's
@@ -35,6 +28,8 @@ struct ps5wl_gpud_memory_usage {
 int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg);
 int ps5wl_thread_join(pthread_t thread, void **result);
 int ps5wl_thread_adopt(pthread_t thread);
+/* Makes every pooled stack slot now (224 x 512 KiB of direct memory); call right after the RAM donation.  0 or -ENOMEM. */
+int ps5wl_gpud_reserve_stacks(void);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */
 void ps5wl_gpud_log_venus_backing(void);
@@ -100,20 +95,21 @@ struct ps5wl_gpud_rammap_ops {
 };
 int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
                              void *opaque, uint64_t guest_ram_bytes);
-/* Dumb (2D) scanouts, zero copy: the core exports the BO's guest-RAM runs
- * (SCANOUT_DUMB_BEGIN/RUNS, GET_PARAM 0x10A4 = 2). map places the runs (frame
- * offsets, 16 KiB groups, all but the last a whole number of groups) back to
- * back in ONE contiguous, GPU-importable range and returns its base and a
- * lifetime token; unmap returns -errno and RETAINS the token on failure (the
- * guest pages must never be returned while a view may exist). The
- * compositor binds this after RAM donation; no staging, no copy fallback. */
-struct ps5wl_gpud_dumb_ops {
-    int (*map)(void *opaque, const struct ps5wl_gpud_rammap_run *runs, unsigned nruns,
-               void **base, void **token);
-    int (*unmap)(void *opaque, void *token);
+/* Guest pages for the GPU (gpu-server/core/gpud_guest.h): the compositor's backend over the donated direct memory.  Offsets are bytes
+ * into guest RAM (the concatenation of the donated extents in donation order), lengths and VAs multiples of 16 KiB.
+ * reserve: a VA range of `bytes` with no pages, aligned to `alignment` (a power of two, at least 16 KiB).  map: guest RAM [offset, offset + bytes) at va (inside a reservation), CPU and GPU
+ * read/write, FIXED; -ENOMEM while the system's page-table pool is too low for it.  unmap: the pages at [va, va + bytes) go; keep = the
+ * range stays reserved without ever being free in between, else the reservation goes too.  All return 0 or -errno and never wait for
+ * memory.  Used for every guest-page mapping: dumb (2D) scanouts, guest-page textures and
+ * buffers, Venus guest memory and the arena's pool chunks.  Bound after RAM donation, before guest BOOT; no staging, no copy. */
+struct ps5wl_gpud_guest_ops {
+    int (*reserve)(void *opaque, uint64_t bytes, uint64_t alignment, void **va);
+    int (*map)(void *opaque, void *va, uint64_t offset, uint64_t bytes);
+    int (*unmap)(void *opaque, void *va, uint64_t bytes, bool keep);
+    /* 1 = the system's page tables have room for a mapping of `bytes` (RADV's own alias mappings ask before mapping), 0 = refuse */
+    int (*room)(void *opaque, uint64_t bytes);
 };
-int ps5wl_gpud_dumb_enable(const struct ps5wl_gpud_dumb_ops *ops, void *opaque,
-                           uint64_t guest_ram_bytes);
+int ps5wl_gpud_guest_enable(const struct ps5wl_gpud_guest_ops *ops, void *opaque);
 /* Base of a dumb scanout ticket's mapped window (and its bytes); NULL for 3D. */
 struct ps5wl_gpud_scanout_ticket;
 const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes);
@@ -126,10 +122,6 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
  * glGetInteger64v(GL_TIMESTAMP) from that clock.  Call before ps5wl_gpud_start. */
 void ps5wl_gpud_set_guest_clock(uint64_t (*now_ns)(void));
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
-/* PS5 hardware-GL sessions call this before guest BOOT. Initialize the real
- * Zink/vrend renderer and require both virgl capsets; never boot a stock guest
- * when it would silently fall back to software GL. Returns 0 or -ENODEV. */
-int ps5wl_gpud_require_virgl(void);
 /* Stops accepting and disconnects clients. Returns 0 only after vtest,
  * scanout, virgl, render and Venus workers/fences have completed; -EBUSY
  * retains their owners and mappings for a later retry. A shared drain-budget

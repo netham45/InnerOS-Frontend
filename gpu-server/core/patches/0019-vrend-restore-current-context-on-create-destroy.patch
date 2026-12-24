@@ -15,9 +15,11 @@ instead of relying on a cached-state switch that may return early.
  src/vrend/vrend_renderer.c | 7 ++++++-
  1 file changed, 6 insertions(+), 1 deletion(-)
 
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index a6aea28..55f144d 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -8064,7 +8064,7 @@ void vrend_destroy_context(struct vrend_context *ctx)
+@@ -8065,7 +8065,7 @@ void vrend_destroy_context(struct vrend_context *ctx)
     FREE(ctx);
  
     if (!switch_0 && cur)
@@ -26,18 +28,15 @@ instead of relying on a cached-state switch that may return early.
  }
  
  struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name)
-@@ -8132,7 +8132,12 @@ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name)
- 
- #ifdef ENABLE_TRACING
+@@ -8134,6 +8134,11 @@ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *de
     grctx->active_markers = _mesa_hash_table_create(NULL, _mesa_hash_string, _mesa_key_string_equal);
  #endif
-+
+ 
 +   /* Creating a sub-context changed the current EGL context without changing
 +    * vrend_state.current_hw_ctx. Restore its actual GL context before return. */
 +   if (vrend_state.current_hw_ctx)
 +      vrend_clicbs->make_current(vrend_state.current_hw_ctx->sub->gl_context);
- 
++
     return grctx;
  }
--- 
-2.45.1
+ 

@@ -238,7 +238,7 @@ main(void)
    check();
    assert(unmap_calls == unmaps_e);
 
-   /* a buffer whose granule count is not its bytes rounded up (the balloon path), and a buffer outside the region, get none */
+   /* a buffer whose granule count is not its bytes rounded up, and a buffer outside the region, get none */
    const uint64_t maps_before = ledger.maps;
    assert(radv_ps5_slack_fill(&ledger, &ops, 0, 3, RADV_PS5_LARGE_BYTES + 0x4000));
    assert(radv_ps5_slack_fill(&ledger, &ops, GRANULES, 1, 0x4000));

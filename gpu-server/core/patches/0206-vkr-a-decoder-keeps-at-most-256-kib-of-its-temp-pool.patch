@@ -1,0 +1,42 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a decoder keeps at most 256 KiB of its temp pool between streams
+
+A decoder kept its last and largest temp buffer for the next stream, for its whole life: one large vkUpdateDescriptorSets left 32 MiB on every
+ring and context decoder that ever decoded one (96 MiB on the console).  A buffer over VKR_CS_DECODER_TEMP_POOL_KEEP is freed at the reset.
+---
+diff --git a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+index ee50550..42dd323 100644
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -129,6 +129,18 @@ vkr_cs_decoder_gc_temp_pool(struct vkr_cs_decoder *dec)
+       pool->buffer_count = 1;
+    }
+ 
++   /* ps5wl: the last buffer is kept for the next stream only up to VKR_CS_DECODER_TEMP_POOL_KEEP: one large vkUpdateDescriptorSets left a
++    * 32 MiB buffer on every decoder that ever decoded one, for the decoder's life */
++   if ((size_t)(pool->end - pool->buffers[0]) > VKR_CS_DECODER_TEMP_POOL_KEEP) {
++      free(pool->buffers[0]);
++      pool->buffer_count = 0;
++      pool->reset_to = pool->cur = NULL;
++      pool->end = NULL;
++      pool->total_size = 0;
++      vkr_cs_decoder_sanity_check(dec);
++      return;
++   }
++
+    pool->reset_to = pool->buffers[0];
+    pool->cur = pool->buffers[0];
+ 
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 8f470aa..537071c 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -17,6 +17,8 @@
+  * MBs.
+  */
+ #define VKR_CS_DECODER_TEMP_POOL_MAX_SIZE (1u * 1024 * 1024 * 1024)
++/* ps5wl: the most of its temp pool a decoder keeps between streams */
++#define VKR_CS_DECODER_TEMP_POOL_KEEP (256u * 1024)
+ 
+ struct vkr_cs_encoder {
+    atomic_bool *fatal_error;

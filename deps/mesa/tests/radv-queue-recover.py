@@ -10,7 +10,7 @@ does not land, the kill switch, a stuck feeder, the bound on the number of recov
   - the recovery is only reached from a loss: radv_ps5_queue_mark_lost arms it, the compositor and gpud call the exports; the kill switch is read at every attempt;
   - nothing of the old ring or marker is freed.
 
-The golden hashes are those of the sources before patch 0142; a later patch that changes one of these functions on purpose updates them here.
+The golden hashes are those of the fully patched sources; a patch that changes one of these functions on purpose updates them here.
 Run the full ordered Mesa prepare first, then from the frontend root:
     python3 deps/mesa/tests/radv-queue-recover.py [--src build/mesa/sources/mesa-26.2.0]"""
 import argparse
@@ -26,13 +26,13 @@ WINSYS = 'src/amd/vulkan/winsys/ps5'
 failures = 0
 
 GOLDEN = {
-    'radv_ps5_queue_create': '867921abaf217f6fe2cbb290cec52b83f8522e25ad211e7e234359586a78cb4c',
-    'radv_ps5_winsys_create': 'c985c8164c04ac6e11ec94b2c6d562d7751950fba96fa9f0d5c0e2cb65b8e308',
+    'radv_ps5_queue_create': '5f7ede8e08a4b46f51ce74b6c8265453507e688951c44410d29d6b8d256b7a2c',
+    'radv_ps5_winsys_create': '3051c11b6358e0ac92021e524f3da87a26f91f269b7625959fe07297596bf527',
     'radv_ps5_queue_get': '7b84115ef770dddb9cd822108f5ce886718580b998da43c3e8b36668b6833afe',
 }
 GOLDEN_FILES = {
-    'radv_ps5_winsys.h': '7f3448f7aaad1c9cf2a459f45d00fb9ebccb57d1629b0867c6a57be81934a4cf',
-    'radv_ps5_winsys_public.h': '9fb7331f20a92a1008147290ef5dde9258c6b64a6e51f64c973a45fcc1ede823',
+    'radv_ps5_winsys.h': '6e86bf1728c0201ef78bb87a8597ed3c318b4be843b6e855f206d41fb06dbb28',
+    'radv_ps5_winsys_public.h': '4d1f685791c8c42e21db0468228b548ce65236c5447d71a9bbfd339d01f2b690',
 }
 
 

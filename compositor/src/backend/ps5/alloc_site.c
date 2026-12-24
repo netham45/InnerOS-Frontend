@@ -7,6 +7,7 @@
  * Hot paths allocate nothing, take no thread-local storage (the SDK's emulated TLS allocates on first touch) and print nothing. */
 #include "alloc_site.h"
 #include "../../mmap_census.h"
+#include "../../runtime.h"
 
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -34,40 +35,48 @@ extern const char __ehdr_start;
 void *__real_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset);
 int __real_munmap(void *address, size_t size);
 
-/* The executable's heap is common/bigheap/ps5wl_heap_route.c (large blocks from direct memory, the rest from the SDK allocator); these wrappers add
- * the census on top, and the Mesa DSOs call the same ps5wl_* entry points through the dynamic exports (deps/mesa/ps5_alloc_dso_wrap.c). */
-/* Large blocks from direct memory unless PS5WL_BIGHEAP_MIB=0.  The cap is what the heap may hold at once (default 1536 MiB: the pf95b bursts held 0.85-1.0 GB of
- * blocks >= 64 KiB with 12-15 new Venus contexts, and a run with 39 devices would want ~2 GB); PS5WL_BIGHEAP_RESERVE_MIB (default 1024) is the direct memory
- * left to the GPU, the guest and the thread stacks, and is what actually bounds the heap while direct memory is short (largest free run 2.6-3.0 GB in the logs). */
-__attribute__((constructor)) static void bigheap_start(void) {
-	const char *cap = getenv("PS5WL_BIGHEAP_MIB"), *reserve = getenv("PS5WL_BIGHEAP_RESERVE_MIB");
-	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1536, reserve_mib = reserve ? strtoull(reserve, NULL, 10) : 1024;
-	if (cap_mib) ps5wl_bigheap_init(&ps5wl_bigheap_ps5_backend, cap_mib << 20, reserve_mib << 20);
+/* The executable's heap is common/bigheap/ps5wl_heap_route.c (the slab, then the page heaps: direct memory, then flexible memory; never the SDK allocator, whose
+ * pages are wired from the console's small VM domain 0); these wrappers add the census on top, and the Mesa DSOs call the same ps5wl_* entry points through the
+ * dynamic exports (deps/mesa/ps5_alloc_dso_wrap.c).
+ *
+ * The heap is runtime.h PS5WL_HOST_HEAP_MIB in all, over flexible and direct memory as one bank.  The direct heap's range covers the largest budget it can be
+ * given; its budget is 0 until the guest's donation is known, then the session holds its whole share (ps5wl_host_heap_hold): until then blocks come from flexible
+ * memory.  Flexible memory is the title's 1 GiB pool (param.json kernel.flexibleMemorySize); the flexible heap takes at most PS5WL_HOST_HEAP_FLEXIBLE_MIB of it, and
+ * what it can actually get (ps5wl_host_heap_flexible_bytes, read before the donation) is what the direct part does not have to hold.  The slab's spans may hold
+ * 640 MiB in all (the highest seen was 513): small blocks cannot take the last of it. */
+#define SLAB_CAP_MIB 640u
+
+static void *slab_span_alloc(size_t bytes) {
+	void *span = ps5wl_bigheap_alloc(ps5wl_bigheap_direct, bytes, bytes);
+	return span ? span : ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, bytes, bytes);
 }
 
-/* Blocks of up to 56 KiB from the sharded small-object heap (common/bigheap/ps5wl_slab.c) unless PS5WL_SLAB_MIB=0: the SDK allocator is one mspace behind one
- * mutex and the Venus compile rings slept on it for ~80% of their in-batch time.  The cap (default 1024 MiB, the 256 KiB spans of the large classes up to three quarters of it) is the span memory the layer may hold at once;
- * beyond it the SDK allocator serves, as it does for everything else.  The old 64 MiB default was full two minutes into a BL4 load (heap-slab: spans_live=4096,
- * fb_cap 7.4M of 9.0M allocations at t=274 s, 19.8M of 19.0M at t=395 s), and the 384 MiB one (96 MiB for the large classes) before the pf95b Fossilize replay (fb_cap 8442 at
- * 5218 s, 311,817 at 5341 s: every 2.5-56 KiB block of the 12 compile rings, 173 s of mutex wait in 17 s): from then on every such block went back to the one mutex the layer exists to avoid. */
+static void slab_span_free(void *span) {
+	if (!ps5wl_bigheap_free(ps5wl_bigheap_direct, span))
+		(void)ps5wl_bigheap_free(ps5wl_bigheap_flexible, span);
+}
+
+static const struct ps5wl_slab_spans slab_spans = { slab_span_alloc, slab_span_free };
+
+void ps5wl_heap_route_start(void) {
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &ps5wl_bigheap_ps5_direct_backend, PS5WL_BIGHEAP_MAX_RANGE, 0);
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &ps5wl_bigheap_ps5_flexible_backend, (uint64_t)PS5WL_HOST_HEAP_FLEXIBLE_MIB << 20, (uint64_t)PS5WL_HOST_HEAP_FLEXIBLE_MIB << 20);
+	(void)ps5wl_slab_init((uint64_t)SLAB_CAP_MIB << 20, &slab_spans);
+}
+
+int ps5wl_host_heap_hold(uint64_t bytes) {
+	return ps5wl_bigheap_hold(ps5wl_bigheap_direct, bytes);
+}
+
 extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
 
-/* The SDK allocator's pool is the console's flexible memory (1 GiB in all, shared with the 4K image spill, whose floor is 256 MiB, the gpud's exportable images, which keep 64 MiB free,
- * and thread stacks).  The slab cap above only bounds what the layer may hold: it reserves nothing, a span is taken when a block asks for one.  A new span is made only while the
- * flexible memory left afterwards stays at 384 MiB (the spill's 256 MiB floor and 128 MiB of margin) or more, so the layer can never be what takes the pool under the 64 MiB the images
- * keep (the pf95b replay took flexible memory 738 -> 603 MiB in 17 s through the SDK allocator alone).  A failed query leaves the layer under its cap only. */
-static uint64_t slab_flex_available(void) {
+uint64_t ps5wl_host_heap_flexible_bytes(void) {
+	struct ps5wl_bigheap_stats held;
 	size_t available = 0;
-	return sceKernelAvailableFlexibleMemorySize(&available) == 0 ? (uint64_t)available : UINT64_MAX;
-}
-
-__attribute__((constructor)) static void slab_start(void) {
-	const char *cap = getenv("PS5WL_SLAB_MIB");
-	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1024;
-	if (cap_mib) {
-		ps5wl_slab_set_headroom(slab_flex_available, (uint64_t)384 << 20);
-		ps5wl_slab_init(cap_mib << 20);
-	}
+	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &held);
+	if (sceKernelAvailableFlexibleMemorySize(&available) != 0)
+		available = 0;
+	return held.mapped_bytes + available;
 }
 
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
@@ -202,26 +211,30 @@ void ps5wl_alloc_site_report(void) {
 	}
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
-	struct ps5wl_bigheap_stats b;
-	ps5wl_bigheap_stats(&b);
+	struct ps5wl_bigheap_stats heap_stats[2];
+	ps5wl_bigheap_stats(ps5wl_bigheap_direct, &heap_stats[0]);
+	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &heap_stats[1]);
 	char line[768];
-	snprintf(line, sizeof(line),
-		"heap-big: chunks=%llu peak_chunks=%llu mapped=%llu live=%llu live_peak=%llu allocs=%llu frees=%llu maps=%llu unmaps=%llu map_failed=%llu "
-		"fb_cap=%llu fb_headroom=%llu fb_busy=%llu fb_full=%llu cap=%llu reserve=%llu",
-		(unsigned long long)b.chunks, (unsigned long long)b.chunks_peak, (unsigned long long)b.mapped_bytes, (unsigned long long)b.live_bytes,
+	for (unsigned h = 0; h < 2; h++) {
+		const struct ps5wl_bigheap_stats b = heap_stats[h];
+		snprintf(line, sizeof(line),
+		"heap-big: heap=%s units=%llu peak_units=%llu mapped=%llu live=%llu live_peak=%llu allocs=%llu frees=%llu maps=%llu unmaps=%llu map_failed=%llu unmap_failed=%llu "
+		"fb_cap=%llu fb_map=%llu fb_busy=%llu fb_full=%llu budget=%llu", h ? "flexible" : "direct",
+		(unsigned long long)b.units, (unsigned long long)b.units_peak, (unsigned long long)b.mapped_bytes, (unsigned long long)b.live_bytes,
 		(unsigned long long)b.live_peak, (unsigned long long)b.alloc_n, (unsigned long long)b.free_n, (unsigned long long)b.map_n,
-		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.fallback_cap, (unsigned long long)b.fallback_headroom,
-		(unsigned long long)b.fallback_busy, (unsigned long long)b.fallback_full, (unsigned long long)b.max_bytes, (unsigned long long)b.reserve_bytes);
-	emit(NULL, line);
+		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.unmap_failed, (unsigned long long)b.fallback_cap,
+		(unsigned long long)b.fallback_map, (unsigned long long)b.fallback_busy, (unsigned long long)b.fallback_full, (unsigned long long)b.budget_bytes);
+		emit(NULL, line);
+	}
 	struct ps5wl_slab_stats s;
 	ps5wl_slab_stats(&s);
 	snprintf(line, sizeof(line),
 		"heap-slab: allocs=%llu frees=%llu live_blocks=%llu spans_live=%llu spans_peak=%llu span_kib=%llu span_new=%llu span_released=%llu cap_mib=%llu "
-		"fb_cap=%llu steal=%llu fb_flex=%llu large_kib=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
+		"fb_cap=%llu steal=%llu large_kib=%llu fb_span=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
 		(unsigned long long)s.alloc_n, (unsigned long long)s.free_n, (unsigned long long)(s.alloc_n - s.free_n), (unsigned long long)s.span_live,
 		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
 		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap, (unsigned long long)s.steal,
-		(unsigned long long)s.fallback_flex, (unsigned long long)(s.large_bytes >> 10), (unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full,
+		(unsigned long long)(s.large_bytes >> 10), (unsigned long long)s.fallback_span, (unsigned long long)s.registry_full,
 		(unsigned long long)s.double_frees,
 		(unsigned long long)s.span_reused, (unsigned long long)(s.pool_spans * (PS5WL_SLAB_SPAN >> 10)));
 	emit(NULL, line);
@@ -299,6 +312,8 @@ void ps5wl_alloc_site_report(void) {
 	}
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
+	for (unsigned h = 0; h < 2; h++) {
+	const struct ps5wl_bigheap_stats b = heap_stats[h];
 	char site[96] = "-";
 	Dl_info info;
 	if (b.poison_site && dladdr((const void *)(uintptr_t)b.poison_site, &info) && info.dli_fname && info.dli_fbase)
@@ -307,8 +322,9 @@ void ps5wl_alloc_site_report(void) {
 	else if (b.poison_site)
 		snprintf(site, sizeof(site), "0x%llx", (unsigned long long)b.poison_site);
 	snprintf(line, sizeof(line),
-		"heap-big-uaf: quarantine_pages=%llu poison_hits=%llu first_addr=0x%llx first_val=0x%llx free_site=%s double_frees=%llu",
-		(unsigned long long)b.quarantine_pages, (unsigned long long)b.poison_hits, (unsigned long long)b.poison_addr,
+		"heap-big-uaf: heap=%s quarantine_pages=%llu poison_hits=%llu first_addr=0x%llx first_val=0x%llx free_site=%s double_frees=%llu",
+		h ? "flexible" : "direct", (unsigned long long)b.quarantine_pages, (unsigned long long)b.poison_hits, (unsigned long long)b.poison_addr,
 		(unsigned long long)b.poison_val, site, (unsigned long long)b.double_frees);
 	emit(NULL, line);
+	}
 }

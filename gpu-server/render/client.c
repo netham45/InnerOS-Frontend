@@ -189,7 +189,7 @@ static void churn_devices(const char *vtest_path, const char *render_path, unsig
         atomic_uint completed = 0;
         char name[32];
         snprintf(name, sizeof(name), "device-churn-%u", i);
-        uint32_t ctx = gpud_core_context_create(name, churn_retire, NULL, &completed, false);
+        uint32_t ctx = gpud_core_context_create(name, churn_retire, NULL, &completed);
         CHECK(ctx != 0);
         uint32_t res_id = gpud_core_new_resource_id();
         CHECK(res_id != 0);
@@ -259,7 +259,7 @@ static void sync_retire_test(const char *vtest_path, const char *render_path, un
     CHECK(ps5wl_gpud_start(&config) == 0);
     struct sync_retired state = { .lock = PTHREAD_MUTEX_INITIALIZER, .in_order = true };
     atomic_init(&state.ring0, 0);
-    uint32_t ctx = gpud_core_context_create("sync-retire", sync_retire, NULL, &state, false);
+    uint32_t ctx = gpud_core_context_create("sync-retire", sync_retire, NULL, &state);
     CHECK(ctx != 0);
     uint32_t res_id = gpud_core_new_resource_id();
     struct gpud_blob blob;

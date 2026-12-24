@@ -4,40 +4,20 @@ The ring's final metrics line does not distinguish an orderly stop from a
 protocol error. Log the actual fatal path and command, without changing
 ring head, reply or error publication, or adding work to successful dispatch.
 
---- a/src/venus/vkr_ring.c
-+++ b/src/venus/vkr_ring.c
-@@ -220,8 +220,10 @@
-        break;
-       if (vkr_cs_decoder_get_fatal(dec)) {
-          if (s) vkr_lanes_flush(s);
--         vkr_log("ring_submit_cmd: vn_dispatch_command failed");
-+         const struct vkr_context *ctx = ring->dispatch.data;
-+         virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
-+                     ctx->ctx_id, ring->id, opcode, ring_head, size);
- 
-          vkr_cs_decoder_reset(dec);
-          return false;
-       }
-@@ -400,5 +403,7 @@
-    if (lanes.queue) vkr_lanes_stop(&lanes);
-    venus_metrics_flush(&metrics, vkr_ring_now(), true);
-    if (ret < 0) {
-+      virgl_error("vkr: ring stopped fatal ctx=%u ring=%" PRIx64 " cursor=%u tail=%u",
-+                  ctx->ctx_id, ring->id, ring->buffer.cur, vkr_ring_load_tail(ring));
-       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
-       vkr_context_on_ring_fatal(ctx);
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index e416b2f..f0143ae 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -5,4 +5,6 @@
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
  
 +#include <inttypes.h>
 +
  #include "vkr_device_memory.h"
- #include "gpud_direct.h"
  #include "gpud_shm.h"
-@@ -576,9 +578,12 @@
- #endif
-    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+ 
+@@ -537,6 +539,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     if (shareable_linear)
        gpud_venus_linear_settle(alloc_info->allocationSize, mem != NULL);
     if (!mem) {
@@ -47,4 +27,27 @@ ring head, reply or error publication, or adding work to successful dispatch.
        if (local_import_info.fd >= 0)
           close(local_import_info.fd);
        if (gbm_bo)
-          vkr_gbm_bo_destroy(gbm_bo);
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 5a5430b..c685327 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -217,7 +217,9 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+          break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          if (s) vkr_lanes_flush(s);
+-         vkr_log("ring_submit_cmd: vn_dispatch_command failed");
++         const struct vkr_context *ctx = ring->dispatch.data;
++         virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
++                     ctx->ctx_id, ring->id, opcode, ring_head, size);
+ 
+          vkr_cs_decoder_reset(dec);
+          return false;
+@@ -383,6 +385,8 @@ vkr_ring_thread(void *arg)
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+    venus_metrics_flush(&metrics, vkr_ring_now(), true);
+    if (ret < 0) {
++      virgl_error("vkr: ring stopped fatal ctx=%u ring=%" PRIx64 " cursor=%u tail=%u",
++                  ctx->ctx_id, ring->id, ring->buffer.cur, vkr_ring_load_tail(ring));
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+       vkr_context_on_ring_fatal(ctx);
+    }

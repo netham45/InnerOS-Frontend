@@ -1,0 +1,185 @@
+PS5 disk cache: every cache of the process writes through one pool of four writer threads.
+
+Each disk_cache had a util_queue of four "disk$" threads of its own. The GPU server opens a RADV physical device per Venus context and Zink
+screen, two caches each (the shader cache and the built-in shaders'): 36 such threads at the pf344 game session's count, each with a
+512 KiB stack slot of the server's. Now the queue is the process's (started by the first cache, lives as long as the process, grows
+instead of making a producer wait); a cache's jobs are still the drainers of its own backlog, at most four. disk_cache_wait_for_idle and
+disk_cache_destroy wait for that cache's drainers only (backlog_idle, signalled when the last one ends), not for the whole pool.
+
+Host test: tests/disk-cache-writers.c (eight caches: four writer threads in all, 32 before; entries read back after the wait; caches
+destroyed with full backlogs write them first).
+
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 0c5b113..2e540d2 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -89,25 +89,40 @@ do {                                       \
+    _dst += _src_size;                      \
+ } while (0);
+ 
++/* One pool of writer threads for every cache of the process. Each cache had a queue of four threads of its own: the GPU server's RADV
++ * physical devices (two caches each, one per Venus context and Zink screen) ran 36 of them, each with its stack. 4 threads were chosen
++ * because just about all modern CPUs that run Mesa have *at least* 4 cores (UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY keeps them out of the way
++ * on fewer). A job is a drainer of one cache's backlog (at most four per cache); the queue grows rather than make a producer wait. It lives
++ * as long as the process. */
++static struct util_queue disk_cache_writers;
++static once_flag disk_cache_writers_once = ONCE_FLAG_INIT;
++static bool disk_cache_writers_ready;
++
++static void
++disk_cache_writers_start(void)
++{
++   disk_cache_writers_ready = util_queue_init(&disk_cache_writers, "disk$", 4, 4,
++                                              UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
++                                              UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY |
++                                              UTIL_QUEUE_INIT_RESIZE_IF_FULL, NULL);
++}
++
+ static bool
+ disk_cache_init_queue(struct disk_cache *cache)
+ {
+-   if (util_queue_is_initialized(&cache->cache_queue))
+-      return true;
+-
+-   /* 4 threads were chosen below because just about all modern CPUs currently
+-    * available that run Mesa have *at least* 4 cores. For these CPUs allowing
+-    * more threads can result in the queue being processed faster, thus
+-    * avoiding excessive memory use due to a backlog of cache entrys building
+-    * up in the queue. Since we set the UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY
+-    * flag this should have little negative impact on low core systems.
+-    *
+-    * Keep four writer slots; the nonblocking backlog schedules at most four
+-    * drainer jobs, and producers only append to its FIFO.
+-    */
+-   return util_queue_init(&cache->cache_queue, "disk$", 4, 4,
+-                          UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+-                          UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, NULL);
++   call_once(&disk_cache_writers_once, disk_cache_writers_start);
++   cache->queued = disk_cache_writers_ready;
++   return cache->queued;
++}
++
++/* Until no drainer of this cache's backlog runs (the pool's other jobs are other caches'). */
++static void
++disk_cache_wait_writers(struct disk_cache *cache)
++{
++   mtx_lock(&cache->backlog_lock);
++   while (cache->backlog_workers)
++      cnd_wait(&cache->backlog_idle, &cache->backlog_lock);
++   mtx_unlock(&cache->backlog_lock);
+ }
+ 
+ static struct disk_cache *
+@@ -134,6 +149,10 @@ disk_cache_type_create(const char *gpu_name,
+       goto fail;
+    if (mtx_init(&cache->backlog_lock, mtx_plain) != thrd_success)
+       goto fail;
++   if (cnd_init(&cache->backlog_idle) != thrd_success) {
++      mtx_destroy(&cache->backlog_lock);
++      goto fail;
++   }
+    cache->backlog_ready = true;
+    /* Assume failure. */
+    cache->path_init_failed = true;
+@@ -227,8 +246,10 @@ disk_cache_type_create(const char *gpu_name,
+    return cache;
+ 
+  fail:
+-   if (cache && cache->backlog_ready)
++   if (cache && cache->backlog_ready) {
++      cnd_destroy(&cache->backlog_idle);
+       mtx_destroy(&cache->backlog_lock);
++   }
+    ralloc_free(cache);
+    ralloc_free(local);
+ 
+@@ -351,9 +372,8 @@ disk_cache_destroy(struct disk_cache *cache)
+                 cache->stats.misses);
+    }
+ 
+-   if (cache && util_queue_is_initialized(&cache->cache_queue)) {
+-      util_queue_finish(&cache->cache_queue);
+-      util_queue_destroy(&cache->cache_queue);
++   if (cache && cache->queued) {
++      disk_cache_wait_writers(cache);
+ 
+       if (cache->foz_ro_cache)
+          disk_cache_destroy(cache->foz_ro_cache);
+@@ -366,8 +386,10 @@ disk_cache_destroy(struct disk_cache *cache)
+ 
+       disk_cache_destroy_mmap(cache);
+    }
+-   if (cache && cache->backlog_ready)
++   if (cache && cache->backlog_ready) {
++      cnd_destroy(&cache->backlog_idle);
+       mtx_destroy(&cache->backlog_lock);
++   }
+ 
+    if (cache && __atomic_load_n(&cache->write_drops, __ATOMIC_RELAXED))
+       mesa_logw("disk shader cache: failed %u writes (allocation, backlog full, queue unavailable, or I/O)",
+@@ -379,7 +401,7 @@ disk_cache_destroy(struct disk_cache *cache)
+ void
+ disk_cache_wait_for_idle(struct disk_cache *cache)
+ {
+-   util_queue_finish(&cache->cache_queue);
++   disk_cache_wait_writers(cache);
+ }
+ 
+ void
+@@ -584,7 +606,8 @@ cache_drain_backlog(void *job, void *gdata, int thread_index)
+       mtx_lock(&cache->backlog_lock);
+       struct disk_cache_put_job *dc_job = cache->backlog_head;
+       if (!dc_job) {
+-         cache->backlog_workers--;
++         if (!--cache->backlog_workers)
++            cnd_broadcast(&cache->backlog_idle);
+          mtx_unlock(&cache->backlog_lock);
+          return;
+       }
+@@ -618,7 +641,7 @@ cache_append_put_job(struct disk_cache *cache, struct disk_cache_put_job *dc_job
+    mtx_unlock(&cache->backlog_lock);
+ 
+    if (spawn)
+-      util_queue_add_job(&cache->cache_queue, cache, NULL,
++      util_queue_add_job(&disk_cache_writers, cache, NULL,
+                          cache_drain_backlog, NULL, 0);
+ }
+ 
+@@ -710,7 +733,7 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+                struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue)) {
++   if (!cache->queued) {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+       PROFILE_INC(failures);
+       return;
+@@ -737,7 +760,7 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+                       void *data, size_t size,
+                       struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue)) {
++   if (!cache->queued) {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+       PROFILE_INC(failures);
+       free(data);
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index a2745ac..5a4f018 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -64,11 +64,12 @@ struct disk_cache {
+    char *path;
+    bool path_init_failed;
+ 
+-   /* Thread queue for compressing and writing cache entries to disk */
+-   struct util_queue cache_queue;
++   /* Writes go to the process's one pool of writer threads (disk_cache.c, disk_cache_writers); false: it could not start, nothing is written */
++   bool queued;
+    unsigned write_drops; /* atomic, includes failed writes in worker threads */
+-   /* Producers append copied entries; at most four queue jobs drain this FIFO. */
++   /* Producers append copied entries; at most four pool jobs drain this FIFO. backlog_idle is signalled when the last of them ends. */
+    mtx_t backlog_lock;
++   cnd_t backlog_idle;
+    bool backlog_ready;
+    struct disk_cache_put_job *backlog_head, *backlog_tail;
+    unsigned backlog_workers;

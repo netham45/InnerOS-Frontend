@@ -6,20 +6,96 @@ option. Keep each DSO's counters independent: Zink and RADV link separate
 copies of util's disk-cache implementation. The getter never dereferences a
 cache whose owner might have been destroyed.
 
---- a/src/util/disk_cache.h
-+++ b/src/util/disk_cache.h
-@@ -80,3 +80,8 @@
- struct disk_cache;
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 2c9fa77..db2ec08 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2599,6 +2599,16 @@ radv_is_gpu_supported(const struct radeon_info *info)
+    return true;
+ }
  
 +#ifdef PS5WL_PS5_SCANOUT
-+/* hits, misses, queued puts, successful puts (including existing keys), failed puts */
-+__attribute__((visibility("hidden"))) void ps5wl_mesa_disk_cache_profile(uint64_t out[5]);
++/* In RADV's own DSO, these counters are independent of Zink's copy. */
++void radv_ps5_cache_profile(uint64_t out[5]);
++__attribute__((visibility("default"))) void
++radv_ps5_cache_profile(uint64_t out[5])
++{
++   ps5wl_mesa_disk_cache_profile(out);
++}
 +#endif
 +
- #ifdef HAVE_DLADDR
+ static VkResult
+ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
+                                 struct radv_physical_device **pdev_out)
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index 75e83c1..c1a48b0 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -11,6 +11,7 @@
+ 		ps5wl_radv_direct_free_total;
+ 		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
++		radv_ps5_cache_profile;
+ 	local:
+ 		*;
+ };
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 55ccee1..260d79c 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3326,6 +3326,20 @@ zink_get_disk_shader_cache(struct pipe_screen *_screen)
+    return screen->disk_cache;
+ }
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* The process may have many contexts and screens. Cache counters aggregate
++ * in libgallium; features describe the last successfully initialized screen. */
++static unsigned ps5wl_zink_screen_features;
++void zink_ps5_cache_profile(uint64_t out[6]);
++
++__attribute__((visibility("default"))) void
++zink_ps5_cache_profile(uint64_t out[6])
++{
++   ps5wl_mesa_disk_cache_profile(out);
++   out[5] = __atomic_load_n(&ps5wl_zink_screen_features, __ATOMIC_RELAXED);
++}
++#endif
++
+ VkSemaphore
+ zink_create_semaphore(struct zink_screen *screen)
+ {
+@@ -3891,6 +3905,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    screen->frame_marker_emitted = zink_screen_debug_marker_begin(screen, "frame");
+    simple_mtx_unlock(screen->queue_lock);
+ 
++#ifdef PS5WL_PS5_SCANOUT
++   __atomic_store_n(&ps5wl_zink_screen_features,
++                    (screen->disk_cache ? 1u : 0u) |
++                    (screen->optimal_keys ? 2u : 0u) |
++                    (screen->info.have_EXT_graphics_pipeline_library ? 4u : 0u) |
++                    (screen->info.have_EXT_shader_object ? 8u : 0u),
++                    __ATOMIC_RELAXED);
++#endif
+    return screen;
+ 
+ fail:
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index c010fa4..26db1f3 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -83,6 +83,7 @@
+ 		mmap;
+ 		ps5wl_zink_submit_trace*;
+ 		ps5wl_zink_api_timeline*;
++		zink_ps5_cache_profile;
+ 	local:
+ 		*;
+ };
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index e47b61e..ed9af46 100644
 --- a/src/util/disk_cache.c
 +++ b/src/util/disk_cache.c
-@@ -51,4 +51,22 @@
+@@ -51,6 +51,24 @@
  #include "disk_cache.h"
  #include "disk_cache_os.h"
  
@@ -42,7 +118,11 @@ cache whose owner might have been destroyed.
 +#endif
 +
  /* The cache version should be bumped whenever a change is made to the
-@@ -468,7 +486,15 @@
+  * structure of cache entries or the index. This will give any 3rd party
+  * applications reading the cache entries a chance to adjust to the changes.
+@@ -466,11 +484,19 @@ cache_put(void *job, void *gdata, int thread_index)
+    if (dc_job->cache->blob_put_cb) {
+       blob_put_compressed(dc_job->cache, dc_job->key, dc_job->data, dc_job->size);
     } else if (dc_job->cache->type == DISK_CACHE_SINGLE_FILE) {
 -      if (!disk_cache_write_item_to_disk_foz(dc_job))
 +      if (!disk_cache_write_item_to_disk_foz(dc_job)) {
@@ -60,20 +140,25 @@ cache whose owner might have been destroyed.
 +         PROFILE_INC(writes);
 +      }
     } else if (dc_job->cache->type == DISK_CACHE_MULTI_FILE) {
-@@ -514,4 +540,5 @@
+       filename = disk_cache_get_cache_filename(dc_job->cache, dc_job->key);
+       if (filename == NULL)
+@@ -507,6 +533,7 @@ cache_reserve_put_bytes(struct disk_cache *cache, size_t size)
     if (size > DISK_CACHE_QUEUED_BYTES_MAX - cache->backlog_bytes) {
        mtx_unlock(&cache->backlog_lock);
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
 +      PROFILE_INC(failures);
        return false;
-@@ -627,5 +653,6 @@
+    }
+    cache->backlog_bytes += size;
+@@ -654,6 +681,7 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
  {
     if (!util_queue_is_initialized(&cache->cache_queue)) {
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
 +      PROFILE_INC(failures);
        return;
     }
-@@ -635,8 +663,10 @@
+ 
+@@ -665,9 +693,11 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
  
     if (dc_job) {
        cache_append_put_job(cache, dc_job);
@@ -84,13 +169,16 @@ cache whose owner might have been destroyed.
 +      PROFILE_INC(failures);
     }
  }
-@@ -649,4 +678,5 @@
+ 
+@@ -678,6 +708,7 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
+ {
     if (!util_queue_is_initialized(&cache->cache_queue)) {
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
 +      PROFILE_INC(failures);
        free(data);
        return;
-@@ -656,8 +687,10 @@
+    }
+@@ -692,9 +723,11 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
  
     if (dc_job) {
        cache_append_put_job(cache, dc_job);
@@ -101,7 +189,8 @@ cache whose owner might have been destroyed.
 +      PROFILE_INC(failures);
        free(data);
     }
-@@ -688,4 +720,9 @@
+ }
+@@ -724,6 +757,11 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
        }
     }
  
@@ -111,71 +200,21 @@ cache whose owner might have been destroyed.
 +      PROFILE_INC(misses);
 +
     if (unlikely(cache->stats.enabled)) {
---- a/src/gallium/drivers/zink/zink_screen.c
-+++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -3327,5 +3327,19 @@
-    return screen->disk_cache;
- }
+       if (buf)
+          p_atomic_inc(&cache->stats.hits);
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b7..3e47a84 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -79,6 +79,11 @@ struct cache_item_metadata {
+ 
+ struct disk_cache;
  
 +#ifdef PS5WL_PS5_SCANOUT
-+/* The process may have many contexts and screens. Cache counters aggregate
-+ * in libgallium; features describe the last successfully initialized screen. */
-+static unsigned ps5wl_zink_screen_features;
-+void zink_ps5_cache_profile(uint64_t out[6]);
-+
-+__attribute__((visibility("default"))) void
-+zink_ps5_cache_profile(uint64_t out[6])
-+{
-+   ps5wl_mesa_disk_cache_profile(out);
-+   out[5] = __atomic_load_n(&ps5wl_zink_screen_features, __ATOMIC_RELAXED);
-+}
++/* hits, misses, queued puts, successful puts (including existing keys), failed puts */
++__attribute__((visibility("hidden"))) void ps5wl_mesa_disk_cache_profile(uint64_t out[5]);
 +#endif
 +
- VkSemaphore
- zink_create_semaphore(struct zink_screen *screen)
-@@ -3889,3 +3902,11 @@
-    simple_mtx_unlock(screen->queue_lock);
- 
-+#ifdef PS5WL_PS5_SCANOUT
-+   __atomic_store_n(&ps5wl_zink_screen_features,
-+                    (screen->disk_cache ? 1u : 0u) |
-+                    (screen->optimal_keys ? 2u : 0u) |
-+                    (screen->info.have_EXT_graphics_pipeline_library ? 4u : 0u) |
-+                    (screen->info.have_EXT_shader_object ? 8u : 0u),
-+                    __ATOMIC_RELAXED);
-+#endif
-    return screen;
---- a/src/amd/vulkan/radv_physical_device.c
-+++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2600,5 +2600,15 @@
-    return true;
- }
- 
-+#ifdef PS5WL_PS5_SCANOUT
-+/* In RADV's own DSO, these counters are independent of Zink's copy. */
-+void radv_ps5_cache_profile(uint64_t out[5]);
-+__attribute__((visibility("default"))) void
-+radv_ps5_cache_profile(uint64_t out[5])
-+{
-+   ps5wl_mesa_disk_cache_profile(out);
-+}
-+#endif
-+
- static VkResult
- radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
---- a/src/gallium/targets/dri/dri.sym.in
-+++ b/src/gallium/targets/dri/dri.sym.in
-@@ -83,4 +83,5 @@
- 		mmap;
- 		ps5wl_zink_submit_trace*;
- 		ps5wl_zink_api_timeline*;
-+		zink_ps5_cache_profile;
- 	local:
---- a/src/amd/vulkan/vulkan_ps5.sym
-+++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -18,4 +18,5 @@
- 		ps5wl_radv_shared_map_retain;
- 		ps5wl_radv_shared_map_release;
- 		ps5wl_radv_shared_map_charge;
-+		radv_ps5_cache_profile;
- 	local:
+ #ifdef HAVE_DLADDR
+ static inline bool
+ disk_cache_get_function_timestamp(void *ptr, uint32_t* timestamp)

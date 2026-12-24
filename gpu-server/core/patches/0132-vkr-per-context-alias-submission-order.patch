@@ -4,36 +4,12 @@ submissions until synchronous glFlush submits the read. The read never waits
 for the producer's ring: a ring prefix can hold waits on guest control-queue
 work, so waiting for it is unbounded and can be cyclic.
 
---- a/src/venus/vkr_context.h
-+++ b/src/venus/vkr_context.h
-@@ -57,5 +57,11 @@ struct vkr_context {
- 
-    mtx_t ring_mutex;
-    struct list_head rings;
-+#ifdef PS5WL_PS5
-+   mtx_t alias_mutex; /* native submit versus GL read admission, this context only */
-+   atomic_uint alias_readers;
-+   atomic_uint alias_waiters; /* a GL reader is waiting: new native submits yield to it */
-+   atomic_uint alias_refs; /* GL readers pin the ring list during teardown */
-+#endif
- 
-    struct {
-@@ -129,4 +135,12 @@ vkr_context_submit_fence(struct vkr_context *ctx,
-                          uint64_t fence_id);
- 
-+#ifdef PS5WL_PS5
-+uint64_t vkr_alias_now_ns(void);
-+void vkr_alias_wait_log(struct vkr_context *ctx, uint64_t start, uint64_t *next_log);
-+int vkr_alias_lock(struct vkr_context *ctx, mtx_t *mutex, uint64_t start, uint64_t *next_log);
-+int vkr_context_alias_writer_enter(struct vkr_context *ctx);
-+void vkr_context_alias_writer_leave(struct vkr_context *ctx);
-+#endif
-+
- bool
- vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index c729786..c84b0dd 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -30,3 +30,8 @@
+@@ -30,6 +30,11 @@
+ #include "vkr_render_pass.h"
  #include "vkr_ring.h"
  #include "vkr_transport.h"
 +#ifdef PS5WL_PS5
@@ -42,7 +18,9 @@ work, so waiting for it is unbounded and can be cyclic.
 +#include "ps5log.h"
 +#endif
  
-@@ -185,5 +189,97 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+ void
+ vkr_context_add_instance(struct vkr_context *ctx,
+@@ -156,6 +161,98 @@ vkr_context_submit_fence(struct vkr_context *ctx,
     return ok;
  }
  
@@ -140,7 +118,10 @@ work, so waiting for it is unbounded and can be cyclic.
 +
  bool
  vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
-@@ -667,2 +732,16 @@ vkr_context_destroy(struct vkr_context *ctx)
+ {
+@@ -623,6 +720,20 @@ vkr_context_ring_monitor_fini(struct vkr_context *ctx)
+ void
+ vkr_context_destroy(struct vkr_context *ctx)
  {
 +#ifdef PS5WL_PS5
 +   /* Keep mapped ring controls alive if GL fails to finish its handoff.
@@ -157,7 +138,9 @@ work, so waiting for it is unbounded and can be cyclic.
 +   mtx_destroy(&ctx->alias_mutex);
 +#endif
     /* TODO Move the entire teardown process to a separate thread so that the main thread
-@@ -774,4 +853,14 @@ vkr_context_create(uint32_t ctx_id,
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+@@ -731,6 +842,16 @@ vkr_context_create(uint32_t ctx_id,
     if (mtx_init(&ctx->ring_mutex, mtx_plain) != thrd_success)
        goto err_ctx_ring_mutex;
  
@@ -172,24 +155,45 @@ work, so waiting for it is unbounded and can be cyclic.
 +#endif
 +
     atomic_init(&ctx->cs_fatal_error, false);
---- a/src/venus/vkr_renderer.h
-+++ b/src/venus/vkr_renderer.h
-@@ -35,5 +35,12 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs);
- void
- vkr_renderer_fini(void);
+    ctx->lane_mode = venus_lane_mode(ctx_id);
+    if (ctx->lane_mode) {
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 869ab11..0944854 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -56,6 +56,12 @@ struct vkr_context {
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
++#ifdef PS5WL_PS5
++   mtx_t alias_mutex; /* native submit versus GL read admission, this context only */
++   atomic_uint alias_readers;
++   atomic_uint alias_waiters; /* a GL reader is waiting: new native submits yield to it */
++   atomic_uint alias_refs; /* GL readers pin the ring list during teardown */
++#endif
+ 
+    struct {
+       mtx_t mutex;
+@@ -127,6 +133,14 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+                          uint32_t ring_idx,
+                          uint64_t fence_id);
  
 +#ifdef PS5WL_PS5
-+struct vkr_context;
-+/* On success out is pinned until alias_end. No GPU-completion or ring waits. */
-+int vkr_renderer_alias_begin(uint32_t ctx_id, struct vkr_context **out);
-+void vkr_renderer_alias_end(struct vkr_context *ctx);
++uint64_t vkr_alias_now_ns(void);
++void vkr_alias_wait_log(struct vkr_context *ctx, uint64_t start, uint64_t *next_log);
++int vkr_alias_lock(struct vkr_context *ctx, mtx_t *mutex, uint64_t start, uint64_t *next_log);
++int vkr_context_alias_writer_enter(struct vkr_context *ctx);
++void vkr_context_alias_writer_leave(struct vkr_context *ctx);
 +#endif
 +
  bool
- vkr_renderer_create_context(uint32_t ctx_id,
+ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
+ 
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index 4dec32c..e4d9ab3 100644
 --- a/src/venus/vkr_renderer.c
 +++ b/src/venus/vkr_renderer.c
-@@ -17,4 +17,8 @@
+@@ -17,6 +17,10 @@
  #include "venus_hw.h"
  
  #include "vkr_context.h"
@@ -197,8 +201,10 @@ work, so waiting for it is unbounded and can be cyclic.
 +#include <errno.h>
 +#include <time.h>
 +#endif
- #include "gpud_direct.h"
-@@ -175,5 +180,61 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
+ #include "vkr_pf.h"
+ 
+ struct vkr_renderer_state {
+@@ -174,6 +178,62 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
     return ctx;
  }
  
@@ -260,3 +266,22 @@ work, so waiting for it is unbounded and can be cyclic.
 +
  bool
  vkr_renderer_create_context(uint32_t ctx_id,
+                             uint32_t ctx_flags,
+diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
+index be3ae04..87548db 100644
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -35,6 +35,13 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs);
+ void
+ vkr_renderer_fini(void);
+ 
++#ifdef PS5WL_PS5
++struct vkr_context;
++/* On success out is pinned until alias_end. No GPU-completion or ring waits. */
++int vkr_renderer_alias_begin(uint32_t ctx_id, struct vkr_context **out);
++void vkr_renderer_alias_end(struct vkr_context *ctx);
++#endif
++
+ bool
+ vkr_renderer_create_context(uint32_t ctx_id,
+                             uint32_t ctx_flags,

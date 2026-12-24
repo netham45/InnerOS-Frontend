@@ -12,7 +12,7 @@ frontend holds the graphics ring, and the system UI starves until its watchdog r
 0094 backs the granules of FREED buffers with one shared dummy block. The device-memory region hands out whole 2 MiB granules, so a live buffer
 owns the bytes behind it up to the end of its last granule and nothing else is ever placed there: that slack is now backed by the same dummy block,
 one mapping of its first bytes (GPU and CPU read/write, so a stale write lands harmlessly) over [end of buffer, end of granule), made when the placement
-has succeeded (radv_ps5_memory_alloc_bo, alloc_replayable, the scattered path, radv_ps5_shm_place; the balloon, window and sparse placements get none).
+has succeeded (radv_ps5_memory_alloc_bo, alloc_replayable, the scattered path, radv_ps5_shm_place; the window and sparse placements get none).
 
 radv_ps5_dummy_slack.h is the ledger (one byte per granule: the slack in 16 KiB units) and is the whole truth about what is mapped: radv_ps5_slack_drop
 unmaps the tail and gives the counter back, and runs first in radv_ps5_va_release (before 0094 backfills the whole granule over the freed buffer) and
@@ -24,7 +24,10 @@ The counters are separate from 0094 live= so both stay exact: radv_ps5_dummy_sla
 "stall dummy slack maps= live=KiB drops= failures=" (live is the bytes of slack backed now, maps - drops the granules holding one).
 Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page model of the region, 20000 random placements and releases with failing maps).
 ---
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h b/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h
+new file mode 100644
+index 0000000..099bbc3
+--- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h
 @@ -0,0 +1,96 @@
 +/* SPDX-License-Identifier: MIT */
@@ -123,9 +126,11 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
 +}
 +
 +#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 5b70597..8133c75 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -16,6 +16,7 @@
+@@ -15,6 +15,7 @@
  #include <pthread_np.h>
  #endif
  #include "radv_ps5_direct_ranges.h"
@@ -133,7 +138,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  
  #include <assert.h>
  #include <dlfcn.h>
-@@ -167,6 +168,9 @@
+@@ -166,6 +167,9 @@ static void radv_ps5_dummy_clear(uint32_t first, uint32_t count);
  static bool radv_ps5_dummy_prepare(uint32_t first, uint32_t count);
  static void radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapped);
  static void radv_ps5_va_release(uint32_t first, uint32_t count);
@@ -143,7 +148,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  
  #if defined(__PROSPERO__)
  /* The ordinary BO bitmap also owns the PRT/ordinary overlap; taking a
-@@ -419,6 +423,7 @@
+@@ -351,6 +355,7 @@ radv_ps5_shm_place(int fd, uint64_t bytes, uint64_t alignment, struct radv_ps5_m
        .shared = true,
        .shm_fd = fd,
     };
@@ -151,7 +156,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
     return true;
  }
  
-@@ -1042,6 +1047,14 @@
+@@ -662,6 +667,14 @@ static int64_t radv_ps5_dummy_physical = -1;
  static simple_mtx_t radv_ps5_dummy_lock = SIMPLE_MTX_INITIALIZER;
  /* Backings made, bytes backed now, and backings that failed (the range stayed unmapped). */
  static uint64_t radv_ps5_dummy_maps, radv_ps5_dummy_live, radv_ps5_dummy_failures;
@@ -166,7 +171,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  
  void
  radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
-@@ -1051,6 +1064,15 @@
+@@ -671,6 +684,15 @@ radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
     *failures = p_atomic_read(&radv_ps5_dummy_failures);
  }
  
@@ -182,7 +187,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  static bool
  radv_ps5_dummy_in_region(uint32_t first, uint32_t count)
  {
-@@ -1165,6 +1187,8 @@
+@@ -785,6 +807,8 @@ radv_ps5_dummy_prepare(uint32_t first, uint32_t count)
  {
     if (!radv_ps5_dummy_in_region(first, count))
        return false;
@@ -191,7 +196,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
     uint32_t backed = 0;
     for (uint32_t i = first; i < first + count; i++)
        backed += radv_ps5_dummy_test(i);
-@@ -1193,10 +1217,58 @@
+@@ -813,10 +837,58 @@ radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapp
  static void
  radv_ps5_va_release(uint32_t first, uint32_t count)
  {
@@ -250,7 +255,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  /* Only tried when the normal physical allocation failed. The 2 MiB
   * granule determines VA placement, not the minimum useful BO size. */
  static bool
-@@ -1227,6 +1299,7 @@
+@@ -847,6 +919,7 @@ radv_ps5_memory_alloc_scattered(uint64_t bytes, uint64_t alignment, uint64_t poo
           memcpy(owned, pieces, count * sizeof(*owned));
           *out = (struct radv_ps5_memory){.cpu = va, .bytes = bytes, .physical = -1,
                                         .pieces = owned, .piece_count = count, .granule = granule, .granules = granules};
@@ -258,7 +263,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
           return true;
        }
     }
-@@ -1338,6 +1411,7 @@
+@@ -957,6 +1030,7 @@ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool
        .granule = granule,
        .granules = granules,
     };
@@ -266,7 +271,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
     return true;
  }
  
-@@ -1478,6 +1552,7 @@
+@@ -1097,6 +1171,7 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
        .granule = granule,
        .granules = granules,
     };
@@ -274,7 +279,7 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
     return true;
  }
  
-@@ -2008,6 +2083,20 @@
+@@ -1621,6 +1696,20 @@ radv_ps5_va_release(uint32_t first, uint32_t count)
     radv_ps5_granules_give(&radv_ps5_region, first, count);
  }
  
@@ -295,9 +300,11 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  void
  radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
  {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index f736cda..8504353 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -84,6 +84,8 @@
+@@ -76,6 +76,8 @@ bool radv_ps5_platform_init(void);
  void radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns);
  /* The freed device-memory VA backed by the shared dummy block (radv_ps5_platform.c): backings made, bytes backed now, backings that failed. */
  void radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures);
@@ -306,9 +313,11 @@ Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page
  
  /* Why this thread's last radv_ps5_memory_alloc failed, or "" (console only). */
  const char *radv_ps5_memory_error(void);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index ee2552c..536c9ea 100644
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -204,6 +204,10 @@
+@@ -203,6 +203,10 @@ radv_ps5_stall_dump_submission(struct radv_ps5_queue *queue, uint64_t oldest_seq
        radv_ps5_dummy_stats(&dummy_maps, &dummy_bytes, &dummy_failures);
        radv_ps5_stall_emit(&env, "radv/ps5: stall dummy maps=%" PRIu64 " live=%" PRIu64 "MiB failures=%" PRIu64, dummy_maps, dummy_bytes >> 20,
                            dummy_failures);

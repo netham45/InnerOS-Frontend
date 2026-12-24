@@ -6,8 +6,6 @@
 #include <stdatomic.h>
 #include <string.h>
 
-void *__real_memalign(size_t alignment, size_t size);
-void __real_free(void *ptr);
 
 #define HDR ((size_t)64)
 #define NSHARD 32u
@@ -51,9 +49,10 @@ static const uint32_t class_size[NCLASS] = {
 };
 _Static_assert(sizeof(class_size) / sizeof(class_size[0]) == NCLASS, "class table");
 
-static atomic_bool enabled;
+static atomic_bool enabled, claimed;
 static atomic_ullong max_span_bytes, span_bytes, large_bytes;
-/* Empty spans are kept, not handed back: the SDK allocator (and on Linux glibc) serves a 256 KiB or 16 KiB aligned block with a VM call (mmap / brk, trim, munmap) and the
+static const struct ps5wl_slab_spans *span_source;   /* set before `enabled` */
+/* Empty spans are kept, not handed back: giving a span back and taking a new one costs the span source's lock and, when a page heap unit goes, a VM call, and the
  * next compile phase faults every page of it in again.  A compile of one pipeline creates and empties ~500 spans; on kvmhost's model the large classes' 256 KiB spans alone were
  * 44 mmap + 44 munmap and 3,000 minor faults per pipeline (9x glibc's own 350).  The pool keeps up to 32 MiB of 16 KiB spans and 64 MiB of 256 KiB spans, counted in the cap. */
 #define POOL_MAX_SMALL 2048u
@@ -62,11 +61,7 @@ static atomic_uint pool_lock;
 static struct span *pool_head[2];
 static unsigned pool_n[2];
 static atomic_ullong span_reused_n, span_pooled_n;
-static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_sdk, registry_full_n, steal_n;
-/* The memory the SDK allocator hands out comes from the console's flexible pool (1 GiB in all, shared with the 4K image spill, the gpud image reservations that keep 64 MiB free,
- * thread stacks): a new span asks it first.  Set once at start-up; a span is not made while the pool would be left below `flex_floor`. */
-static _Atomic(uint64_t (*)(void)) flex_available;
-static atomic_ullong flex_floor, fallback_flex;
+static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_span, registry_full_n, steal_n;
 
 static inline void relax(void)
 {
@@ -277,7 +272,7 @@ static struct span *span_new(unsigned shard, unsigned cls)
 				atomic_fetch_add_explicit(&span_reused_n, 1, memory_order_relaxed);
 				return sp;
 			}
-			__real_free(sp);   /* the registry is full: this span is gone, its bytes are not held any more */
+			span_source->free(sp);   /* the registry is full: this span is gone, its bytes are not held any more */
 			atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 			if (order)
 				atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
@@ -298,29 +293,19 @@ static struct span *span_new(unsigned shard, unsigned cls)
 		atomic_fetch_add_explicit(&fallback_cap, 1, memory_order_relaxed);
 		return NULL;
 	}
-	{
-		uint64_t (*const avail)(void) = atomic_load_explicit(&flex_available, memory_order_relaxed);
-		if (avail && avail() < atomic_load_explicit(&flex_floor, memory_order_relaxed) + bytes) {
-			atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
-			if (order)
-				atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-			atomic_fetch_add_explicit(&fallback_flex, 1, memory_order_relaxed);
-			return NULL;
-		}
-	}
-	struct span *sp = __real_memalign((size_t)bytes, (size_t)bytes);
+	struct span *sp = span_source->alloc((size_t)bytes);
 	if (!sp || ((uintptr_t)sp & (bytes - 1))) {
 		if (sp)
-			__real_free(sp);
+			span_source->free(sp);
 		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 		if (order)
 			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-		atomic_fetch_add_explicit(&fallback_sdk, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&fallback_span, 1, memory_order_relaxed);
 		return NULL;
 	}
 	span_init(sp, shard, cls, order, bytes);
 	if (!reg_insert_span((uintptr_t)sp, order)) {
-		__real_free(sp);
+		span_source->free(sp);
 		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 		if (order)
 			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
@@ -359,26 +344,23 @@ static void span_release(struct span *sp)
 			return;
 		}
 	}
-	__real_free(sp);
+	span_source->free(sp);
 	atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 	if (order)
 		atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
 	atomic_fetch_add_explicit(&span_released_n, 1, memory_order_relaxed);
 }
 
-void ps5wl_slab_set_headroom(uint64_t (*available)(void), uint64_t floor_bytes)
+bool ps5wl_slab_init(uint64_t max_bytes, const struct ps5wl_slab_spans *spans)
 {
-	atomic_store_explicit(&flex_floor, floor_bytes, memory_order_relaxed);
-	atomic_store_explicit(&flex_available, available, memory_order_release);
-}
-
-bool ps5wl_slab_init(uint64_t max_bytes)
-{
-	if (!max_bytes)
+	if (!max_bytes || !spans || !spans->alloc || !spans->free)
 		return false;
 	bool expected = false;
-	if (atomic_compare_exchange_strong(&enabled, &expected, true))
+	if (atomic_compare_exchange_strong(&claimed, &expected, true)) {
+		span_source = spans;
 		atomic_store_explicit(&max_span_bytes, max_bytes, memory_order_relaxed);
+		atomic_store_explicit(&enabled, true, memory_order_release);
+	}
 	return true;
 }
 
@@ -398,9 +380,9 @@ static inline void *span_take(struct shard *sh, struct span *sp)
 	return obj;
 }
 
-/* No span of the class may be made (the byte cap, the SDK refused): a free slot in another shard's span of the class is as good as one in our own.  The shard that owns the
- * span serves the block and takes the free of it, so a block taken here is freed like any other.  Without this a (class, shard) that holds no span goes to the SDK allocator's
- * one mutex block by block while other shards' spans of the class have room. */
+/* No span of the class may be made (the byte cap, the span source refused): a free slot in another shard's span of the class is as good as one in our own.  The shard that
+ * owns the span serves the block and takes the free of it, so a block taken here is freed like any other.  Without this a (class, shard) that holds no span would be refused
+ * block by block while other shards' spans of the class have room. */
 static void *span_steal(unsigned si, unsigned cls)
 {
 	const unsigned n = cls >= NSMALL ? LARGE_SHARDS : NSHARD;
@@ -421,7 +403,7 @@ static void *span_steal(unsigned si, unsigned cls)
 
 void *ps5wl_slab_alloc(size_t size)
 {
-	if (size > PS5WL_SLAB_MAX || !atomic_load_explicit(&enabled, memory_order_relaxed))
+	if (size > PS5WL_SLAB_MAX || !atomic_load_explicit(&enabled, memory_order_acquire))
 		return NULL;
 	const unsigned cls = class_of(size);
 	const unsigned si = cls >= NSMALL ? shard_of() / (NSHARD / LARGE_SHARDS) : shard_of();   /* large classes: shards 0..3 only */
@@ -435,7 +417,7 @@ void *ps5wl_slab_alloc(size_t size)
 			return obj;
 		}
 		unlock(&sh->lock);
-		sp = span_new(si, cls);   /* the one SDK call, outside the shard's lock */
+		sp = span_new(si, cls);   /* the one span source call, outside the shard's lock */
 		if (!sp)
 			return span_steal(si, cls);
 		lock(&sh->lock);
@@ -446,7 +428,7 @@ void *ps5wl_slab_alloc(size_t size)
 
 static struct span *span_of(const void *ptr)
 {
-	if (!atomic_load_explicit(&enabled, memory_order_relaxed) || !ptr)
+	if (!atomic_load_explicit(&enabled, memory_order_acquire) || !ptr)
 		return NULL;
 	const uintptr_t page = (uintptr_t)ptr & ~(uintptr_t)(PS5WL_SLAB_SPAN - 1);
 	const uintptr_t e = reg_find(page);
@@ -472,7 +454,7 @@ size_t ps5wl_slab_usable(const void *ptr)
 
 /* A block of `size` bytes at an address that is a multiple of `alignment` (a power of two up to 4 KiB): a block of size + alignment, the address rounded up inside it.  free,
  * realloc and usable_size find the block from the span's geometry, so the interior address frees like any other.  NULL when the request does not fit the classes (the caller
- * asks the next allocator).  Without this every aligned allocation (Mesa's 64-byte aligned ones among them) went to the SDK allocator's one mutex. */
+ * asks the page heaps). */
 void *ps5wl_slab_alloc_aligned(size_t size, size_t alignment)
 {
 	if (alignment <= PS5WL_SLAB_ALIGN)
@@ -536,9 +518,8 @@ void ps5wl_slab_stats(struct ps5wl_slab_stats *out)
 	out->double_frees = atomic_load(&double_frees);
 	out->fallback_cap = atomic_load(&fallback_cap);
 	out->steal = atomic_load(&steal_n);
-	out->fallback_flex = atomic_load(&fallback_flex);
 	out->large_bytes = atomic_load(&large_bytes);
-	out->fallback_sdk = atomic_load(&fallback_sdk);
+	out->fallback_span = atomic_load(&fallback_span);
 	out->registry_full = atomic_load(&registry_full_n);
 }
 

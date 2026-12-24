@@ -10,9 +10,12 @@ Sample one in 64 lane drains in PF windows to expose the deferred native
 worker/publication span, which was invisible in ring dispatch timings.
 
 
+diff --git a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+index d4b99b0..2f351e4 100644
 --- a/src/venus/vkr_descriptor_set.c
 +++ b/src/venus/vkr_descriptor_set.c
-@@ -266,9 +266,10 @@ try_allocate(struct vn_dispatch_context *dispatch, struct vkr_device *dev,
+@@ -268,10 +268,11 @@ try_allocate(struct vn_dispatch_context *dispatch, struct vkr_device *dev,
+                      variable->pNext || variable->descriptorSetCount > LANE_DESCRIPTOR_ARRAY ||
                       (variable->descriptorSetCount && !variable->pDescriptorCounts))))
        return false;
 -   struct allocate_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, true,
@@ -24,10 +27,11 @@ worker/publication span, which was invisible in ring dispatch timings.
     job->ctx = dispatch->data;
     job->pool = pool;
     job->call = dev->proc_table.AllocateDescriptorSets;
-
+diff --git a/src/venus/vkr_lanes.c b/src/venus/vkr_lanes.c
+index 407708c..d296306 100644
 --- a/src/venus/vkr_lanes.c
 +++ b/src/venus/vkr_lanes.c
-@@ -33,6 +33,15 @@ vkr_lanes_start(struct vkr_lane_ring *s, struct vkr_ring *ring)
+@@ -33,8 +33,17 @@ vkr_lanes_start(struct vkr_lane_ring *s, struct vkr_ring *ring)
  static void
  drain(struct vkr_lane_ring *s)
  {
@@ -43,3 +47,5 @@ worker/publication span, which was invisible in ring dispatch timings.
 +   VKR_PF_END(VIRGL_LANE_DRAIN, pf_start, s->ctx->ctx_id, s->ring->id, 64);
 +#endif
  }
+ 
+ void

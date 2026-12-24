@@ -1,28 +1,33 @@
+diff --git a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+index cb3673d..e007bf4 100644
 --- a/src/vrend/vrend_winsys_egl.c
 +++ b/src/vrend/vrend_winsys_egl.c
-@@ -102,5 +102,6 @@ struct virgl_egl {
+@@ -102,6 +102,7 @@ struct virgl_egl {
  #endif
     EGLDisplay egl_display;
     EGLConfig egl_conf;
 +   EGLenum api;
     EGLContext egl_ctx;
     uint32_t extension_bits;
-@@ -418,6 +419,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfaceless, bool gles)
-       api = EGL_OPENGL_API;
+    EGLSyncKHR signaled_fence;
+@@ -419,6 +420,7 @@ struct virgl_egl *virgl_egl_init(EGLNativeDisplayType display_id, bool surfacele
     success = eglBindAPI(api);
     if (!success)
        goto fail;
 +   egl->api = api;
  
     success = eglChooseConfig(egl->egl_display, conf_att, &egl->egl_conf,
-@@ -591,5 +593,6 @@ struct virgl_egl *virgl_egl_init_external(EGLDisplay egl_display)
+                              1, &num_configs);
+@@ -591,6 +593,7 @@ struct virgl_egl *virgl_egl_init_external(EGLDisplay egl_display)
        return NULL;
  
     egl->egl_display = egl_display;
 +   egl->api = eglQueryAPI();
  
     extensions = eglQueryString(NULL, EGL_EXTENSIONS);
-@@ -627,4 +630,10 @@ virgl_renderer_gl_context virgl_egl_create_context(struct virgl_egl *egl, struct virgl_gl_ctx_param *vparams)
+    if (!virgl_egl_add_extensions(egl, extensions))
+@@ -626,6 +629,12 @@ virgl_renderer_gl_context virgl_egl_create_context(struct virgl_egl *egl, struct
+ {
     EGLContext egl_ctx;
  
 +   /* eglBindAPI is per-thread: gpud's client workers do not inherit it. */
@@ -33,3 +38,4 @@
 +
     EGLint ctx_att[] = {
        EGL_CONTEXT_CLIENT_VERSION, vparams->major_ver,
+       EGL_CONTEXT_MINOR_VERSION_KHR, vparams->minor_ver,

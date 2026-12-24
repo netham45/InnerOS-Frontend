@@ -22,7 +22,7 @@ static void striped_config_write(const char *path, unsigned parts) {
 		assert(fprintf(fp, "%s/data/inneros/disks/bazzite/root/set-0/part-%u.img",
 			i ? "|" : "", i) > 0);
 	assert(ftell(fp) > (parts == 30 ? 1088 : 4160));
-	assert(fputs(":stripe1\nram.donate_mib=4096\n", fp) >= 0);
+	assert(fputs(":stripe1\nresult.path=/data/r.json\n", fp) >= 0);
 	assert(fclose(fp) == 0);
 }
 
@@ -32,14 +32,24 @@ int main(void) {
 	unsetenv("PS5WL_LOG_WAIT_MS");
 	char error[256];
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
-	assert(ps5wl_runtime.donate_mib == 5120 && ps5wl_runtime.boot_slack_mib == 192);
-	assert(ps5wl_runtime.adaptive && ps5wl_runtime.vram_mib == 4096 && ps5wl_radv_vram_mib() == 6144);
-	/* Guest RAM follows the VRAM setting: the console's 11712 MiB pool, 2 GiB of VRAM and the host reserve leave 8 GiB, never under 2. */
-	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 2048) == 8);
-	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 7680) == 3);
-	assert(ps5wl_guest_ram_gib(UINT64_C(12280922112), 8192) == 2);
-	assert(ps5wl_guest_ram_gib(0, 2048) == 2);
-	assert(ps5wl_runtime.derive_ram && !ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
+	/* The heap is PS5WL_HOST_HEAP_MIB in all; flexible memory gives what it can (in 2 MiB units, at most 768 MiB) and direct memory holds the rest. */
+	const uint64_t mib = UINT64_C(1) << 20;
+	assert(PS5WL_HOST_HEAP_MIB == 1024 && PS5WL_HOST_FIXED_MIB == 112 + 112 + 64);
+	assert(ps5wl_heap_direct_mib(768 * mib) == 256 && ps5wl_heap_direct_mib(769 * mib) == 256 && ps5wl_heap_direct_mib(768 * mib - 1) == 258);
+	assert(PS5WL_HOST_HEAP_FLEXIBLE_MIB == 768 && ps5wl_heap_direct_mib(0) == 1024 && ps5wl_heap_direct_mib(1024 * mib) == 256 && ps5wl_heap_direct_mib(4096 * mib) == 256);
+	/* The donation is what is free less the host's share, in 2 MiB units, and no more than the largest free run: with flexible memory giving 768 MiB the console's
+	 * free 11712 MiB pool gives 11168 MiB, with no direct part 11424 MiB; a pool that cannot leave the host its share gives 0. */
+	const uint64_t host = (uint64_t)(PS5WL_HOST_FIXED_MIB + 256) << 20;
+	assert(ps5wl_donation_mib(11712 * mib, 11712 * mib, 256) == 11168 && ps5wl_donation_mib(11712 * mib, 11712 * mib, 0) == 11424);
+	assert(ps5wl_donation_mib(host + 2049 * mib, 8192 * mib, 256) == 2048 && ps5wl_donation_mib(host + 2048 * mib - 1, 8192 * mib, 256) == 2046);
+	assert(ps5wl_donation_mib(11712 * mib, 7681 * mib, 256) == 7680);   /* the run is the limit, in 2 MiB units */
+	assert(ps5wl_donation_mib(host, 8192 * mib, 256) == 0 && ps5wl_donation_mib(0, 0, 0) == 0);
+	/* The heap holds what is free beyond the compositor and the slack, never less than its direct part, in whole 2 MiB units. */
+	assert(ps5wl_host_heap_bytes(400 * mib, 256) == 256 * mib);
+	assert(ps5wl_host_heap_bytes(1500 * mib, 256) == (1500 - 112 - 64) * mib);
+	assert(ps5wl_host_heap_bytes(1500 * mib + 3 * mib, 256) == (1500 - 112 - 64 + 2) * mib);
+	assert(ps5wl_host_heap_bytes(0, 256) == 256 * mib && ps5wl_host_heap_bytes(0, 0) == 0);
+	assert(!ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
 
 	char file[] = "/tmp/ps5wl-session-XXXXXX";
 	int fd = mkstemp(file);
@@ -49,8 +59,6 @@ int main(void) {
 		"ram.donate_mib = 3072\nram.boot_slack_mib = 128\nram.adaptive=0\n"
 		"vram.mib=3073\nsock.dir=/data/inneros/run/sock\nresult.path=/data/inneros/run/result.json");
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
-	assert(ps5wl_runtime.donate_mib == 3072 && ps5wl_runtime.boot_slack_mib == 128 && !ps5wl_runtime.adaptive);
-	assert(ps5wl_runtime.vram_mib == 3073 && ps5wl_radv_vram_mib() == 4610);
 	assert(strcmp(ps5wl_runtime.socket_dir, "/data/inneros/run/sock") == 0);
 	assert(strcmp(ps5wl_runtime.result_path, "/data/inneros/run/result.json") == 0);
 
@@ -65,21 +73,24 @@ int main(void) {
 	unsetenv("PS5WL_RUNTIME_DIR");
 
 	const char *bad[] = {
-		"ram.donate_mib=3000\n", "ram.donate_mib=1024\n", "ram.boot_slack_mib=3\n",
-		"ram.adaptive=2\n", "vram.mib=0\n", "vram.mib=9999999999999999999\n",
-		"sock.dir=relative\n", "result.path=relative\n", "vram.mib\n",
+		"sock.dir=relative\n", "result.path=relative\n", "sock.dir\n",
 	};
 	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
 		config_write(file, bad[i]);
 		assert(ps5wl_runtime_load(error, sizeof(error)) == -EINVAL);
-		assert(ps5wl_runtime.donate_mib == 3072);
+		assert(strcmp(ps5wl_runtime.result_path, "/data/inneros/run/result.json") == 0);
 	}
+	/* Configs written before the split was removed still load: their memory keys are ignored. */
+	config_write(file, "ram.donate_mib=3000\nram.boot_slack_mib=3\nram.adaptive=2\nram.derive=1\nvram.mib=0\nresult.path=/data/old.json\n");
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && strcmp(ps5wl_runtime.result_path, "/data/old.json") == 0);
 	/* The 240 GiB install uses 30 paths: on PS5 PATH_MAX+64 is only 1088.
 	 * Larger sets must also work when their line exceeds Linux's 4160. */
 	striped_config_write(file, 30);
-	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_runtime.donate_mib == 4096);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && strcmp(ps5wl_runtime.result_path, "/data/r.json") == 0);
+	config_write(file, "\n");
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && !ps5wl_runtime.result_path[0]);
 	striped_config_write(file, 90);
-	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_runtime.donate_mib == 4096);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && strcmp(ps5wl_runtime.result_path, "/data/r.json") == 0);
 	config_write(file, "sock.dir=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
 	assert(ps5wl_runtime_load(error, sizeof(error)) == -ENAMETOOLONG);
 	assert(unlink(file) == 0);
