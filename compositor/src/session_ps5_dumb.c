@@ -23,6 +23,10 @@
 #define GUEST_PROT_CPU_GPU_RW 0x33
 #define GUEST_MAP_FIXED 0x10
 #define GUEST_PAGE 0x4000u
+/* Where the search for a guest range starts: above everything else the process places (the system's default window below 0x800000000 with RADV's 32-bit
+ * window in it, the PRT aperture at 0x1000000000 and RADV's device-memory region up to here), and far below 2^47, the end of what the GPU reaches.  The
+ * default window has no hole for gpud's arena, and guest ranges there would take the addresses RADV's 32-bit buffers need. */
+#define GUEST_VA_START UINT64_C(0x8000000000)
 
 extern int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
 extern int32_t sceKernelMapDirectMemory(void **address, size_t length, int prot, int flags,
@@ -41,12 +45,24 @@ static bool page_aligned(uint64_t value) { return !(value & (GUEST_PAGE - 1)); }
 static int guest_reserve(void *opaque, uint64_t bytes, uint64_t alignment, void **va)
 {
     (void)opaque;
-    void *at = NULL;
+    void *at = (void *)(uintptr_t)GUEST_VA_START;
     if (!bytes || !page_aligned(bytes) || alignment < GUEST_PAGE || (alignment & (alignment - 1)))
         return -EINVAL;
-    if (sceKernelReserveVirtualRange(&at, (size_t)bytes, 0, (size_t)alignment) != 0 || !at ||
-        ((uintptr_t)at & (alignment - 1)))
+    int32_t rc = sceKernelReserveVirtualRange(&at, (size_t)bytes, 0, (size_t)alignment);
+    if (rc) {
+        const int32_t high = rc;
+        at = NULL;               /* anywhere */
+        rc = sceKernelReserveVirtualRange(&at, (size_t)bytes, 0, (size_t)alignment);
+        wlr_log(WLR_ERROR, "guest pages: no address range of %llu bytes from %#llx rc=%#x, anywhere rc=%#x",
+                (unsigned long long)bytes, (unsigned long long)GUEST_VA_START, (unsigned)high, (unsigned)rc);
+        if (rc) return -ENOMEM;
+    }
+    if (!at || ((uintptr_t)at & (alignment - 1))) {
+        wlr_log(WLR_ERROR, "guest pages: range of %llu bytes reserved at %p, not aligned to %#llx", (unsigned long long)bytes, at,
+                (unsigned long long)alignment);
+        if (at) (void)sceKernelMunmap(at, (size_t)bytes);
         return -ENOMEM;
+    }
     *va = at;
     return 0;
 }

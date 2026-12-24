@@ -7709,6 +7709,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             r[0] = (uint32_t)gpud_guest_pool_give(c->runs_args[0], c->runs_rx.runs, c->runs_rx.total);
             gpud_guest_runs_reset(&c->runs_rx);
         }
+#ifdef PS5WL_PS5
+        /* The guest's GPU driver does not start without its first chunks, and the core tells it only "out of memory". */
+        if (r[0]) ps5log("gpud pool chunk refused index=%u errno=%u", n ? p[0] : 0, r[0]);
+#endif
         return reply(c, cmd, r, 1);
     case VCMD_POOL_TAKE:
         if (n != 1) return false;

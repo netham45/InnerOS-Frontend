@@ -25,7 +25,10 @@
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "dumb adapter failed at line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 
 #define MIB ((size_t)1 << 20)
-static int dmem_fd, map_calls, fail_map_at, fail_unmap, fail_reserve_fixed, enable_calls, munmap_calls, room_calls, no_room;
+static int dmem_fd, map_calls, fail_map_at, fail_unmap, fail_reserve_fixed, enable_calls, munmap_calls, room_calls, no_room, no_high;
+#define LOW_END ((uintptr_t)0x800000000)          /* the system's default window ends here; above it a range needs an address */
+#define RADV_END ((uintptr_t)0x8000000000)        /* the PRT aperture and RADV's device-memory region lie below this */
+#define LOW_HOLE ((size_t)12 << 30)               /* the largest hole of the default window on the console */
 static struct ps5wl_gpud_guest_ops ops;
 
 void _wlr_log(enum wlr_log_importance importance, const char *fmt, ...) { (void)importance; (void)fmt; }
@@ -53,8 +56,9 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, s
         return mmap(*address, length, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == *address ? 0 : -1;
     }
     if (flags) return -1;
+    if (*address ? no_high || (uintptr_t)*address < LOW_END : length > LOW_HOLE) return -1;
     size_t over = length + alignment;
-    char *p = mmap(NULL, over, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    char *p = mmap(*address, over, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return -1;
     char *a = (char *)(((uintptr_t)p + alignment - 1) & ~(uintptr_t)(alignment - 1));
     if (a > p) munmap(p, (size_t)(a - p));
@@ -162,6 +166,15 @@ int main(void)
     /* An aligned reservation: 2 MiB ranges line up with the donated 2 MiB blocks. */
     void *wide = NULL;
     CHECK(ops.reserve(NULL, 4 * MIB, 2 * MIB, &wide) == 0 && !((uintptr_t)wide & (2 * MIB - 1)));
+    /* gpud's arena finds a range although the default window has no hole for it, outside what RADV places itself. */
+    void *arena = NULL;
+    CHECK(ops.reserve(NULL, (uint64_t)16 << 30, 64 * MIB, &arena) == 0 && (uintptr_t)arena >= RADV_END && !((uintptr_t)arena & (64 * MIB - 1)));
+    CHECK(ops.unmap(NULL, arena, (uint64_t)16 << 30, false) == 0);
+    /* No range above: one in the default window serves as long as it fits there. */
+    no_high = 1;
+    CHECK(ops.reserve(NULL, (uint64_t)8 << 30, 64 * MIB, &arena) == 0 && ops.unmap(NULL, arena, (uint64_t)8 << 30, false) == 0);
+    CHECK(ops.reserve(NULL, (uint64_t)16 << 30, 64 * MIB, &arena) == -ENOMEM);
+    no_high = 0;
     puts("PS5 guest-page mapping backend: back-to-back SDK views across extents, no copy, kept reservations, refusals PASS");
     return 0;
 }

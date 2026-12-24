@@ -556,7 +556,7 @@ bool gpud_guest_changing(void)
  * Any chunk index may be given while free and taken back while empty; allocations never span a missing chunk.  The arena wants the chunks
  * that hold allocations plus ARENA_SLACK empty ones, and, after an allocation failed for want of a free run, enough more for that request
  * until one succeeds. */
-#define ARENA_CHUNKS 256u                                        /* 16 GiB of VA: more than the console has */
+#define ARENA_CHUNKS 128u                                        /* 8 GiB of VA: all the GPU memory a guest on the console can have */
 #define ARENA_GRANULE (UINT64_C(64) << 10)
 #define CHUNK_GRANULES (unsigned)(GPUD_GUEST_CHUNK / ARENA_GRANULE)
 #define ARENA_WORDS (ARENA_CHUNKS * CHUNK_GRANULES / 64u)
