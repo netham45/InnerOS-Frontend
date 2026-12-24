@@ -962,6 +962,9 @@ static struct virgl_parked_storage *virgl_parked;
 #ifdef PS5WL_GPUD_SCANOUT_REG
 #define PS5WL_SCANOUT_DESC_WORDS 23u
 #define PS5WL_SCANOUT_MAX 4096u
+/* Descriptor word 22 of an image on guest storage that is not one physical extent: words 0..3 are gpud's mapping of it (address, bytes),
+ * not a physical range (Mesa patch 0205, compositor zc_desc.h). */
+#define PS5WL_SCANOUT_STORAGE_WINDOW 8u
 #ifdef PS5WL_PS5
 struct ps5wl_mesa_scanout_export {
     uint32_t words[PS5WL_SCANOUT_DESC_WORDS];
@@ -1002,6 +1005,8 @@ struct ps5wl_scanout_export {
     struct gpud_guest_map *blob_guest; /* a guest-page Venus blob: blob_va is its mapping, held */
     size_t blob_bytes;
     size_t dumb_bytes;
+    void *storage_va;       /* the image's guest storage, exported by address: mapped while mesa_ticket is held */
+    size_t storage_bytes;
 };
 struct ps5wl_gpud_scanout_ticket {
     struct ps5wl_scanout_export *image;
@@ -1231,14 +1236,15 @@ static uint32_t scanout_retire_aliases(struct client *c, uint32_t id, uint64_t s
     return status;
 }
 
-/* The window of a dumb scanout (gpud mapped the guest pages; the compositor
- * shares the process). NULL for a 3D image. */
+/* The window of a dumb scanout, a blob or a 3D image on scattered guest
+ * storage (gpud mapped the guest pages; the compositor shares the process).
+ * NULL for a 3D image exported by its physical extent. */
 const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes)
 {
-    if (!ticket || (!ticket->image->dumb && !ticket->image->blob)) return NULL;
-    if (bytes) *bytes = ticket->image->blob ?
-        ticket->image->blob_bytes : ticket->image->dumb_bytes;
-    return ticket->image->blob ? ticket->image->blob_va : ticket->image->dumb_va;
+    if (!ticket) return NULL;
+    const struct ps5wl_scanout_export *image = ticket->image;
+    if (bytes) *bytes = image->blob ? image->blob_bytes : image->dumb ? image->dumb_bytes : image->storage_bytes;
+    return image->blob ? image->blob_va : image->dumb ? image->dumb_va : image->storage_va;
 }
 
 #ifdef PS5WL_GPUD_INPLACE_TEST
@@ -5811,6 +5817,11 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                 status = ENOTSUP;
             } else if (!payload.words[0] && !payload.words[1]) {
                 status = EPROTO;
+            } else if (payload.words[22] == PS5WL_SCANOUT_STORAGE_WINDOW &&
+                       (!res->storage ||
+                        ((uint64_t)payload.words[1] << 32 | payload.words[0]) != (uintptr_t)gpud_guest_map_va(res->storage) ||
+                        ((uint64_t)payload.words[3] << 32 | payload.words[2]) != gpud_guest_map_bytes(res->storage))) {
+                status = EPROTO;
             } else if ((payload.words[11] != VK_FORMAT_R8G8B8A8_UNORM &&
                         payload.words[11] != VK_FORMAT_B8G8R8A8_UNORM) ||
                        payload.words[5] != res->width ||
@@ -5821,7 +5832,8 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                        !(payload.words[12] & VK_IMAGE_USAGE_SAMPLED_BIT) ||
                        !(payload.words[13] & VK_IMAGE_CREATE_ALIAS_BIT) ||
                        payload.words[14] != VK_IMAGE_TILING_OPTIMAL ||
-                       payload.words[17] != 1 || payload.words[22] != 1) {
+                       payload.words[17] != 1 ||
+                       (payload.words[22] != 1 && payload.words[22] != PS5WL_SCANOUT_STORAGE_WINDOW)) {
                 status = EPROTO;
             } else {
                 image = calloc(1, sizeof(*image));
@@ -5834,6 +5846,10 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                     image->mesa_ticket = payload.ticket;
                     image->core_ref = true;
                     memcpy(image->desc, payload.words, sizeof(image->desc));
+                    if (payload.words[22] == PS5WL_SCANOUT_STORAGE_WINDOW) {
+                        image->storage_va = gpud_guest_map_va(res->storage);
+                        image->storage_bytes = (size_t)gpud_guest_map_bytes(res->storage);
+                    }
                     pthread_mutex_lock(&scanout_lock);
                     if (scanout_count == PS5WL_SCANOUT_MAX ||
                         scanout_generation == UINT64_MAX >> 16 ||

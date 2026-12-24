@@ -28,7 +28,7 @@ enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image,
 		return PS5_PATH_SIZE;
 	if ((uintptr_t)image->data % PS5_VO_ALIGNMENT)
 		return PS5_PATH_ALIGNMENT;
-	if (image->bytes < buffer_bytes)
+	if (image->scattered || image->bytes < buffer_bytes)
 		return PS5_PATH_EXTENT;
 	return PS5_PATH_DIRECT;
 }

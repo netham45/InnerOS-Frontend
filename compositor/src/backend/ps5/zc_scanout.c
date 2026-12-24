@@ -143,6 +143,7 @@ struct ps5_zc_buffer {
     uint64_t handle;
     bool dumb; /* host.data is gpud's window over guest RAM: gpud owns its mapping */
     bool blob; /* gpud-pinned Venus SHM window, sampled as a linear Vulkan image */
+    bool storage; /* a tiled image on scattered guest pages: host.data is gpud's mapping of them */
     uint32_t result_seq; /* the commit the backend last answered a scanout test for, and its answer (ps5_scanout_path) */
     unsigned result;
 };
@@ -213,7 +214,7 @@ static void zc_buffer_destroy(struct wlr_buffer *base) {
     struct ps5_zc_buffer *buffer = zc_buffer_from(base);
     wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
     const struct zc_release_job local = { buffer->ticket, buffer->host.data, buffer->host.size, buffer->handle,
-        buffer->host.data && !buffer->dumb && !buffer->blob };
+        buffer->host.data && !buffer->dumb && !buffer->blob && !buffer->storage };
     free(buffer);
     struct zc_release_job *job = zc_release_svc ? malloc(sizeof(*job)) : NULL;
     if (job) {
@@ -237,6 +238,7 @@ bool ps5_zc_buffer_scanout(struct wlr_buffer *base, struct ps5_scanout_image *ou
         .width = (uint32_t)base->width, .height = (uint32_t)base->height,
         .format = buffer->host.format == DRM_FORMAT_XBGR8888 ? PS5_VO_RGBA8 : PS5_VO_BGRA8,
         .linear = buffer->dumb || buffer->blob || buffer->host.vk_tiling != VK_IMAGE_TILING_OPTIMAL,
+        .scattered = buffer->storage,
     };
     return true;
 }
@@ -332,7 +334,19 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
         wlr_buffer_init(&buffer->base, &zc_buffer_impl, width, height);
         return &buffer->base;
     }
-    unsigned bad = ps5_zc_desc_check(desc, width, height);
+    uint64_t extent = words64(desc + DESC_EXTENT);
+    void *mapped = NULL;
+    unsigned bad;
+    if (ps5_zc_desc_is_storage(desc)) {
+        size_t window_bytes = 0;
+        mapped = (void *)ps5wl_gpud_scanout_window(buffer->ticket, &window_bytes);
+        bad = ps5_zc_desc_check_storage(desc, width, height);
+        if (!bad && ((uintptr_t)mapped != (uintptr_t)words64(desc + DESC_PHYS) || window_bytes != (size_t)extent))
+            bad = 20;
+        buffer->storage = true;
+    } else {
+        bad = ps5_zc_desc_check(desc, width, height);
+    }
     if (bad) {
         ps5log("zero-copy descriptor refused handle=%llu reason=%u", (unsigned long long)handle, bad);
         *error = EINVAL;
@@ -340,20 +354,20 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
         free(buffer);
         return NULL;
     }
-    uint64_t physical = words64(desc + DESC_PHYS);
-    uint64_t extent = words64(desc + DESC_EXTENT);
-    uint32_t alignment = desc[DESC_ALIGNMENT];
-    void *mapped = NULL;
-    PCOMP_START(pf_map);
-    /* VideoOut is given this address itself (direct scanout): map it as its own buffers are, where the memory allows it. */
-    rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0, (intptr_t)physical,
-        physical % PS5_VO_ALIGNMENT == 0 && alignment < PS5_VO_ALIGNMENT ? PS5_VO_ALIGNMENT : alignment);
-    PCOMP_END(COMP_ZC_MAP, pf_map, handle, extent, (uint32_t)(rc ? rc : !mapped ? ENOMEM : 0));
-    if (rc || !mapped) {
-        *error = rc ? EIO : ENOMEM;
-        ps5wl_gpud_scanout_release(buffer->ticket);
-        free(buffer);
-        return NULL;
+    if (!buffer->storage) {
+        const uint64_t physical = words64(desc + DESC_PHYS);
+        const uint32_t alignment = desc[DESC_ALIGNMENT];
+        PCOMP_START(pf_map);
+        /* VideoOut is given this address itself (direct scanout): map it as its own buffers are, where the memory allows it. */
+        rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0, (intptr_t)physical,
+            physical % PS5_VO_ALIGNMENT == 0 && alignment < PS5_VO_ALIGNMENT ? PS5_VO_ALIGNMENT : alignment);
+        PCOMP_END(COMP_ZC_MAP, pf_map, handle, extent, (uint32_t)(rc ? rc : !mapped ? ENOMEM : 0));
+        if (rc || !mapped) {
+            *error = rc ? EIO : ENOMEM;
+            ps5wl_gpud_scanout_release(buffer->ticket);
+            free(buffer);
+            return NULL;
+        }
     }
     /* vrend keeps guest B8G8R8A8/X8 resources as GL_RGBA8, so the Zink image
      * is R8G8B8A8; wlroots' XBGR8888/XRGB8888 are the opaque (alpha ONE)

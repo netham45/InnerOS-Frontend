@@ -950,6 +950,7 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
   `ps5wl_radv_memory_direct` reports such memory when it is one physical extent (a screen buffer the guest gave one piece), so its image can be scanned out.
+  A screen buffer in several pieces is exported by the address of the server's mapping instead, and the compositor composites it (0205).
 - **Sparse binds (0140)** map the direct memory behind a buffer that has none of its own, one map per physically continuous run, and the aperture records
   which buffer each bound range maps: freeing a buffer (the deferred reap, imported buffers' too) puts every range still bound to it back to
   the null PRT PTE, as amdgpu drops a freed BO's mappings.

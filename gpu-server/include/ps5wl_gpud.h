@@ -110,7 +110,8 @@ struct ps5wl_gpud_guest_ops {
     int (*room)(void *opaque, uint64_t bytes);
 };
 int ps5wl_gpud_guest_enable(const struct ps5wl_gpud_guest_ops *ops, void *opaque);
-/* Base of a dumb scanout ticket's mapped window (and its bytes); NULL for 3D. */
+/* Base of the ticket's mapped window (and its bytes): a dumb scanout, a Venus blob, or a 3D image on scattered guest storage.  NULL for a
+ * 3D image exported by its physical extent. */
 struct ps5wl_gpud_scanout_ticket;
 const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes);
 #endif

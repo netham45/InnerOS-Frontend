@@ -79,6 +79,9 @@ static void test_qualify(void) {
 	image.data = (void *)(uintptr_t)(4 * PS5_VO_ALIGNMENT + 0x10000);        /* 64 KiB aligned only */
 	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_ALIGNMENT);
 	image.data = (void *)(uintptr_t)PS5_VO_ALIGNMENT;
+	image.scattered = true;
+	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_EXTENT);
+	image.scattered = false;
 	image.bytes = 33423360;                                                  /* the image alone, not a whole scanout */
 	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_EXTENT);
 	assert(ps5_vo_pixel_format(PS5_VO_RGBA8) == 0x8000000022000000ULL);

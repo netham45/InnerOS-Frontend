@@ -1,0 +1,72 @@
+ps5/zink: a scanout image on guest storage in pieces is exported by its address
+
+The interop export (0014) names an image by its physical extent, and refused one whose guest storage (0198) is more than one physical piece.
+The guest gives one piece only to buffers of at least the display's size, and only while its memory has one: a smaller mode's screen buffers
+never had an extent, so every SET_SCANOUT of that mode failed (a black screen until KWin's 15 s "keep these settings" timeout went back),
+and after the switch back one of the three 4K buffers stayed refused.
+
+Such an image is now exported with descriptor word 22 = 8: words 0..3 are the address and size of the GPU server's mapping of the storage.
+The compositor runs in the same process and imports that mapping as host memory, as it does a dumb scanout's window. The ticket's object
+reference keeps the image's own import, and with it the mapping, alive. An image that is one extent is exported as before (word 22 = 1):
+only that one may go to VideoOut.
+
+Host test: tests/zink-guest-storage.c part 7.
+
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1822,6 +1822,10 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+       obj->ps5_scanout = true;
+       obj->ps5_format = ici.format;
+       obj->ps5_tiling = ici.tiling;
++      if (alloc_info->guest_storage) {
++         obj->ps5_guest_va = (void *)alloc_info->user_mem;
++         obj->ps5_guest_bytes = alloc_info->guest_storage_bytes;
++      }
+    }
+ #endif
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+@@ -3824,13 +3828,20 @@ zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
+    uint64_t phys = 0, extent = 0;
+    const int direct = obj->ps5_scanout && ps5_radv_memory_direct && obj->bo ?
+       ps5_radv_memory_direct(zink_bo_get_mem(obj->bo), &phys, &extent) : -1;
++   /* Guest storage in several physical pieces has no extent to alias, but the GPU server mapped it in this process, and an import of that
++    * mapping reads the same tiles: name its address instead. The object reference keeps it mapped, as it keeps an extent allocated. */
++   const bool window = direct != 0 && obj->ps5_guest_va;
++   if (window) {
++      phys = (uint64_t)(uintptr_t)obj->ps5_guest_va;
++      extent = obj->ps5_guest_bytes;
++   }
+    /* One bit per rejected condition. A refusal is still answered with the
+     * payload size and no ticket: the Mesa log never reaches the console's
+     * collector, gpud logs these words instead. */
+    uint32_t why = 0;
+    why |= (pres->target != PIPE_TEXTURE_2D) << 0;
+    why |= (!obj->ps5_scanout) << 1;
+-   why |= (direct != 0 || !phys || !extent) << 2;
++   why |= ((direct != 0 && !window) || !phys || !extent) << 2;
+    why |= (obj->offset != 0) << 3;
+    why |= (obj->ps5_format != VK_FORMAT_R8G8B8A8_UNORM &&
+            obj->ps5_format != VK_FORMAT_B8G8R8A8_UNORM) << 4;
+@@ -3880,7 +3891,8 @@ zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
+       pres->width0, pres->height0, pres->depth0,
+       pres->last_level + 1, pres->array_size, VK_SAMPLE_COUNT_1_BIT,
+       obj->ps5_format, (uint32_t)obj->vkusage, (uint32_t)obj->vkflags,
+-      obj->ps5_tiling, 0xffffffffu, 0x00ffffffu /* DRM_FORMAT_MOD_INVALID */, 1, 0, 0, 0, 0, 1,
++      obj->ps5_tiling, 0xffffffffu, 0x00ffffffu /* DRM_FORMAT_MOD_INVALID */, 1, 0, 0, 0, 0,
++      window ? 8u : 1u, /* words 0..3: the mapping's address and bytes, or the physical address and extent */
+    };
+    struct ps5wl_mesa_scanout_export *out = data;
+    memcpy(out->words, words, sizeof(words));
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1278,6 +1278,8 @@ struct zink_resource_object {
+    bool ps5_scanout;
+    VkFormat ps5_format;
+    VkImageTiling ps5_tiling;
++   void *ps5_guest_va; /* the GPU server's mapping of the guest storage behind the image, ps5_guest_bytes long; NULL: Zink's own memory */
++   uint64_t ps5_guest_bytes;
+    uint32_t ps5_why; /* creation-time reasons an image is not pool backed */
+    uint32_t ps5_seen_format, ps5_seen_usage, ps5_seen_flags;
+ #endif

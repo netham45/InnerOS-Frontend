@@ -33,7 +33,7 @@ enum ps5_scanout_path {
 	PS5_PATH_LINEAR,          /* composited: linear image (dumb or Venus blob); VideoOut's buffers are tiled */
 	PS5_PATH_SIZE,            /* composited: not the display mode's size */
 	PS5_PATH_ALIGNMENT,       /* composited: address not aligned for VideoOut */
-	PS5_PATH_EXTENT,          /* composited: smaller than a VideoOut buffer of this mode */
+	PS5_PATH_EXTENT,          /* composited: not one physical extent, or smaller than a VideoOut buffer of this mode */
 	PS5_PATH_REGISTERING,     /* composited: first sight, its VideoOut registration is in progress */
 	PS5_PATH_REGISTER_FAILED, /* composited: VideoOut refused to register it */
 	PS5_PATH_NO_SLOT,         /* composited: every VideoOut slot holds another live image */
@@ -54,6 +54,7 @@ struct ps5_scanout_image {
 	uint32_t width, height;
 	enum ps5_vo_format format;
 	bool linear;
+	bool scattered;          /* guest pages that are not one physical extent */
 };
 /* PS5_PATH_DIRECT when VideoOut can display the image in a mode of this size whose buffers are buffer_bytes. */
 enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height, size_t buffer_bytes);

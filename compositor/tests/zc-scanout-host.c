@@ -508,6 +508,27 @@ int main(void) {
 	assert(ps5_zc_desc_check_blob(bad_blob, W, H) == 0);
 	bad_blob[PS5_ZC_PLANE0_OFFSET] = WINDOW;
 	assert(ps5_zc_desc_check_blob(bad_blob, W, H) != 0);
+	/* The second is a tiled image on scattered guest pages, sampled where gpud mapped them (sceKernelMapDirectMemory fails here: it must
+	 * not be mapped by a physical address). */
+	const size_t storage_bytes = (WINDOW + 0x1fffff) & ~(size_t)0x1fffff;
+	assert(posix_memalign(&table[1].window, 0x10000, storage_bytes) == 0);
+	memset(table[1].window, 0x40, storage_bytes);
+	table[1].bytes = storage_bytes;
+	d[1][PS5_ZC_PHYS] = (uint32_t)(uintptr_t)table[1].window;
+	d[1][PS5_ZC_PHYS + 1] = (uint32_t)((uint64_t)(uintptr_t)table[1].window >> 32);
+	d[1][PS5_ZC_EXTENT] = (uint32_t)storage_bytes;
+	d[1][PS5_ZC_ALIGNMENT] = 0x10000;
+	d[1][PS5_ZC_TILING] = VK_IMAGE_TILING_OPTIMAL;
+	d[1][PS5_ZC_FLAGS] = VK_IMAGE_CREATE_ALIAS_BIT;
+	d[1][PS5_ZC_PLANE0_STRIDE] = 0;
+	d[1][PS5_ZC_IMAGE_FLAGS] = PS5_ZC_IMAGE_STORAGE_WINDOW;
+	memcpy(table[1].desc, d[1], sizeof(d[1]));
+	assert(ps5_zc_desc_check_storage(d[1], W, H) == 0);
+	assert(ps5_zc_desc_check(d[1], W, H) != 0);                              /* never taken for a physical extent */
+	uint32_t bad_storage[PS5_ZC_DESC_WORDS];
+	memcpy(bad_storage, d[1], sizeof(bad_storage));
+	bad_storage[PS5_ZC_PHYS] += 0x4000;                                     /* not aligned for the tiling */
+	assert(ps5_zc_desc_check_storage(bad_storage, W, H) != 0);
 
 	/* 1. three live images, no failure, every one imported once. */
 	for (unsigned i = 0; i < 3; i++) img[i] = create_image(h[i], d[i]);

@@ -1280,7 +1280,13 @@ compositor samples it as the opaque XBGR8888/XRGB8888 view.
 `0x10B [global resource id]` resolves the virgl resource's *existing* GL
 texture through Mesa GL interop (never a fresh image, transfer or staging
 buffer) and answers `[status, 25, handle lo, handle hi, 23 descriptor words]`.
-Export refuses images that were not created with the pool slice, non-2D,
+Words 0..3 are the physical address and extent (word 22 = 1). An image on guest
+storage in several physical pieces (every screen buffer of a mode smaller than
+the display's, and a larger one when guest memory has no free piece of its size)
+has none: they are then the address and bytes of gpud's mapping of the storage
+(word 22 = 8, Mesa 0205), which the compositor imports as host memory and
+composites, never giving it to VideoOut. Export refuses images that were not
+created under the hint, non-2D,
 mipped/layered/multisampled, non-optimal, non-sampled images; a failure answers
 `[positive errno, 0]` and there is no alternate PS5 presentation path.
 `0x10C [handle lo, hi]` drops the core reference; socket loss drops its

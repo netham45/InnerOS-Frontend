@@ -23,18 +23,12 @@ static inline uint64_t ps5_zc_words64(const uint32_t *words) {
     return (uint64_t)words[0] | ((uint64_t)words[1] << 32);
 }
 
-/* 0 when the descriptor describes a sampled, optimal-tiled, aliasable
- * single-plane RGBA8/BGRA8 image of exactly width x height in 16 KiB-granular
- * direct memory; otherwise a reason code (1-based, for logs). */
-static inline unsigned ps5_zc_desc_check(const uint32_t *desc, uint32_t width, uint32_t height) {
-    const uint64_t physical = ps5_zc_words64(desc + PS5_ZC_PHYS);
-    const uint64_t extent = ps5_zc_words64(desc + PS5_ZC_EXTENT);
+/* The image rules both 3D kinds share: sampled, optimal-tiled, aliasable,
+ * single-plane RGBA8/BGRA8 of exactly width x height. */
+static inline unsigned ps5_zc_desc_check_tiled(const uint32_t *desc, uint32_t width, uint32_t height) {
     const uint32_t alignment = desc[PS5_ZC_ALIGNMENT];
-    if (physical > INT64_MAX || extent > INT64_MAX || extent > SIZE_MAX || !extent ||
-            physical > (uint64_t)INT64_MAX - extent) return 1;
     if (desc[PS5_ZC_WIDTH] != width || desc[PS5_ZC_HEIGHT] != height) return 2;
     if (alignment < 0x4000 || alignment > 0x200000 || (alignment & (alignment - 1))) return 3;
-    if ((physical & 0x3fff) || (extent & 0x3fff)) return 4;
     if (desc[PS5_ZC_FORMAT] != VK_FORMAT_R8G8B8A8_UNORM &&
             desc[PS5_ZC_FORMAT] != VK_FORMAT_B8G8R8A8_UNORM) return 5;
     if (desc[PS5_ZC_TILING] != VK_IMAGE_TILING_OPTIMAL) return 6;
@@ -42,9 +36,37 @@ static inline unsigned ps5_zc_desc_check(const uint32_t *desc, uint32_t width, u
     if (!(desc[PS5_ZC_FLAGS] & VK_IMAGE_CREATE_ALIAS_BIT)) return 8;
     if (desc[PS5_ZC_PLANES] != 1) return 9;
     if (ps5_zc_words64(desc + PS5_ZC_MODIFIER) != PS5_ZC_MOD_INVALID) return 10;
-    if (!(desc[PS5_ZC_IMAGE_FLAGS] & 1u)) return 11;
     if (desc[PS5_ZC_DEPTH] != 1 || desc[PS5_ZC_MIPS] != 1 || desc[PS5_ZC_LAYERS] != 1 ||
             desc[PS5_ZC_SAMPLES] != VK_SAMPLE_COUNT_1_BIT) return 12;
+    return 0;
+}
+
+/* 0 when the descriptor describes such an image in one 16 KiB-granular extent
+ * of direct memory; otherwise a reason code (1-based, for logs). */
+static inline unsigned ps5_zc_desc_check(const uint32_t *desc, uint32_t width, uint32_t height) {
+    const uint64_t physical = ps5_zc_words64(desc + PS5_ZC_PHYS);
+    const uint64_t extent = ps5_zc_words64(desc + PS5_ZC_EXTENT);
+    if (physical > INT64_MAX || extent > INT64_MAX || extent > SIZE_MAX || !extent ||
+            physical > (uint64_t)INT64_MAX - extent) return 1;
+    if ((physical & 0x3fff) || (extent & 0x3fff)) return 4;
+    if (!(desc[PS5_ZC_IMAGE_FLAGS] & 1u)) return 11;
+    return ps5_zc_desc_check_tiled(desc, width, height);
+}
+
+/* The same image on guest pages that are not one physical extent: words 0..3
+ * are the address and bytes of gpud's mapping of them. The live ticket's
+ * window must equal words 0..3, as for a dumb window. */
+#define PS5_ZC_IMAGE_STORAGE_WINDOW 8u
+static inline int ps5_zc_desc_is_storage(const uint32_t *desc) {
+    return desc[PS5_ZC_IMAGE_FLAGS] == PS5_ZC_IMAGE_STORAGE_WINDOW;
+}
+static inline unsigned ps5_zc_desc_check_storage(const uint32_t *desc, uint32_t width, uint32_t height) {
+    const uint64_t window = ps5_zc_words64(desc + PS5_ZC_PHYS);
+    const uint64_t extent = ps5_zc_words64(desc + PS5_ZC_EXTENT);
+    const unsigned bad = ps5_zc_desc_check_tiled(desc, width, height);
+    if (bad) return bad;
+    if (!window || !extent || extent > SIZE_MAX || window > UINTPTR_MAX - extent) return 1;
+    if ((window & (desc[PS5_ZC_ALIGNMENT] - 1)) || (extent & 0x3fff)) return 4;
     return 0;
 }
 

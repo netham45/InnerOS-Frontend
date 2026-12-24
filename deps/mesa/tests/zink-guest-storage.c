@@ -11,9 +11,12 @@
  *   5. a texture on storage, first used as a storage image (a compute shader's imageStore), still writes the storage: Zink does not
  *      replace its backing object (which would hold the texture twice, the guest's pages unused);
  *   6. Zink's cache of freed buffers keeps at most 64 MiB: 256 MiB of buffers deleted gives the memory back.
+ *   7. (patch 0205) a scanout texture on storage in several physical pieces is exported by the storage's address, one on a single extent by
+ *      that extent, one on Zink's own memory in pieces is refused; the ticket keeps the export usable after the texture is deleted.
  *
  * Build and run against a Linux build of the patched tree with Zink and lavapipe (BUILD: -Dgallium-drivers=zink -Dvulkan-drivers=swrast -Degl=enabled
- * -Dgles2=enabled -Dplatforms= -Db_ndebug=true; with assertions Zink's software path trips upstream's driconf table), e.g. on kvmhost:
+ * -Dgles2=enabled -Dplatforms= -Dc_args=-DPS5WL_PS5_SCANOUT=1 -Dcpp_args=-DPS5WL_PS5_SCANOUT=1 -Db_ndebug=true; with assertions Zink's
+ * software path trips upstream's driconf table), e.g. on kvmhost:
  *   gcc -std=gnu11 -O1 -g -Wall -Werror -rdynamic -I MESA/include deps/mesa/tests/zink-guest-storage.c -o zink-guest-storage \
  *       -L BUILD/src/egl -L BUILD/src/mesa/glapi/es2api -lEGL -lGLESv2
  *   LD_LIBRARY_PATH=BUILD/src/egl:BUILD/src/mesa/glapi/es2api:BUILD/src/gallium/targets/dri GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=1 \
@@ -23,7 +26,10 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
+#include <GL/mesa_glinterop.h>
+#include <dlfcn.h>
 #include <malloc.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +66,57 @@ ps5wl_storage_take(void **va, uint64_t *bytes)
    *bytes = storage_bytes;
    storage = NULL;
    return 1;
+}
+
+/* gpud's scanout hint and RADV's query for the one physical extent behind a VkDeviceMemory. */
+static bool scanout_wanted, one_extent;
+#define EXTENT_PHYSICAL UINT64_C(0x123400000)
+
+__attribute__((visibility("default"))) int
+ps5wl_scanout_wanted(void)
+{
+   return scanout_wanted;
+}
+
+__attribute__((visibility("default"))) int
+ps5wl_radv_memory_direct(void *memory, uint64_t *physical, uint64_t *size)
+{
+   (void)memory;
+   if (!one_extent)
+      return -1;
+   *physical = EXTENT_PHYSICAL;
+   *size = 1 << 20;
+   return 0;
+}
+
+struct scanout_export {
+   uint32_t words[23];
+   void *ticket;
+};
+
+static uint64_t
+word64(const uint32_t *words)
+{
+   return (uint64_t)words[1] << 32 | words[0];
+}
+
+static struct scanout_export
+export_scanout(GLuint tex)
+{
+   struct scanout_export payload = {0};
+   struct mesa_glinterop_export_in in = {
+      .version = MESA_GLINTEROP_EXPORT_IN_VERSION, .target = GL_TEXTURE_2D, .obj = tex, .access = MESA_GLINTEROP_ACCESS_READ_ONLY,
+      .out_driver_data_size = sizeof(payload), .out_driver_data = &payload,
+   };
+   struct mesa_glinterop_export_out out = {.version = MESA_GLINTEROP_EXPORT_OUT_VERSION};
+   PFNMESAGLINTEROPEGLEXPORTOBJECTPROC export_object =
+      (PFNMESAGLINTEROPEGLEXPORTOBJECTPROC)eglGetProcAddress("eglGLInteropExportObjectMESA");
+   CHECK(export_object != NULL);
+   if (export_object) {
+      CHECK(export_object(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &out) == MESA_GLINTEROP_SUCCESS);
+      CHECK(out.out_driver_data_written == sizeof(payload));
+   }
+   return payload;
 }
 
 static GLuint
@@ -266,6 +323,43 @@ main(void)
           (unsigned long long)(holding >> 20), (unsigned long long)(after_delete >> 20), (unsigned long long)(before >> 20));
    CHECK(holding >= before + (192u << 20));                               /* the buffers were really resident */
    CHECK(after_delete <= before + (80u << 20));                           /* at most 64 MiB cached, and some slack */
+
+   /* 7. scanout exports */
+   void (*const release)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
+   CHECK(release != NULL);                                                /* built with PS5WL_PS5_SCANOUT */
+   if (release) {
+      uint8_t *const screen = aligned_alloc(probe_alignment, probe_bytes);
+      memset(screen, 0x5a, probe_bytes);
+      scanout_wanted = true;
+      storage = screen;
+      storage_bytes = probe_bytes;
+      GLuint shown = texture(width, height);
+      struct scanout_export pieces = export_scanout(shown);
+      CHECK(storage == NULL);
+      CHECK(pieces.ticket != NULL && pieces.words[22] == 8);
+      CHECK(word64(pieces.words) == (uintptr_t)screen && word64(pieces.words + 2) == probe_bytes);
+      CHECK(pieces.words[5] == (uint32_t)width && pieces.words[6] == (uint32_t)height && pieces.words[14] == 0);
+      CHECK(pieces.words[4] && (uintptr_t)screen % pieces.words[4] == 0);
+      one_extent = true;
+      struct scanout_export extent = export_scanout(shown);
+      CHECK(extent.ticket != NULL && extent.words[22] == 1);
+      CHECK(word64(extent.words) == EXTENT_PHYSICAL && word64(extent.words + 2) == 1 << 20);
+      one_extent = false;
+      GLuint own = texture(width, height);
+      struct scanout_export refused_own = export_scanout(own);
+      CHECK(refused_own.ticket == NULL && refused_own.words[1] == 0x4);
+      scanout_wanted = false;
+      CHECK(clear(shown, 0.0f, 1.0f, 0.0f, 1.0f) == GL_FRAMEBUFFER_COMPLETE);
+      glDeleteTextures(1, &shown);
+      glDeleteTextures(1, &own);
+      glFinish();
+      CHECK(count_pixel(screen, probe_bytes, green) == (uint64_t)width * height);
+      if (pieces.ticket)
+         release(pieces.ticket);
+      if (extent.ticket)
+         release(extent.ticket);
+      free(screen);
+   }
 
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
    eglDestroyContext(dpy, ctx);
