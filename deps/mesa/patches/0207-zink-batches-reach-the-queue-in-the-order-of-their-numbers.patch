@@ -1,0 +1,53 @@
+Batches reach the queue in the order of their numbers.
+
+A batch's number is the value it signals on the screen's one timeline semaphore, and a number that is reached counts as reached for every
+batch before it.  submit_queue took the number first and the queue's lock only for vkQueueSubmit.  With the flush thread that is one order;
+without it (GALLIUM_THREAD=0, as the GPU server runs) every context submits on its own thread, and a batch could reach the queue after one
+with a higher number.  When the later one was done, the earlier one counted as done too: its command buffers were reset and the textures,
+buffers and programs it still used were freed.  Eight GLES 3 programs on one server corrupted its heap within a minute.
+
+The lock is now taken before the number and kept until the batch is submitted.  A sparse bind, which waits for the last number under the same
+lock, no longer waits for a batch that is not submitted yet.
+
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -686,6 +686,9 @@
+    VkSubmitInfo si[ZINK_SUBMIT_MAX] = {0};
+    VkSubmitInfo *submit = si;
+    int num_si = ZINK_SUBMIT_MAX;
++   /* The number is this batch's value of the screen's timeline semaphore: batches reach the queue in the order of their numbers, or a wait for
++    * an earlier one ends when a later one is done.  Without the flush thread every context submits on its own thread. */
++   simple_mtx_lock(screen->queue_lock);
+    while (!bs->fence.batch_id)
+       bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+    bs->usage.usage = bs->fence.batch_id;
+@@ -814,6 +817,7 @@
+          if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+             bs->is_device_lost = true;
++            simple_mtx_unlock(screen->queue_lock);
+             goto end;
+          }
+       );
+@@ -834,6 +838,7 @@
+          if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+             bs->is_device_lost = true;
++            simple_mtx_unlock(screen->queue_lock);
+             goto end;
+          }
+       );
+@@ -844,12 +849,12 @@
+          if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkEndCommandBuffer failed (%s)", vk_Result_to_str(result));
+             bs->is_device_lost = true;
++            simple_mtx_unlock(screen->queue_lock);
+             goto end;
+          }
+       );
+    }
+ 
+-   simple_mtx_lock(screen->queue_lock);
+    VRAM_ALLOC_LOOP(result,
+       ZINK_SPAN(vkQueueSubmit, VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE)),
+       if (result != VK_SUCCESS) {

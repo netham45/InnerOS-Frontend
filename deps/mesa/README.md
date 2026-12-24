@@ -949,6 +949,9 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **Contexts let go of deleted textures (0206).** The server deletes a guest's texture on a context of its own; every other context keeps it bound to its
   texture unit until something else is bound there, and an idle one keeps what its last draw and its finished batches used. The state tracker hands the
   server a function that makes the current context drop all three (`ps5wl_gl_trim_register`, weak).
+- **Zink submits batches in the order of their numbers (0207).** A batch's number is its value of one timeline semaphore for all contexts, and a reached number
+  counts for every batch before it. Zink took the number before the queue's lock; with `GALLIUM_THREAD=0` every context submits on its own thread, so a later
+  number could go first, and what the earlier batch still used was freed. Upstream still does this.
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
