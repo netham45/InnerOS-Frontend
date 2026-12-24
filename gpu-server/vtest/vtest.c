@@ -750,6 +750,10 @@ static int listener_wake[2] = {-1, -1};
 static pthread_t accept_thread;
 static bool accepting;
 static bool accept_done; /* protected by clients_lock; shutdown waits, never spins */
+#ifdef PS5WL_GPUD
+static pthread_t fence_thread;
+static bool fence_started, fence_done = true; /* fence_done: protected by clients_lock */
+#endif
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 #if defined(PS5WL_PS5) || PS5WL_PF || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
 static uint64_t next_capture_id;
@@ -8813,74 +8817,39 @@ static void *client_main(void *opaque)
     gpud_guest_runs_reset(&c->runs_rx);
     pthread_mutex_destroy(&c->mutex); free(c); return NULL;
 }
-static void *accept_main(void *unused)
+#ifdef PS5WL_GPUD
+/* Retires the OpenGL fences the guest waits for, on its own thread: neither a slow admission nor a failing accept can stop it. */
+static void *fence_main(void *unused)
 {
 #if PS5WL_PF
     gpud_pf_thread_start();
 #endif
     (void)ps5wl_fp_mode_default();
     (void)unused;
-#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
-    struct gpud_profile profile;
-    gpud_profile_init(&profile, "gpud-vtest-accept");
-#endif
-#ifdef PS5WL_GPUD
     bool virgl_poll_deferred = false;
-#endif
     for (;;) {
 #if PS5WL_PF
-        ps5pf_thread_cpu_tick("gpud-accept");
+        ps5pf_thread_cpu_tick("gpud-fence");
 #endif
         struct pollfd fds[] = {
-            {listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0},
-#ifdef PS5WL_GPUD
-            {atomic_load(&virgl_poll_fd), POLLIN, 0},
-#endif
+            {listener_wake[0], POLLIN, 0}, {atomic_load(&virgl_poll_fd), POLLIN, 0},
         };
-#ifdef PS5WL_GPUD
         /* Pipe wake is primary; 20 ms only guards discovery and lost wakes.
          * poll() sleeps even before the first virgl context opens. */
-        int fallback_ms = 20;
-#endif
-#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
-        struct gpud_profile_stamp start = gpud_profile_now();
-        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]),
-#ifdef PS5WL_GPUD
-                         fallback_ms
-#else
-                         15000
-#endif
-        );
-        gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
-        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
-        if (!ready
-#ifdef PS5WL_GPUD
-            && !virgl_poll_deferred && !atomic_load(&virgl_pending_fences)
-#endif
-        ) continue;
-#else
-        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]),
-#ifdef PS5WL_GPUD
-                         fallback_ms
-#else
-                         -1
-#endif
-        );
-#endif
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0 || fds[1].revents) break;
-#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_GPUD)
+        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]), 20);
+        if (ready < 0) continue;
+        if (fds[0].revents) break;
+#if PS5WL_GPUD_PHASE_HIST
         /* What ended this poll: the vrend sync thread's pipe, the 20 ms
          * fallback with fences pending (a lost/late wake), the fallback idle,
          * or a socket event. */
-        if (fds[2].revents & POLLIN) atomic_fetch_add_explicit(&ph_poll_pipe, 1, memory_order_relaxed);
+        if (fds[1].revents & POLLIN) atomic_fetch_add_explicit(&ph_poll_pipe, 1, memory_order_relaxed);
         else if (!ready && atomic_load(&virgl_pending_fences))
             atomic_fetch_add_explicit(&ph_poll_timeout_pending, 1, memory_order_relaxed);
         else if (!ready) atomic_fetch_add_explicit(&ph_poll_timeout_idle, 1, memory_order_relaxed);
         else atomic_fetch_add_explicit(&ph_poll_other, 1, memory_order_relaxed);
 #endif
-#ifdef PS5WL_GPUD
-        if (fds[2].fd >= 0 && ((fds[2].revents & POLLIN) ||
+        if (fds[1].fd >= 0 && ((fds[1].revents & POLLIN) ||
             (!ready && (virgl_poll_deferred || atomic_load(&virgl_pending_fences))))) {
 #if PS5WL_GPUD_PHASE_HIST
             const uint64_t ph_poll_t0 = ph_now_ns();
@@ -8897,7 +8866,7 @@ static void *accept_main(void *unused)
                 virgl_poll_deferred = virgl_renderer_poll_context_query_fences(0);
                 virgl_end();
             }
-            GPUD_PF_END(GPUD_FENCE_WAKE, at, 0, gpud_pf_pair(fds[2].revents, 0), 0);
+            GPUD_PF_END(GPUD_FENCE_WAKE, at, 0, gpud_pf_pair(fds[1].revents, 0), 0);
 #if PS5WL_PF
             if (cpu_start) {
                 const uint64_t end = ps5pf_now_ns();
@@ -8912,10 +8881,54 @@ static void *accept_main(void *unused)
             ph_record(&ph_poll_rt, ph_now_ns() - ph_poll_t0);
 #endif
         }
+    }
+    pthread_mutex_lock(&clients_lock);
+    fence_done = true;
+    pthread_cond_broadcast(&clients_cond);
+    pthread_mutex_unlock(&clients_lock);
+    return NULL;
+}
 #endif
+static void *accept_main(void *unused)
+{
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
+    (void)ps5wl_fp_mode_default();
+    (void)unused;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-vtest-accept");
+#endif
+    for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("gpud-accept");
+#endif
+        struct pollfd fds[] = {
+            {listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0},
+        };
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        struct gpud_profile_stamp start = gpud_profile_now();
+        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]), 15000);
+        gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+#else
+        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]), -1);
+#endif
+        /* A shortage (descriptors, socket or kernel memory) passes: only a lost listener ends the loop, or new contexts would connect and never be answered. */
+        if (ready < 0) {
+            if (errno != EINTR) (void)usleep(100000);
+            continue;
+        }
+        if (fds[1].revents) break;
         if (!(fds[0].revents & POLLIN)) continue;
         int fd = accept(listener, NULL, NULL);
-        if (fd < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
+        if (fd < 0) {
+            if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) break;
+            if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED)
+                (void)poll(&fds[1], 1, 100);   /* the connection stays queued; shutdown still wakes this */
+            continue;
+        }
         {
             static atomic_bool first_accept;
             if (!atomic_exchange(&first_accept, true)) gpud_note("vtest first accept fd=%d", fd);
@@ -9353,6 +9366,20 @@ int gpud_vtest_start(const char *path)
         return -error;
     }
     accepting = true;
+#ifdef PS5WL_GPUD
+    pthread_mutex_lock(&clients_lock);
+    fence_done = false;
+    pthread_mutex_unlock(&clients_lock);
+    error = pthread_create(&fence_thread, NULL, fence_main, NULL);
+    if (error) {
+        pthread_mutex_lock(&clients_lock);
+        fence_done = true;
+        pthread_mutex_unlock(&clients_lock);
+        int stopped = gpud_vtest_shutdown(1000);
+        return stopped ? stopped : -error;
+    }
+    fence_started = true;
+#endif
 #if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
     if (!pthread_create(&ph_host_thread, NULL, ph_host_main, NULL)) atomic_store(&ph_host_started, true);
 #endif
@@ -9387,12 +9414,21 @@ int gpud_vtest_shutdown(unsigned timeout_ms)
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return -errno;
         pthread_mutex_lock(&clients_lock);
         int error = 0;
+#ifdef PS5WL_GPUD
+        while ((!accept_done || !fence_done) && !error)
+            error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
+        bool done = accept_done && fence_done;
+#else
         while (!accept_done && !error)
             error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
         bool done = accept_done;
+#endif
         pthread_mutex_unlock(&clients_lock);
         if (!done) return -EBUSY; /* keep wake pipe/listener and worker valid */
         pthread_join(accept_thread, NULL); /* worker published completion */
+#ifdef PS5WL_GPUD
+        if (fence_started) { pthread_join(fence_thread, NULL); fence_started = false; }
+#endif
         close(listener_wake[0]); close(listener_wake[1]);
         close(listener); listener = -1; accepting = false; unlink(socket_path);
     }
