@@ -81,7 +81,7 @@ def run(exe, path):
             c.s.settimeout(2)
             conns.append(c)
             c.send(GET_PARAM, [CAP])
-            assert c.recv(GET_PARAM, 2) == (1, 2)
+            assert c.recv(GET_PARAM, 2) == (1, 3)
             return c
 
         def maps():

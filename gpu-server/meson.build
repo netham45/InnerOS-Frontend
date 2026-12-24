@@ -187,7 +187,7 @@ pkg.generate(lib, name: 'ps5wl-gpud',
 # Mesa (RADV, Zink) binds the guest-page calls weakly from the executable (include/ps5wl_gpu_guest.h).
 guest_link_args = []
 foreach symbol : ['ps5wl_arena_alloc', 'ps5wl_arena_free', 'ps5wl_arena_device', 'ps5wl_storage_take', 'ps5wl_storage_probe',
-                  'ps5wl_host_pointer_imported', 'ps5wl_host_pointer_retired', 'ps5wl_gpu_map_room']
+                  'ps5wl_host_pointer_imported', 'ps5wl_host_pointer_retired', 'ps5wl_gpu_map_room', 'ps5wl_gl_trim_register']
   guest_link_args += '-Wl,--export-dynamic-symbol=' + symbol
 endforeach
 gpud_host = executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, link_args: pf_link_args + guest_link_args, install: true)

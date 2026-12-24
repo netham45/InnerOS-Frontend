@@ -24,7 +24,7 @@ OWNER, DONE, PENDING = 3, 0, 1
 
 def enable_retirement(conn):
     conn.send(ar.GET_PARAM, [PARAM_RETIRE_PROOF])
-    if conn.recv(ar.GET_PARAM, 2) != (1, 2):
+    if conn.recv(ar.GET_PARAM, 2) != (1, 3):
         raise RuntimeError('retirement proof not negotiated')
 
 

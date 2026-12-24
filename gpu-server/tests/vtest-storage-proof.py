@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""The OWNER proof of an OpenGL texture on guest pages (CREATE_GLOBAL_STORAGE) comes only after every GPU import of the pages let go.
+"""The proofs of an OpenGL texture on guest pages (CREATE_GLOBAL_STORAGE): OWNER when its last reference is gone, PAGES when no GPU import maps them.
 
 usage: vtest-storage-proof.py path/to/gpud-host path/to/vulkan-layer-dir layer-name path/to/layer.so
 
 A desktop frees its screen-sized textures and makes new ones at a mode change.  The driver keeps a freed import until the GPU has passed
 everything submitted before the free, by any context (Mesa patch 0199), and gpud keeps the pages mapped and claimed until then.  A proof
 sent earlier gives the guest pages it hands out again at once, and gpud refuses the new texture (EINVAL: the page is still handed over).
-- a texture is freed while another context's copies run: OWNER is DONE only once its pages are unmapped;
+- a texture is freed while another context's copies run: PAGES is DONE only once its pages are unmapped;
 - the same pages are then accepted for a new texture, every time;
-- a connection that closes its context (CLOSE) proves no page early either.
+- a connection that closes its context (CLOSE) proves no page early either;
+- a texture that a context sampled, and then dropped, comes back although nothing else is ever bound to that texture unit, whether the
+  context goes on submitting or goes idle (pf296: KWin's effect textures never came back).
 It needs a Zink that takes guest storage (Mesa patch 0198) and a Vulkan driver, or a layer over lavapipe, that reports host-pointer imports
 to gpud as the PS5's RADV does; exit 77 without them.
 """
@@ -26,7 +28,7 @@ gp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gp)
 SUBMIT_CMD, ATTACH_GLOBAL, CREATE_GLOBAL, GET_STATUS = 6, 0x101, 0x102, 0x109
 PARAM_RETIRE_PROOF = 0x10A5
-OWNER, CLOSE, DONE, PENDING = 3, 4, 0, 1
+REF, OWNER, CLOSE, PAGES, DONE, PENDING = 1, 3, 4, 7, 0, 1
 RESOURCE_COPY_REGION = 17
 MIB = 1 << 20
 W, H = 3840, 2160
@@ -61,7 +63,7 @@ def main():
         def context(name):
             conn = gp.Conn(tmp / 'vtest', name, capset=2)
             conn.send(gp.GET_PARAM, [PARAM_RETIRE_PROOF])
-            assert conn.recv(gp.GET_PARAM, 2)[0] == 1
+            assert conn.recv(gp.GET_PARAM, 2) == (1, 3)
             conn.nonce = 0
             return conn
 
@@ -98,6 +100,18 @@ def main():
                     return answer, time.monotonic() - start
                 time.sleep(0.001)
 
+        def released(ident, seconds=20, work=None):
+            """Seconds until the pages are proved unmapped after the reference went; None: not in time."""
+            start = time.monotonic()
+            while True:
+                pool.send(gp.RETIRE, [PAGES, ident, 1, 0])
+                answer = pool.recv(gp.RETIRE, 5)[0]
+                if answer != PENDING or time.monotonic() - start > seconds:
+                    return time.monotonic() - start if answer == DONE else None
+                if work:
+                    work()
+                time.sleep(0.001)
+
         for ident, slot in ((11, 0), (12, 1)):
             assert create(anchor, ident, slot) == 0
             busy.send(ATTACH_GLOBAL, [ident])
@@ -116,8 +130,9 @@ def main():
             busy.send(SUBMIT_CMD, copy * 8)
             busy.send(GET_STATUS)
             assert busy.recv(GET_STATUS, 1) == (0,)
-            answer, seconds = retire(anchor, OWNER, ident)
-            assert answer == DONE, answer
+            assert retire(anchor, OWNER, ident)[0] == DONE
+            seconds = released(ident)
+            assert seconds is not None
             slowest = max(slowest, seconds)
             held += mapped() != base
         gp.check('a proved texture is unmapped', held == 0, '%d of %d still mapped at DONE, slowest proof %.1f ms' % (held, ROUNDS, slowest * 1e3))
@@ -129,8 +144,28 @@ def main():
         busy.send(SUBMIT_CMD, copy * 8)
         busy.send(GET_STATUS)
         assert busy.recv(GET_STATUS, 1) == (0,)
-        answer, seconds = retire(closing, CLOSE, 0)
-        gp.check('a closed context\'s texture is unmapped at DONE', answer == DONE and mapped() == base, '%d after %.1f ms' % (answer, seconds * 1e3))
+        assert retire(closing, CLOSE, 0)[0] == DONE
+        seconds = released(900)
+        gp.check('a closed context\'s texture is unmapped at DONE', seconds is not None and mapped() == base, 'after %s s' % seconds)
+
+        def submit(words):
+            busy.send(SUBMIT_CMD, words)
+            busy.send(GET_STATUS)
+            assert busy.recv(GET_STATUS, 1) == (0,)
+
+        CREATE_OBJECT, DESTROY_OBJECT, SET_SAMPLER_VIEWS, VIEW = 1, 3, 10, 6
+        for ident, name, work in ((910, 'submitting', lambda: submit(copy)), (911, 'idle', None)):
+            assert create(anchor, ident, 4) == 0
+            busy.send(ATTACH_GLOBAL, [ident])
+            assert busy.recv(ATTACH_GLOBAL, 1) == (0,)
+            submit([CREATE_OBJECT | VIEW << 8 | 6 << 16, ident, ident, 67 | 2 << 24, 0, 0, 0x688,      # a view of the texture, R G B A
+                    SET_SAMPLER_VIEWS | 3 << 16, 1, 0, ident, SET_SAMPLER_VIEWS | 3 << 16, 1, 0, 0,    # sampled by a fragment shader, then not
+                    DESTROY_OBJECT | VIEW << 8 | 1 << 16, ident])
+            assert retire(busy, REF, ident)[0] == DONE and retire(anchor, OWNER, ident)[0] == DONE
+            seconds = released(ident, 5, work)
+            gp.check('a texture the %s context no longer samples comes back' % name, seconds is not None, 'after %s s' % seconds)
+            if seconds is None:
+                break
     finally:
         server.terminate()
         try:

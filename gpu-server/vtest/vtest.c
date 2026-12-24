@@ -20,6 +20,7 @@
 #include "thread_profile.h"
 #include "gpud_core.h"
 #include "gpud_guest.h"
+#include "ps5wl_gpu_guest.h"
 #include "gpud_limits.h"
 #include "venus_metrics.h"
 #ifdef PS5WL_PS5
@@ -613,8 +614,6 @@ struct client {
     struct {
         uint64_t nonce, serial, snap;      /* snap: virgl_work_seq when the request arrived (stream order: every earlier span has run) */
         uint32_t kind, id, status;
-        bool released;                     /* the references are dropped: only the pages below are waited for */
-        struct virgl_released_pages *pages;
     } virgl_retire;                    /* one active proof per ordered client stream */
     struct client *virgl_proof_next;
     bool virgl_proof_queued, virgl_proof_running;
@@ -941,11 +940,17 @@ static unsigned virgl_decodes_inflight; /* includes producer fence spans while t
 #endif
 static size_t virgl_backing_bytes;
 static uint64_t virgl_resource_serial;           /* under virgl_lock */
-enum { VR_PROOF_REF = 1, VR_PROOF_BACKING, VR_PROOF_OWNER, VR_PROOF_CLOSE, VR_PROOF_DUMB, VR_PROOF_GUEST_BLOB };
+enum { VR_PROOF_REF = 1, VR_PROOF_BACKING, VR_PROOF_OWNER, VR_PROOF_CLOSE, VR_PROOF_DUMB, VR_PROOF_GUEST_BLOB, VR_PROOF_PAGES };
 enum { VR_PROOF_DONE = 0, VR_PROOF_PENDING, VR_PROOF_REFUSED };
 static pthread_mutex_t virgl_proof_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t virgl_proof_cond = PTHREAD_COND_INITIALIZER;
 #define VIRGL_PROOF_WORKERS 2
+/* Pages of freed textures (virgl_released): looked at this often while there are any; the contexts are asked to let go of one that is
+ * still mapped after the first time (an active context has let go of it by itself long before), then after twice as long, up to the last. */
+#define VIRGL_RELEASED_TICK_MS 50u
+#define VIRGL_TRIM_FIRST_MS 100u
+#define VIRGL_TRIM_MAX_MS 5000u
+static bool virgl_released_watch;      /* under virgl_proof_lock: virgl_released may have something to look at */
 static pthread_t virgl_proof_workers[VIRGL_PROOF_WORKERS];
 static unsigned virgl_proof_started, virgl_proof_done;
 static bool virgl_proof_stop;
@@ -965,11 +970,18 @@ struct virgl_parked_storage {
 };
 static pthread_mutex_t virgl_parked_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct virgl_parked_storage *virgl_parked;
-/* Guest storage a proof let go of (observed): the proof is DONE once all of it is unmapped. */
+/* Guest storage of resources whose last reference is gone (OWNER, CLOSE), by resource id: listed (and observed) until its pages are
+ * unmapped, for good when they cannot be.  PAGES asks for one id, so one that something still uses keeps no other waiting. */
 struct virgl_released_pages {
     struct gpud_guest_map *map;
     struct virgl_released_pages *next;
+    uint32_t id;
+    unsigned trims;                    /* how often the contexts were asked to let go of it (virgl_released_tick) */
+    uint64_t trim_at;                  /* now_ms() of the next time */
 };
+static pthread_mutex_t virgl_released_lock = PTHREAD_MUTEX_INITIALIZER;   /* a leaf for this file: only the driver's reap and gpud_guest.c run under it */
+static struct virgl_released_pages *virgl_released;
+static void (*_Atomic virgl_gl_trim)(void);   /* Mesa: the current context lets go of deleted textures and finished batches (ps5wl_gl_trim_register) */
 #ifdef PS5WL_GPUD_SCANOUT_REG
 #define PS5WL_SCANOUT_DESC_WORDS 23u
 #define PS5WL_SCANOUT_MAX 4096u
@@ -2057,7 +2069,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #define VCMD_PARAM_RETIRE_PROOF 0x10a5u
-#define VCMD_RETIRE_PROOF_SNAPSHOT 2u
+#define VCMD_RETIRE_PROOF_VERSION 3u
 #define VCMD_PARAM_TRANSFER_STATUS 0x10a6u
 #define VCMD_SCANOUT_BLOB_EXPORT 0x111u
 #endif
@@ -7083,33 +7095,99 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
             return VR_PROOF_REFUSED;    /* keep both the renderer ID and backing pinned */
     }
     /* The work started before the proof request retired: a last reference lets go of the guest storage now.  The pages are the guest's
-     * again only once the driver's import let go too (virgl_retire_pages).  A Venus blob's pages have a proof of their own (GUEST_BLOB). */
-    struct virgl_released_pages *pages = NULL;
+     * again only once the driver's import let go too, which PAGES proves.  A Venus blob's pages have a proof of their own (GUEST_BLOB). */
     if (storage && r->storage && !r->venus_guest) {
-        pages = malloc(sizeof(*pages));
+        struct virgl_released_pages *pages = calloc(1, sizeof(*pages));
         if (!pages)
             return VR_PROOF_PENDING;
         pages->map = r->storage;
+        pages->id = r->id;
+        pages->trim_at = now_ms() + VIRGL_TRIM_FIRST_MS;
         gpud_guest_map_observe(pages->map);
-        pages->next = c->virgl_retire.pages;
-        c->virgl_retire.pages = pages;
+        pthread_mutex_lock(&virgl_released_lock);
+        pages->next = virgl_released;
+        virgl_released = pages;
+        pthread_mutex_unlock(&virgl_released_lock);
+        (void)virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE, true);   /* pages that cannot be unmapped: PAGES says so */
+        return VR_PROOF_DONE;
     }
     return virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE, true) ? VR_PROOF_REFUSED : VR_PROOF_DONE;
 }
 
-/* The pages the proof's references held: DONE once every one is unmapped.  No lock held: the driver's reap unmaps them here. */
-static uint32_t virgl_retire_pages(struct client *c)
+/* PAGES [7, id, nonce], on any connection, after the id's OWNER (or its creator's CLOSE) was DONE: DONE = no page of it is mapped any more. */
+static uint32_t virgl_pages_status(uint32_t id)
 {
-    while (c->virgl_retire.pages) {
-        struct virgl_released_pages *pages = c->virgl_retire.pages;
-        const unsigned status = gpud_core_pages_released(pages->map);
-        if (status != GPUD_GUEST_RETIRE_DONE)
-            return status == GPUD_GUEST_RETIRE_PENDING ? VR_PROOF_PENDING : VR_PROOF_REFUSED;
-        c->virgl_retire.pages = pages->next;
-        gpud_guest_map_unobserve(pages->map);
-        free(pages);
+    uint32_t status = VR_PROOF_DONE;
+    pthread_mutex_lock(&virgl_released_lock);
+    for (const struct virgl_released_pages *p = virgl_released; p; p = p->next)
+        if (p->id == id) {
+            const unsigned state = gpud_core_pages_released(p->map);
+            status = state == GPUD_GUEST_RETIRE_DONE ? VR_PROOF_DONE : state == GPUD_GUEST_RETIRE_PENDING ? VR_PROOF_PENDING : VR_PROOF_REFUSED;
+            break;
+        }
+    pthread_mutex_unlock(&virgl_released_lock);
+    return status;
+}
+
+__attribute__((visibility("default"))) void ps5wl_gl_trim_register(void (*trim)(void))
+{
+    atomic_store(&virgl_gl_trim, trim);
+}
+
+/* Every OpenGL context nobody uses right now lets go of what it does not need (virgl_gl_trim).  A deleted texture stays alive in each
+ * context that has it bound to a texture unit, and in the finished batches of one that draws nothing more. */
+static void virgl_trim_contexts(void)
+{
+    void (*trim)(void) = atomic_load(&virgl_gl_trim);
+    for (unsigned n = 0; trim; n++) {
+        pthread_mutex_lock(&clients_lock);
+        struct client *c = clients;
+        for (unsigned i = 0; c && i < n; i++) c = c->next;
+        if (!c) {
+            pthread_mutex_unlock(&clients_lock);
+            return;
+        }
+        /* with a context, the connection's teardown takes virgl_owner_lock before it leaves the list: it waits for us */
+        const bool ours = c->virgl_ctx && c->virgl_gl && !pthread_mutex_trylock(&c->virgl_owner_lock);
+        pthread_mutex_unlock(&clients_lock);
+        if (!ours) continue;
+        if (c->virgl_gl && virgl_renderer_bind_gl_handle(c->virgl_gl)) {
+            trim();
+            virgl_unbind_current();
+        }
+        pthread_mutex_unlock(&c->virgl_owner_lock);
     }
-    return VR_PROOF_DONE;
+}
+
+/* Drops the records whose pages are unmapped; asks the contexts to let go of what stays mapped, less and less often.  False: nothing is
+ * left to look at. */
+static bool virgl_released_tick(void)
+{
+    const uint64_t now = now_ms();
+    bool pending = false, trim = false;
+    pthread_mutex_lock(&virgl_released_lock);
+    for (struct virgl_released_pages **at = &virgl_released, *p; (p = *at);) {
+        const unsigned state = gpud_core_pages_released(p->map);
+        if (state == GPUD_GUEST_RETIRE_DONE) {
+            *at = p->next;
+            gpud_guest_map_unobserve(p->map);
+            free(p);
+            continue;
+        }
+        if (state == GPUD_GUEST_RETIRE_PENDING) {
+            pending = true;
+            if (now >= p->trim_at) {
+                const uint64_t next = (uint64_t)VIRGL_TRIM_FIRST_MS << p->trims;
+                trim = true;
+                p->trim_at = now + (next < VIRGL_TRIM_MAX_MS ? next : VIRGL_TRIM_MAX_MS);
+                p->trims += next < VIRGL_TRIM_MAX_MS;
+            }
+        }
+        at = &p->next;
+    }
+    pthread_mutex_unlock(&virgl_released_lock);
+    if (trim) virgl_trim_contexts();
+    return pending;
 }
 
 static uint32_t virgl_retire_step(struct client *c)
@@ -7190,6 +7268,8 @@ static uint32_t virgl_retire_step(struct client *c)
  * bounded worker credit. The queue lock owns no native work. */
 static void *virgl_proof_main(void *unused)
 {
+    static bool ticking;                 /* under virgl_proof_lock: one worker looks after the released pages */
+    static uint64_t tick_at;
     (void)unused;
 #if PS5WL_PF
     gpud_pf_thread_start();
@@ -7199,6 +7279,29 @@ static void *virgl_proof_main(void *unused)
 #if PS5WL_PF
         ps5pf_thread_cpu_tick("gpud-proof");
 #endif
+        if (virgl_released_watch && !ticking) {
+            const uint64_t now = now_ms();
+            if (now >= tick_at) {
+                ticking = true;
+                virgl_released_watch = false;    /* set again by a release meanwhile */
+                pthread_mutex_unlock(&virgl_proof_lock);
+                const bool pending = virgl_released_tick();
+                pthread_mutex_lock(&virgl_proof_lock);
+                ticking = false;
+                virgl_released_watch |= pending;
+                tick_at = now_ms() + VIRGL_RELEASED_TICK_MS;
+                continue;
+            }
+            if (!virgl_proof_head) {
+                struct timespec until;
+                clock_gettime(CLOCK_REALTIME, &until);
+                until.tv_nsec += (long)(tick_at - now) * 1000000;
+                until.tv_sec += until.tv_nsec / 1000000000;
+                until.tv_nsec %= 1000000000;
+                pthread_cond_timedwait(&virgl_proof_cond, &virgl_proof_lock, &until);
+                continue;
+            }
+        }
         if (!virgl_proof_head) {
             pthread_cond_wait(&virgl_proof_cond, &virgl_proof_lock);
             continue;
@@ -7211,7 +7314,7 @@ static void *virgl_proof_main(void *unused)
         pthread_mutex_unlock(&virgl_proof_lock);
 
         uint32_t status = VR_PROOF_PENDING;
-        if (!c->virgl_retire.released && !pthread_mutex_trylock(&c->virgl_owner_lock)) {
+        if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
             (void)virgl_renderer_thread_gl_prepare();     /* a host context from the pool, taken off the lock: a context's destroy binds one (vrend), and with one it can let the lock go for that */
             /* The retire step runs on the connection's own context, bound before the lock and released after it (the owner is idle: it holds nothing while we hold its lock); with none,
              * on this thread's own host context. */
@@ -7227,12 +7330,13 @@ static void *virgl_proof_main(void *unused)
             }
             virgl_renderer_thread_gl_release();
             pthread_mutex_unlock(&c->virgl_owner_lock);
-            c->virgl_retire.released = status == VR_PROOF_DONE;
         }
-        if (c->virgl_retire.released)
-            status = virgl_retire_pages(c);
 
+        pthread_mutex_lock(&virgl_released_lock);
+        const bool released = virgl_released != NULL;
+        pthread_mutex_unlock(&virgl_released_lock);
         pthread_mutex_lock(&virgl_proof_lock);
+        virgl_released_watch |= released;
         c->virgl_retire.status = status;
         c->virgl_proof_running = false;
         pthread_cond_broadcast(&virgl_proof_cond);
@@ -7327,7 +7431,6 @@ static bool virgl_retire_command(struct client *c, const uint32_t *p, uint32_t n
         c->virgl_retire.serial = 0;
         c->virgl_retire.snap = c->virgl_work_seq;
         c->virgl_retire.status = VR_PROOF_PENDING;
-        c->virgl_retire.released = false;
     }
     if (c->virgl_retire.status == VR_PROOF_PENDING && !c->virgl_proof_queued && !c->virgl_proof_running) {
         c->virgl_proof_next = NULL;
@@ -7559,7 +7662,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : r[0];
 #ifdef PS5WL_GPUD
         if (p[0] == VCMD_PARAM_RETIRE_PROOF && r[0])
-            r[1] = VCMD_RETIRE_PROOF_SNAPSHOT;     /* [1, 2]: proofs wait for the work started before their request (virgl_native_ready_snap) */
+            r[1] = VCMD_RETIRE_PROOF_VERSION;      /* [1, 3]: proofs wait for the work started before their request (virgl_native_ready_snap); guest storage has its own (PAGES) */
 #endif
 #ifdef PS5WL_GPUD_SCANOUT_REG
         /* GET_PARAM(0x10A4) -> [valid, value]: value 2 = 3D images and dumb windows. */
@@ -8002,6 +8105,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             return reply(c, cmd, (const uint32_t[]){status, p[0], p[1], p[2], p[3]}, 5);
         }
 #ifdef PS5WL_GPUD
+        if (n == 4 && p[0] == VR_PROOF_PAGES) {
+            const uint32_t status = p[1] && u64(p + 2) ? virgl_pages_status(p[1]) : VR_PROOF_REFUSED;
+            return reply(c, cmd, (const uint32_t[]){status, p[0], p[1], p[2], p[3]}, 5);
+        }
         if (c->virgl_ctx || !c->ctx) return virgl_retire_command(c, p, n);
 #endif
         return false;
@@ -8728,12 +8835,6 @@ static void *client_main(void *opaque)
     payload_pool_free(&payload_pool);
 #ifdef PS5WL_GPUD
     virgl_proof_disown(c);
-    while (c->virgl_retire.pages) {                 /* a proof nobody reads any more */
-        struct virgl_released_pages *pages = c->virgl_retire.pages;
-        c->virgl_retire.pages = pages->next;
-        gpud_guest_map_unobserve(pages->map);
-        free(pages);
-    }
     size_t backing_live = 0, backing_total = 0;
     /* Exit census reads registry metadata, not EGL state. */
     if (c->virgl_ctx) {

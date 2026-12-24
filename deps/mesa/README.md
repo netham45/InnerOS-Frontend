@@ -946,6 +946,9 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   recording runs on the context's thread, where the arena waits for the guest's next chunk; a failure is the stream's out-of-memory. The server's Zink
   (shared threads) and the other devices keep the heap; each chunk goes back where it came from.
 - **Zink's cache of freed buffers (0201)** holds at most 64 MiB (an eighth of the one heap was 1.46 GiB of the server's arena).
+- **Contexts let go of deleted textures (0206).** The server deletes a guest's texture on a context of its own; every other context keeps it bound to its
+  texture unit until something else is bound there, and an idle one keeps what its last draw and its finished batches used. The state tracker hands the
+  server a function that makes the current context drop all three (`ps5wl_gl_trim_register`, weak).
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).

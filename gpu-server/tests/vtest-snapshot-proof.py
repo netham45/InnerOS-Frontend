@@ -60,7 +60,7 @@ def context(path, name):
     send(sock, 10)
     receive(sock, 10, 0)
     send(sock, GET_PARAM, [CAP])
-    if receive(sock, GET_PARAM, 2) != (1, 2):
+    if receive(sock, GET_PARAM, 2) != (1, 3):
         raise RuntimeError('retirement proof not negotiated')
     return sock
 

@@ -29,6 +29,9 @@ void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes);
  * each mapping it makes at an address of its own (32-bit window and capture/replay aliases of arena buffers). */
 int ps5wl_gpu_map_room(uint64_t bytes);
 void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes);
+/* Mesa's state tracker, for every OpenGL context it creates: `trim` makes the calling thread's current context let go of textures another
+ * context deleted and of batches the GPU has finished, without waiting.  gpud calls it while a freed texture's pages stay mapped. */
+void ps5wl_gl_trim_register(void (*trim)(void));
 
 #ifdef __cplusplus
 }

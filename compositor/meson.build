@@ -165,7 +165,8 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_storage_probe',
       '-Wl,--export-dynamic-symbol=ps5wl_host_pointer_imported',
       '-Wl,--export-dynamic-symbol=ps5wl_host_pointer_retired',
-      '-Wl,--export-dynamic-symbol=ps5wl_gpu_map_room']
+      '-Wl,--export-dynamic-symbol=ps5wl_gpu_map_room',
+      '-Wl,--export-dynamic-symbol=ps5wl_gl_trim_register']
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'loader_fw_table.c']

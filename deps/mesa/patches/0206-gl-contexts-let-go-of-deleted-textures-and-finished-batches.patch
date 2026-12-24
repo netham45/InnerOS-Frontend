@@ -1,0 +1,193 @@
+A GL context lets go of textures another context deleted, and of the batches the GPU has finished, when the GPU server asks.
+
+The GPU server deletes a guest's texture on a context of its own.  GL unbinds a deleted texture only from the context that deletes it: in
+the guest's context it stayed bound to its texture unit until something else was bound there, for ever when nothing else used that unit
+(KWin's effects sample on a second one).  An idle context also kept what its last draw used, and Zink kept the resources of finished
+batches until the context had started enough new ones.  The texture's memory is guest RAM, so the guest never got it back.
+
+ - st_trim_current: the current context drops deleted textures from its texture units, unbinds what the driver still has bound (the next
+   draw binds it again), and flushes.  The state tracker hands it to the server (ps5wl_gl_trim_register, weak:
+   gpu-server/include/ps5wl_gpu_guest.h) whenever it creates a context; the server calls it while a freed texture's pages stay in use.
+ - zink_flush with nothing to submit resets the context's and the copy context's finished batches (zink_batch_release_completed).
+
+Host test: gpu-server/tests/vtest-storage-proof.py.
+
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -221,6 +221,42 @@
+    }
+ }
+ 
++/* resets the states that contexts have already given to the screen: their resources go */
++static void
++reset_active_batch_states(struct zink_screen *screen)
++{
++   simple_mtx_lock(&screen->active_batch_states_lock);
++   simple_mtx_lock(&screen->free_batch_states_lock);
++   for (struct zink_batch_state *i = screen->active_batch_states, *j = i ? i->next : NULL; i; i = j, j = j ? j->next : NULL) {
++      reset_batch_state_internal(screen, i);
++      zink_batch_state_append(&screen->free_batch_states, &screen->last_free_batch_state, i);
++   }
++   screen->active_batch_states = NULL;
++   screen->last_active_batch_state = NULL;
++   simple_mtx_unlock(&screen->free_batch_states_lock);
++   simple_mtx_unlock(&screen->active_batch_states_lock);
++}
++
++/* The batches of ctx the GPU has finished give up their resources now; otherwise they keep them until ctx starts enough new batches, which an
++ * idle context never does.  Does not wait for the GPU. */
++void
++zink_batch_release_completed(struct zink_context *ctx)
++{
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++
++   while (ctx->batch_states) {
++      struct zink_batch_state *bs = ctx->batch_states;
++
++      if (!p_atomic_read(&bs->fence.submitted) ||
++          !(p_atomic_read(&bs->fence.completed) || zink_screen_timeline_wait(screen, bs->fence.batch_id, 0)))
++         break;
++      pop_batch_state(ctx);
++      zink_reset_batch_state(ctx, bs);
++      zink_batch_state_append(&ctx->free_batch_states, &ctx->last_free_batch_state, bs);
++   }
++   reset_active_batch_states(screen);
++}
++
+ /* called only on context destruction */
+ void
+ zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs)
+@@ -848,16 +884,7 @@
+ 
+    p_atomic_set(&bs->fence.submitted, true);
+ 
+-   simple_mtx_lock(&screen->active_batch_states_lock);
+-   simple_mtx_lock(&screen->free_batch_states_lock);
+-   for (struct zink_batch_state *i = screen->active_batch_states, *j = i ? i->next : NULL; i; i = j, j = j ? j->next : NULL) {
+-      reset_batch_state_internal(screen, i);
+-      zink_batch_state_append(&screen->free_batch_states, &screen->last_free_batch_state, i);
+-   }
+-   screen->active_batch_states = NULL;
+-   screen->last_active_batch_state = NULL;
+-   simple_mtx_unlock(&screen->free_batch_states_lock);
+-   simple_mtx_unlock(&screen->active_batch_states_lock);
++   reset_active_batch_states(screen);
+ }
+ 
+ /* called during flush */
+--- a/src/gallium/drivers/zink/zink_batch.h
++++ b/src/gallium/drivers/zink/zink_batch.h
+@@ -48,6 +48,9 @@
+ zink_batch_reset_all(struct zink_context *ctx);
+ 
+ void
++zink_batch_release_completed(struct zink_context *ctx);
++
++void
+ zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs);
+ 
+ void
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4527,6 +4527,15 @@
+             if (last->is_device_lost)
+                check_device_lost(ctx);
+          }
++         if (!pfence && !screen->device_lost) {
++            /* a flush with nothing to submit: an idle context gives up its finished batches, and so does the screen's copy context */
++            zink_batch_release_completed(ctx);
++            if (screen->copy_context && ctx != screen->copy_context) {
++               zink_screen_lock_context(screen);
++               zink_batch_release_completed(screen->copy_context);
++               zink_screen_unlock_context(screen);
++            }
++         }
+       }
+       if (ctx->tc && !ctx->track_renderpasses)
+       tc_driver_internal_flush_notify(ctx->tc);
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -33,6 +33,7 @@
+ #include "main/glthread.h"
+ #include "main/shaderobj.h"
+ #include "main/state.h"
++#include "main/texobj.h"
+ #include "main/version.h"
+ #include "main/hash.h"
+ #include "program/prog_cache.h"
+@@ -72,6 +73,65 @@
+ #include "compiler/glsl/glsl_parser_extras.h"
+ #include "nir.h"
+ 
++/* The GPU server's (gpu-server/include/ps5wl_gpu_guest.h; weak: absent in any other process). */
++extern void ps5wl_gl_trim_register(void (*trim)(void)) __attribute__((weak));
++
++/*
++ * The current context lets go of textures deleted by another context, so that their memory goes even when it never draws again.  The
++ * GPU server deletes a guest's texture on a context of its own, and GL unbinds it only there: here it stays bound to its texture unit
++ * until something else is bound to that unit, and what the last draw used stays bound in the driver until the next draw.
++ */
++static void
++st_trim_current(void)
++{
++   GET_CURRENT_CONTEXT(ctx);
++
++   if (!ctx || !ctx->st)
++      return;
++   _mesa_glthread_finish(ctx);
++   FLUSH_VERTICES(ctx, 0, 0);
++
++   struct st_context *st = ctx->st;
++   struct pipe_context *pipe = st->pipe;
++   bool unbound = false;
++
++   for (unsigned u = 0; u < ctx->Texture.NumCurrentTexUsed; u++) {
++      struct gl_texture_unit *unit = &ctx->Texture.Unit[u];
++
++      for (unsigned i = 0; i < NUM_TEXTURE_TARGETS; i++) {
++         if (unit->CurrentTex[i] && unit->CurrentTex[i]->DeletePending) {
++            _mesa_reference_texobj(&unit->CurrentTex[i], ctx->Shared->DefaultTex[i]);
++            unit->_BoundTextures &= ~(1 << i);
++            unbound = true;
++         }
++      }
++   }
++   if (unbound) {
++      ctx->NewState |= _NEW_TEXTURE_OBJECT;
++      ctx->PopAttribState |= GL_TEXTURE_BIT;
++   }
++
++   /* the next draw binds what it uses again */
++   for (unsigned stage = 0; stage < ARRAY_SIZE(st->state.num_sampler_views); stage++) {
++      if (st->state.num_sampler_views[stage]) {
++         pipe->set_sampler_views(pipe, stage, 0, 0, st->state.num_sampler_views[stage], NULL);
++         st->state.num_sampler_views[stage] = 0;
++      }
++   }
++   ST_SET_STATE4(ctx->NewDriverState, ST_NEW_VS_SAMPLER_VIEWS, ST_NEW_TCS_SAMPLER_VIEWS,
++                 ST_NEW_TES_SAMPLER_VIEWS, ST_NEW_GS_SAMPLER_VIEWS);
++   ST_SET_STATE4(ctx->NewDriverState, ST_NEW_FS_SAMPLER_VIEWS, ST_NEW_CS_SAMPLER_VIEWS,
++                 ST_NEW_TS_SAMPLER_VIEWS, ST_NEW_MS_SAMPLER_VIEWS);
++
++   const struct pipe_framebuffer_state none = {0};
++   st_flush_bitmap_cache(st);
++   cso_set_framebuffer(st->cso_context, &none);
++   ST_SET_STATE(ctx->NewDriverState, ST_NEW_FB_STATE);
++
++   /* frees the views other contexts' deletions left here, and lets the driver give up its finished batches */
++   st_flush(st, NULL, 0);
++}
++
+ void
+ st_invalidate_buffers(struct st_context *st)
+ {
+@@ -727,6 +787,9 @@
+                                         BITFIELD_BIT(MESA_PRIM_PATCHES);
+    _mesa_set_active_states(ctx);
+ 
++   if (ps5wl_gl_trim_register)
++      ps5wl_gl_trim_register(st_trim_current);
++
+    return st;
+ }
+ 

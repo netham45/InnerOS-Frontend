@@ -847,9 +847,13 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   host-pointer BO it creates and its retirement (`ps5wl_host_pointer_imported` / `_retired`), and each holds the mapping in between; a lost
   queue never retires, so its pages are never proved free.  The core proves a Venus blob by id on any connection (RESOURCE_RETIRE kind 6
   GUEST_BLOB; no time limit while its context lives); CONTEXT_CLOSING (0x128) drops a closing context's devices first.  OpenGL storage
-  is proved by OWNER (or CLOSE), a 2D scanout's window by DUMB: like GUEST_BLOB they are DONE only once the pages are unmapped, not when
-  gpud lets go of them.  A create that fails answers only then too.  An earlier answer lets the guest hand the pages out again while they
-  are still claimed, and the next create on them is refused.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
+  has two proofs: OWNER (or CLOSE) is DONE once the last reference is gone, then PAGES (kind 7, by resource id, on any connection, answered
+  at once) once the pages are unmapped.  They are apart because something may use the pages for long: that must keep no other texture's
+  proof waiting (each connection has one OWNER proof at a time).  A 2D scanout's window (DUMB) and a create that fails answer only once
+  the pages are unmapped.  An earlier answer lets the guest hand the pages out again while they are still claimed, and the next create on
+  them is refused.  Pages still mapped after 100 ms are usually held by a guest's OpenGL context that no longer needs them (a deleted
+  texture bound to one of its texture units, the finished batches of an idle one): a proof worker then makes every context that is not in
+  use let go (`virgl_released_tick`, Mesa patch 0206), and again less and less often.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).
@@ -1068,7 +1072,7 @@ refusals are resource-scoped, and UNREF unmaps every window.
 ### Matching VirGL retirement proof
 
 Core and gpud ship together. VirGL boots only after `GET_PARAM(0x10A5)`
-returns `[1, 2]` (2: snapshot proofs). The private `RESOURCE_RETIRE(0x110)` command identifies
+returns `[1, 3]` (snapshot proofs; guest storage pages proved by PAGES). The private `RESOURCE_RETIRE(0x110)` command identifies
 the operation (importer detach, backing detach, final owner release,
 context close or dumb alias release), resource ID and transaction nonce.
 The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
