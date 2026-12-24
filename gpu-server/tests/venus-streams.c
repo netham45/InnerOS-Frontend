@@ -2810,6 +2810,10 @@ static void test_place_workers(void)
     assert(venus_place_get(&cur, &size));
     struct venus_place_config c = {0};
     c.automatic[VENUS_PLACE_RING] = c.automatic[VENUS_PLACE_WORKER] = true;
+    static struct venus_topo topo;
+    unsigned mismatches;
+    if (venus_place_probe(cur & ~(uint64_t)VENUS_PLACE_SYSTEM_CPUS & ~(uint64_t)VENUS_PLACE_GATED_CPUS, &topo, &mismatches))
+        c.topo = &topo; /* the threads decide with the topology of this machine, so the expected masks must too */
     const struct venus_place_decision ring = venus_place_decide(&c, VENUS_PLACE_RING, cur);
     const struct venus_place_decision worker = venus_place_decide(&c, VENUS_PLACE_WORKER, cur);
     if (ring.verdict != PLACE_REQUEST || worker.verdict != PLACE_REQUEST) {
