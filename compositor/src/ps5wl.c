@@ -714,6 +714,14 @@ static int ps5_lane_post(unsigned kind, const struct ps5wl_pad_event *events, un
 	return rc;
 }
 
+/* The system event thread: the app went to the background, or is about to be suspended or closed (backend/ps5/sysevent.h). */
+static void ps5_guest_storage(void *data, bool freeze, unsigned timeout_ms) {
+	struct tinywl_server *server = data;
+
+	if (server->session != NULL && ps5wl_session_guest_alive(ps5wl_st_state(server->session)))
+		(void)ps5wl_session_storage(freeze, timeout_ms);
+}
+
 static int ps5_lane_pad_present(unsigned slot, bool connected, const char *name) {
 	return ps5wl_session_pad_present(slot, connected, name);
 }
@@ -3141,6 +3149,7 @@ static int compositor_main(int argc, char *argv[]) {
 		hooks.lane_pad_present = ps5_lane_pad_present;
 		hooks.lane_pad_rumble = ps5_lane_pad_rumble;
 		hooks.pad_ds4_rumble = ps5_pad_ds4_rumble;
+		ps5_backend_set_storage_hook(ps5_guest_storage, &server);
 #endif
 		ps5_input_set_hooks(&hooks);
 	}

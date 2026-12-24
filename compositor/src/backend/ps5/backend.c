@@ -802,11 +802,31 @@ static const struct ps5_video_ops video_ops = {
 };
 static int sysevent_get_status(void *ctx, void *status) { (void)ctx; return sceSystemServiceGetStatus(status); }
 static int sysevent_receive(void *ctx, void *event) { (void)ctx; return sceSystemServiceReceiveEvent(event); }
+/* The console crashes an app that does not answer the suspend notification within 15 s. A freeze that takes longer goes on in the core. */
+#define PRE_SUSPEND_STORAGE_MS 12000
+static void (*storage_hook)(void *data, bool freeze, unsigned timeout_ms);
+static void *storage_data;
+void ps5_backend_set_storage_hook(void (*storage)(void *, bool, unsigned), void *data) {
+ storage_data = data; storage_hook = storage;
+}
+static void guest_storage(bool freeze, unsigned timeout_ms) { if (storage_hook) storage_hook(storage_data, freeze, timeout_ms); }
+/* In the background a close leaves about a second: start writing now. Also after a suspension, where it thaws the guest's disks. */
+static void sysevent_background(void *ctx) { (void)ctx; guest_storage(false, 0); }
+static void sysevent_pre_suspend(void *ctx) {
+ (void)ctx;
+ guest_storage(true, PRE_SUSPEND_STORAGE_MS);
+ (void)sceSystemServiceDeclareReadyForSuspend();
+}
+/* Nobody answers the notification any more. */
+static void sysevent_stopped(void *ctx) { (void)ctx; (void)sceSystemServiceDisableSuspendNotification(); }
 static const struct ps5_sysevent_api sysevent_sdk = {
  .get_status = sysevent_get_status, .receive = sysevent_receive, .log = recover_log,
+ .background = sysevent_background, .pre_suspend = sysevent_pre_suspend, .resumed = sysevent_background,
+ .stopped = sysevent_stopped,
 };
 static void sysevent_thread_init(void) {
  if (ps5_safety_thread_stack(6)) ps5log("sysevent thread sigaltstack failed errno=%d", errno);
+ (void)sceSystemServiceEnableSuspendNotification();   /* refused: a close kills the app without PS5_SYSEVENT_PRE_SUSPEND, the core's exit handler still puts the data on the disks */
 }
 
 /* The handle can no longer be trusted (a SubmitFlip failed, or revalidation found it dead): stop submitting and let

@@ -3622,6 +3622,13 @@ int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name) {
 	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
 }
 
+int ps5wl_session_storage(bool freeze, unsigned timeout_ms) {
+	struct lkl_ctl_storage_args args = { .size = sizeof(args), .cmd = freeze ? LKL_STORAGE_FREEZE : LKL_STORAGE_SYNC,
+		.timeout_ms = timeout_ms };
+
+	return ps5wl_core_ctl(LKL_CTL_STORAGE, &args);
+}
+
 int ps5wl_session_pad_ds4_rumble(unsigned slot, uint64_t addr, uint8_t strong, uint8_t weak) {
 	if (slot >= LKL_INPUT_GAMEPADS)
 		return -EINVAL;

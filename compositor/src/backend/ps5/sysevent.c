@@ -16,6 +16,19 @@ static size_t hex(char *out, size_t cap, const uint8_t *p, size_t n) {
  return at;
 }
 
+static void resumed(struct ps5_sysevent_state *s, const struct ps5_sysevent_api *api, void *ctx) {
+ if (!s->suspending) return;
+ s->suspending = false;
+ if (api->resumed) api->resumed(ctx);
+}
+static void lifecycle_event(struct ps5_sysevent_state *s, const struct ps5_sysevent_api *api, void *ctx, int32_t type) {
+ if (type == PS5_SYSEVENT_RESUME) resumed(s, api, ctx);
+ if (type != PS5_SYSEVENT_PRE_SUSPEND) return;
+ if (api->pre_suspend) api->pre_suspend(ctx);
+ s->suspending = true;
+ s->suspending_polls = 0;
+}
+
 void ps5_sysevent_init(struct ps5_sysevent_state *s) {
  memset(s, 0, sizeof(*s));
 }
@@ -57,6 +70,8 @@ void ps5_sysevent_poll(struct ps5_sysevent_state *s, const struct ps5_sysevent_a
   memcpy(s->status_raw, s->status, sizeof(s->status_raw));
  }
  if (!first && (overlaid != s->overlaid || background != s->background)) out->ui_changed = true;
+ if (s->suspending && ++s->suspending_polls >= PS5_SYSEVENT_UNSUSPENDED_POLLS) resumed(s, api, ctx);
+ if (background && !s->background && api->background) api->background(ctx);
  s->overlaid = overlaid; s->background = background;
  s->have_status = true;
  unsigned n = count > 0 ? (unsigned)count : 0;
@@ -83,6 +98,7 @@ void ps5_sysevent_poll(struct ps5_sysevent_state *s, const struct ps5_sysevent_a
    i + 1, n, (unsigned)i32(s->event), raw);
   api->log(ctx, line);
   ++s->events; ++out->events;
+  lifecycle_event(s, api, ctx, i32(s->event));
  }
  if (out->events || out->ui_changed) {
   if (out->ui_changed) {
@@ -125,6 +141,7 @@ static void *monitor_main(void *data) {
    sleep_ms(slice); slept += slice;
   }
  }
+ if (m->api.stopped) m->api.stopped(m->ctx);
  free(m);
  return NULL;
 }

@@ -16,6 +16,9 @@ int sceSystemServiceHideSplashScreen(void);
 /* Buffers are not SDK-typed here: layouts are in sysevent.h. */
 int sceSystemServiceGetStatus(void *status);
 int sceSystemServiceReceiveEvent(void *event);
+int sceSystemServiceEnableSuspendNotification(void);
+int sceSystemServiceDisableSuspendNotification(void);
+int sceSystemServiceDeclareReadyForSuspend(void);
 /* Payload Manager v0.5.2 src/process_mgr.c; natural SDK alignment. */
 struct ps5_app_info {
  uint32_t app_id; uint64_t unknown1; char title_id[14]; char unknown2[0x3c];
@@ -99,6 +102,9 @@ bool ps5_backend_render_done_pending(struct wlr_backend *);
 /* Called on the dispatch thread when a guest scanout frame arrives, before
  * scheduling its render, to avoid occupying VideoOut with an idle re-flip. */
 void ps5_backend_guest_present(struct wlr_backend *);
+/* Set once, before ps5_backend_create. The guest's written data goes to its disks; freeze: and its filesystems stay clean there until the
+ * next call without freeze. Called on the system event thread (sysevent.h); timeout_ms 0 = only start it. */
+void ps5_backend_set_storage_hook(void (*storage)(void *data, bool freeze, unsigned timeout_ms), void *data);
 /* VideoOut's real CLOCK_MONOTONIC flip-completion time, reported on dispatch. */
 void ps5_backend_set_vblank(struct wlr_backend *, void (*notify)(void *, uint64_t), void *);
 /* Frame watchdog (zc_scanout.c's 50 ms timer, dispatch thread): reports once a commit/flip that has been pending for 100 ms, with the stage and the thread it waits on. */

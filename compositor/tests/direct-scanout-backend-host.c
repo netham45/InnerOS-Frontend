@@ -235,6 +235,9 @@ static bool was_unmapped(const void *a) {
 /* ---- the rest of the console ---- */
 int sceSystemServiceHideSplashScreen(void) { return 0; }
 int sceSystemServiceGetStatus(void *s) { (void)s; return -1; }
+int sceSystemServiceEnableSuspendNotification(void) { return 0; }
+int sceSystemServiceDisableSuspendNotification(void) { return 0; }
+int sceSystemServiceDeclareReadyForSuspend(void) { return 0; }
 int sceSystemServiceReceiveEvent(void *e) { (void)e; return -1; }
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 7; }
 int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; info->app_id = 7; return 0; }

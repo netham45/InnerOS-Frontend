@@ -58,7 +58,13 @@ static void logf_(void *ctx, const char *line) {
  if (nlines < 256) snprintf(lines[nlines++], sizeof(lines[0]), "%s", line);
  pthread_mutex_unlock(&mu);
 }
-static const struct ps5_sysevent_api api = { get_status, receive, logf_ };
+static unsigned backgrounds, pre_suspends, resumes;
+static void background_(void *ctx) { (void)ctx; ++backgrounds; }
+static void pre_suspend_(void *ctx) { (void)ctx; ++pre_suspends; }
+static void resumed_(void *ctx) { (void)ctx; ++resumes; }
+static atomic_uint stops;
+static void stopped_(void *ctx) { (void)ctx; atomic_fetch_add(&stops, 1); }
+static const struct ps5_sysevent_api api = { get_status, receive, logf_, background_, pre_suspend_, resumed_, stopped_ };
 
 static bool has(const char *needle) {
  for (unsigned i = 0; i < nlines; ++i) if (strstr(lines[i], needle)) return true;
@@ -139,6 +145,45 @@ static void test_poll(void) {
  puts("PASS sysevent poll: raw event log, revalidation signal, status/receive failures, cap");
 }
 
+static void poll_event(struct ps5_sysevent_state *s, int32_t type) {
+ struct ps5_sysevent_result r;
+ sc.event_num = type != 0; sc.types[0] = type;
+ ps5_sysevent_poll(s, &api, NULL, &r);
+ sc.event_num = 0;
+}
+static void test_lifecycle(void) {
+ struct ps5_sysevent_state *s = calloc(1, sizeof(*s));
+ reset(); ps5_sysevent_init(s);
+ backgrounds = pre_suspends = resumes = 0;
+
+ /* to the background and back, twice: told once each time, nothing about a suspension */
+ for (unsigned i = 0; i < 2; ++i) {
+  sc.background = 1; poll_event(s, 0); poll_event(s, 0);
+  sc.background = 0; poll_event(s, 0);
+ }
+ assert(backgrounds == 2 && !pre_suspends && !resumes);
+
+ /* rest mode: suspended after the answer, the resume event ends it; a second resume event is nothing new */
+ poll_event(s, PS5_SYSEVENT_PRE_SUSPEND);
+ assert(pre_suspends == 1 && !resumes);
+ poll_event(s, 0);
+ assert(!resumes);
+ poll_event(s, PS5_SYSEVENT_RESUME);
+ poll_event(s, PS5_SYSEVENT_RESUME);
+ assert(resumes == 1);
+
+ /* the console did not go through with it: running on for PS5_SYSEVENT_UNSUSPENDED_POLLS polls ends it too */
+ poll_event(s, PS5_SYSEVENT_PRE_SUSPEND);
+ for (unsigned i = 0; i < PS5_SYSEVENT_UNSUSPENDED_POLLS - 1; ++i) poll_event(s, 0);
+ assert(pre_suspends == 2 && resumes == 1);
+ poll_event(s, 0);
+ assert(resumes == 2);
+ for (unsigned i = 0; i < PS5_SYSEVENT_UNSUSPENDED_POLLS; ++i) poll_event(s, 0);
+ assert(resumes == 2);
+ free(s);
+ puts("PASS sysevent lifecycle: background, pre-suspend, resume by event and by running on");
+}
+
 static atomic_uint thread_inits;
 static void thread_init(void) { atomic_fetch_add(&thread_inits, 1); }
 static void nap(unsigned ms) { struct timespec t = { 0, (long)ms * 1000000L }; nanosleep(&t, NULL); }
@@ -164,12 +209,13 @@ static void test_monitor(void) {
  nap(100);
  const unsigned stopped = calls_now();
  nap(100);
- assert(calls_now() == stopped);                  /* the thread has exited (and freed the monitor) */
+ assert(calls_now() == stopped && atomic_load(&stops) == 1);                  /* the thread has exited (and freed the monitor) */
  puts("PASS sysevent monitor: generation published on events, steady state quiet, stop ends the thread");
 }
 
 int main(void) {
  test_poll();
+ test_lifecycle();
  test_monitor();
  puts("SYSEVENT PASS");
  return 0;
