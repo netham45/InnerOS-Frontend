@@ -8,6 +8,17 @@
 
 _Static_assert(PS5_POINTER_BLOCK * 4 == 256, "a block is 256 bytes");
 
+#ifdef PS5WL_LINEAR_PICTURES
+/* The test bed: its software Vulkan driver renders the screen buffers in plain rows.  A block is still handled in the display's pixel order. */
+static uint32_t *block_at(const struct ps5_pointer_picture *pic, int x, int y) { return pic->pixels + (size_t)y * 8 * pic->width + (size_t)x * 8; }
+static void block_drop(const struct ps5_pointer_picture *pic, const uint32_t *mem) { (void)pic; (void)mem; }
+static void block_load(const struct ps5_pointer_picture *pic, uint32_t *out, uint32_t *mem) {
+	for (uint32_t y = 0; y < 8; y++) for (uint32_t x = 0; x < 8; x++) out[tile_offset(x, y)] = mem[(size_t)y * pic->width + x];
+}
+static void block_store(const struct ps5_pointer_picture *pic, uint32_t *mem, const uint32_t *in) {
+	for (uint32_t y = 0; y < 8; y++) for (uint32_t x = 0; x < 8; x++) mem[(size_t)y * pic->width + x] = in[tile_offset(x, y)];
+}
+#else
 /* The block at (x, y), both in blocks. */
 static uint32_t *block_at(const struct ps5_pointer_picture *pic, int x, int y) {
 	const uint32_t pitch = (pic->width + 127) / 128 * 128, px = (uint32_t)x * 8, py = (uint32_t)y * 8;
@@ -16,17 +27,21 @@ static uint32_t *block_at(const struct ps5_pointer_picture *pic, int x, int y) {
 
 /* The memory may be write-combined or cached, and what the GPU wrote there may be newer than a cached copy: the lines are dropped before they are read.  Streaming loads read
  * write-combined memory a line at a time, and streaming stores leave nothing behind in the cache for the display to miss. */
-static void block_drop(const uint32_t *mem) {
+static void block_drop(const struct ps5_pointer_picture *pic, const uint32_t *mem) {
+	(void)pic;
 	for (unsigned i = 0; i < PS5_POINTER_BLOCK; i += 16) _mm_clflush(mem + i);
 }
-__attribute__((target("sse4.1"))) static void block_load(uint32_t *out, uint32_t *mem) {
+__attribute__((target("sse4.1"))) static void block_load(const struct ps5_pointer_picture *pic, uint32_t *out, uint32_t *mem) {
+	(void)pic;
 	for (unsigned i = 0; i < PS5_POINTER_BLOCK; i += 4)
 		_mm_storeu_si128((__m128i *)(void *)(out + i), _mm_stream_load_si128((__m128i *)(void *)(mem + i)));
 }
-static void block_store(uint32_t *mem, const uint32_t *in) {
+static void block_store(const struct ps5_pointer_picture *pic, uint32_t *mem, const uint32_t *in) {
+	(void)pic;
 	for (unsigned i = 0; i < PS5_POINTER_BLOCK; i += 4)
 		_mm_stream_si128((__m128i *)(void *)(mem + i), _mm_loadu_si128((const __m128i *)(const void *)(in + i)));
 }
+#endif
 
 static bool kept_reserve(struct ps5_pointer_kept *k, size_t blocks) {
 	if (blocks <= k->blocks) return true;
@@ -135,9 +150,9 @@ static bool paint(struct ps5_pointer *p, struct ps5_pointer_spot *s, bool draw) 
 		if (!kept_reserve(&p->spare, (size_t)new.w * (size_t)new.h)) new = (struct rect){0};
 	}
 	if (!old.w && !new.w) return false;
-	for (int y = 0; y < new.h; y++) for (int x = 0; x < new.w; x++) block_drop(block_at(pic, new.x + x, new.y + y));
+	for (int y = 0; y < new.h; y++) for (int x = 0; x < new.w; x++) block_drop(pic, block_at(pic, new.x + x, new.y + y));
 	for (int y = 0; y < old.h; y++) for (int x = 0; x < old.w; x++)
-		if (!in_blocks(&new, old.x + x, old.y + y)) block_drop(block_at(pic, old.x + x, old.y + y));
+		if (!in_blocks(&new, old.x + x, old.y + y)) block_drop(pic, block_at(pic, old.x + x, old.y + y));
 	_mm_mfence();
 	bool changed = false;
 	uint32_t now[PS5_POINTER_BLOCK], own[PS5_POINTER_BLOCK];
@@ -146,19 +161,19 @@ static bool paint(struct ps5_pointer *p, struct ps5_pointer_spot *s, bool draw) 
 		uint32_t *const mem = block_at(pic, bx, by);
 		uint32_t *const under = p->spare.under + ((size_t)y * (size_t)new.w + (size_t)x) * PS5_POINTER_BLOCK;
 		uint32_t *const drawn = p->spare.drawn + ((size_t)y * (size_t)new.w + (size_t)x) * PS5_POINTER_BLOCK;
-		block_load(now, mem);
+		block_load(pic, now, mem);
 		if (in_blocks(&old, bx, by)) own_pixels(s, (size_t)(by - old.y) * (size_t)old.w + (size_t)(bx - old.x), now, under);
 		else memcpy(under, now, sizeof(now));
 		overlay(p, pic, &r, bx, by, under, drawn);
-		if (memcmp(now, drawn, sizeof(now))) { block_store(mem, drawn); changed = true; }
+		if (memcmp(now, drawn, sizeof(now))) { block_store(pic, mem, drawn); changed = true; }
 	}
 	for (int y = 0; y < old.h; y++) for (int x = 0; x < old.w; x++) {
 		const int bx = old.x + x, by = old.y + y;
 		if (in_blocks(&new, bx, by)) continue;
 		uint32_t *const mem = block_at(pic, bx, by);
-		block_load(now, mem);
+		block_load(pic, now, mem);
 		own_pixels(s, (size_t)y * (size_t)old.w + (size_t)x, now, own);
-		if (memcmp(now, own, sizeof(now))) { block_store(mem, own); changed = true; }
+		if (memcmp(now, own, sizeof(now))) { block_store(pic, mem, own); changed = true; }
 	}
 	_mm_mfence();
 	if (new.w) {
