@@ -11,7 +11,9 @@ sent earlier gives the guest pages it hands out again at once, and gpud refuses 
 - a connection that closes its context (CLOSE) proves no page early either;
 - a texture that a context sampled, and then dropped, comes back although nothing else is ever bound to that texture unit, whether the
   context goes on submitting or goes idle (pf296: KWin's effect textures never came back), and when it was another GL context of the same
-  connection that sampled it and only the connection's current one goes on (a program with several).
+  connection that sampled it and only the connection's current one goes on (a program with several);
+- a texture comes back while an idle context has it on its list of needed barriers (Mesa patch 0208): that context copied from it while another
+  one sampled it.  Both contexts draw on afterwards.
 It needs a Zink that takes guest storage (Mesa patch 0198) and a Vulkan driver, or a layer over lavapipe, that reports host-pointer imports
 to gpud as the PS5's RADV does; exit 77 without them.
 """
@@ -27,6 +29,9 @@ import time
 spec = importlib.util.spec_from_file_location('guest_pages', Path(__file__).with_name('vtest-guest-pages.py'))
 gp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gp)
+spec = importlib.util.spec_from_file_location('gl_draw', Path(__file__).with_name('vtest-gl-draw.py'))
+gl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gl)
 SUBMIT_CMD, ATTACH_GLOBAL, CREATE_GLOBAL, GET_STATUS = 6, 0x101, 0x102, 0x109
 PARAM_RETIRE_PROOF = 0x10A5
 REF, OWNER, CLOSE, PAGES, DONE, PENDING = 1, 3, 4, 7, 0, 1
@@ -171,7 +176,51 @@ def main():
             gp.check('a texture the %s context no longer samples comes back' % name, seconds is not None, 'after %s s' % seconds)
             if seconds is None:
                 break
+
         submit([SET_SUB_CTX | 1 << 16, 0])
+
+        OBJ_SAMPLER_STATE, BIND_SAMPLER_STATES = 7, 18
+        cmd, f = gl.cmd, gl.f
+        for conn, rt in ((busy, 920), (anchor, 930)):    # a 16x16 target and a program that samples unit 0, in either context
+            assert gl.status(conn, CREATE_GLOBAL, [rt, 2, gl.FORMAT_B8G8R8A8, 0xa, 16, 16, 1, 1, 0, 0, 0]) == 0
+            assert gl.status(conn, CREATE_GLOBAL, [rt + 1, 0, gl.FORMAT_R8, 1 << 4, 64, 1, 1, 1, 0, 0, 0]) == 0
+            quad = [f(v) for v in (-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1)]
+            setup = (cmd(gl.CREATE_OBJECT, gl.OBJ_SURFACE, [1, rt, gl.FORMAT_B8G8R8A8, 0, 0]) +
+                     cmd(gl.CREATE_OBJECT, gl.OBJ_BLEND, [2, 0, 0, 0xf << 27] + [0] * 7) + cmd(gl.CREATE_OBJECT, gl.OBJ_DSA, [3, 0, 0, 0, 0]) +
+                     cmd(gl.CREATE_OBJECT, gl.OBJ_RASTERIZER, [4, (1 << 1) | (1 << 29), f(1.0), 0, 0, f(1.0), 0, 0, 0]) +
+                     cmd(gl.CREATE_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [5, 0, 0, 0, gl.FORMAT_R32G32B32A32_FLOAT]) +
+                     cmd(gl.CREATE_OBJECT, OBJ_SAMPLER_STATE, [8, 0, 0, 0, 0, 0, 0, 0, 0]) +
+                     cmd(gl.BIND_OBJECT, gl.OBJ_BLEND, [2]) + cmd(gl.BIND_OBJECT, gl.OBJ_DSA, [3]) + cmd(gl.BIND_OBJECT, gl.OBJ_RASTERIZER, [4]) +
+                     cmd(gl.BIND_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [5]) + cmd(BIND_SAMPLER_STATES, 0, [1, 0, 8]) +
+                     cmd(gl.SET_FRAMEBUFFER, 0, [1, 0, 1]) + cmd(gl.SET_VIEWPORT, 0, [0, f(8), f(8), f(0.5), f(8), f(8), f(0.5)]) +
+                     cmd(gl.INLINE_WRITE, 0, [rt + 1, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1] + quad) + cmd(gl.SET_VERTEX_BUFFERS, 0, [16, 0, rt + 1]) +
+                     gl.shader(6, 0, gl.VS) + cmd(gl.BIND_SHADER, 0, [6, 0]) +
+                     gl.shader(7, 1, 'FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n'
+                                     'IMM[0] FLT32 {0.5, 0.5, 0.0, 0.0}\n  0: TEX TEMP[0], IMM[0], SAMP[0], 2D\n  1: MOV OUT[0], TEMP[0]\n  2: END\n') +
+                     cmd(gl.BIND_SHADER, 0, [7, 1]))
+            assert gl.submit(conn, setup) == 0
+
+        def sample(conn, ident):
+            """Creates the texture's view and draws with it."""
+            assert gl.submit(conn, cmd(CREATE_OBJECT, VIEW, [ident, ident, 67 | 2 << 24, 0, 0, 0x688]) + cmd(SET_SAMPLER_VIEWS, 0, [1, 0, ident]) +
+                             cmd(gl.DRAW_VBO, 0, [0, 4, 5, 0, 1, 0, 0, 0, 0, 0, 3, 0])) == 0
+
+        def forget(conn, ident):
+            return gl.submit(conn, cmd(SET_SAMPLER_VIEWS, 0, [1, 0, 0]) + cmd(DESTROY_OBJECT, VIEW, [ident]))
+
+        assert create(anchor, 912, 5) == 0
+        busy.send(ATTACH_GLOBAL, [912])
+        assert busy.recv(ATTACH_GLOBAL, 1) == (0,)
+        sample(busy, 912)
+        assert gl.submit(anchor, [RESOURCE_COPY_REGION | 13 << 16, 11, 0, 0, 0, 0, 912, 0, 0, 0, 0, W, H, 1]) == 0
+        assert forget(busy, 912) == 0
+        assert retire(busy, REF, 912)[0] == DONE and retire(anchor, OWNER, 912)[0] == DONE
+        seconds = released(912, 5)
+        gp.check('a texture on an idle context\'s barrier list comes back', seconds is not None, 'after %s s' % seconds)
+        for conn, ident in ((anchor, 11), (busy, 12)):
+            sample(conn, ident)
+            assert forget(conn, ident) == 0
+        gp.check('both contexts draw on', server.poll() is None)
     finally:
         server.terminate()
         try:
