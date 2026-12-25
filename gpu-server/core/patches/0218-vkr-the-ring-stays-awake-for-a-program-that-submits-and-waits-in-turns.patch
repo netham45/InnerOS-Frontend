@@ -1,0 +1,68 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring stays awake for a program that submits and waits in turns
+
+A small upload that waits for its fence took 0.5 to 0.8 ms.  The program's driver looks at the fence for some microseconds and then sleeps 160 us; meanwhile the ring thread, idle for more than 20 us, had begun to nap itself, and the next submission waited for the end of that nap.
+
+After two idle times of 20 to 500 us in a row the ring thread now spins for up to 500 us; a longer one brings the 20 us back.  tests/venus-ring-bench.c with a command every 270 us, kvmhost: from the submission to the ring's head 72 -> 3 us (median).  The thread uses most of a CPU while a program does this (12 -> 70-93 %), and no more than before with a command every 2 ms.
+
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -186,12 +186,22 @@
+  * the last submission (all in venus_tick() units): spin on the tail word with
+  * no syscall, then sleep in short steps, then in coarser ones. The guest sets
+  * the ring idle (and notifies through the condvar) only after idle_timeout,
+- * which is longer than all of these. */
++ * which is longer than all of these.
++ *
++ * A program that submits and waits in turns (uploads, one after another) lets the
++ * ring go idle each time, for as long as its driver sleeps between two looks at
++ * the fence (160 us and the timer's delay). A nap here then delays every one of
++ * its submissions, and an answer that misses the driver's first looks costs it
++ * another such sleep. Two idle times in a row of this kind, and the spin lasts
++ * for the next one; a longer idle time ends that. */
+ struct vkr_ring_poll {
+    uint64_t spin, fine, fine_sleep_ns, coarse_sleep_ns;
++   uint64_t spin_short, spin_turns;
++   unsigned turns;
+ };
+ 
+ #define VKR_RING_SPIN_NS 20000
++#define VKR_RING_SPIN_TURNS_NS 500000
+ #define VKR_RING_FINE_NS 200000
+ #define VKR_RING_FINE_SLEEP_NS 25000
+ #define VKR_RING_COARSE_SLEEP_NS 50000
+@@ -199,12 +209,24 @@
+ static void
+ vkr_ring_poll_init(struct vkr_ring_poll *poll)
+ {
+-   poll->spin = venus_ns_to_ticks(VKR_RING_SPIN_NS);
++   poll->spin = poll->spin_short = venus_ns_to_ticks(VKR_RING_SPIN_NS);
++   poll->spin_turns = venus_ns_to_ticks(VKR_RING_SPIN_TURNS_NS);
++   poll->turns = 0;
+    poll->fine = venus_ns_to_ticks(VKR_RING_FINE_NS);
+    poll->fine_sleep_ns = VKR_RING_FINE_SLEEP_NS;
+    poll->coarse_sleep_ns = VKR_RING_COARSE_SLEEP_NS;
+ }
+ 
++/* The ring was idle this long before the submission it has now. */
++static void
++vkr_ring_poll_note(struct vkr_ring_poll *poll, uint64_t idle)
++{
++   if (idle <= poll->spin_short)
++      return;
++   poll->turns = idle <= poll->spin_turns ? MIN2(poll->turns + 1, 2) : 0;
++   poll->spin = poll->turns == 2 ? poll->spin_turns : poll->spin_short;
++}
++
+ static void
+ vkr_ring_relax(struct vkr_ring *ring, uint64_t last_submit, const struct vkr_ring_poll *poll)
+ {
+@@ -598,6 +620,7 @@
+          if (notify_tick && notify_tick <= picked)
+             venus_span_add(&metrics.notify, picked - notify_tick);
+          notify_tick = 0;
++         vkr_ring_poll_note(&poll, picked - last_submit);
+ 
+          const uint32_t ring_head = ring->buffer.cur;
+ #if PS5WL_PF
