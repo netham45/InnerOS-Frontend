@@ -26,7 +26,6 @@
 
 #define MIB ((size_t)1 << 20)
 static int dmem_fd, map_calls, fail_map_at, fail_unmap, fail_reserve_fixed, enable_calls, munmap_calls, room_calls, no_room, no_high, spares;
-static uint64_t tables;     /* what the last map asked the page-table pool for */
 #define LOW_END ((uintptr_t)0x800000000)          /* the system's default window ends here; above it a range needs an address */
 #define RADV_END ((uintptr_t)0x8000000000)        /* the PRT aperture and RADV's device-memory region lie below this */
 #define LOW_HOLE ((size_t)12 << 30)               /* the largest hole of the default window on the console */
@@ -45,9 +44,8 @@ int ps5wl_gpud_guest_enable(const struct ps5wl_gpud_guest_ops *o, void *opaque)
 int ps5wl_core_ctl(unsigned op, void *args)
 {
     struct lkl_ctl_ram_args *a = args;
-    if (op != LKL_CTL_RAM || a->cmd != LKL_RAM_MAP_ROOM || (a->donated % (2 * MIB) && a->donated != MIB)) return -ENOSYS;
+    if (op != LKL_CTL_RAM || a->cmd != LKL_RAM_MAP_ROOM || !a->donated) return -ENOSYS;
     room_calls++;
-    tables = a->donated / (2 * MIB);
     a->taken = no_room ? 0 : 1;
     return 0;
 }
@@ -197,12 +195,6 @@ int main(void)
     /* An aligned reservation: 2 MiB ranges line up with the donated 2 MiB blocks. */
     void *wide = NULL;
     CHECK(ops.reserve(NULL, 4 * MIB, 2 * MIB, &wide) == 0 && !((uintptr_t)wide & (2 * MIB - 1)));
-    /* What a map asks of the page-table pool: nothing for whole 2 MiB blocks of memory at 2 MiB of addresses, one table for each block besides. */
-    CHECK(ops.map(NULL, wide, 4 * MIB, 4 * MIB) == 0 && tables == 0);                       /* extent 1 is 2 MiB aligned */
-    CHECK(ops.map(NULL, (uint8_t *)wide + 0x10000, 4 * MIB + 0x10000, 3 * MIB) == 0 && tables == 2);   /* lined up, two partial ends */
-    CHECK(ops.map(NULL, (uint8_t *)wide + 0x10000, 4 * MIB + 0x10000, 0x4000) == 0 && tables == 1);
-    CHECK(ops.map(NULL, wide, 0, 4 * MIB) == 0 && tables == 2);                             /* extent 0 lies 1 MiB off: a table for every block */
-    CHECK(ops.map(NULL, wide, 2 * MIB, 4 * MIB) == 0 && tables == 1);                       /* across both: only the half in extent 0 */
     /* gpud's arena finds a range although the default window has no hole for it, outside what RADV places itself. */
     void *arena = NULL;
     CHECK(ops.reserve(NULL, (uint64_t)16 << 30, 64 * MIB, &arena) == 0 && (uintptr_t)arena >= RADV_END && !((uintptr_t)arena & (64 * MIB - 1)));

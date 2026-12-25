@@ -44,6 +44,11 @@ if [ "${PS5WL_SESSION_CASE:-both}" = both ]; then
         "$ROOT/compositor/src/backend/ps5/guest_clock.c" -o "$T/guest-clock"
     echo "== host/guest timestamp conversion"; "$T/guest-clock"
 fi
+if [ "${PS5WL_SESSION_CASE:-both}" = both ]; then
+    clang -O1 -g -std=gnu11 -Wall -Wextra -DPS5WL_PS5=1 -DPS5WL_SESSION=1 $INC "-I$ROOT/gpu-server/include" "-I$ROOT/compositor/src" \
+        "$ROOT/compositor/tests/session-dumb-adapter.c" "$ROOT/compositor/src/session_ps5_dumb.c" -o "$T/guest-pages"
+    echo "== guest pages mapped for the GPU"; "$T/guest-pages"
+fi
 if [ "${PS5WL_SESSION_CASE:-both}" = window ]; then
     clang $COMMON -DPS5WL_DONATE_MIB=3072 -DPS5WL_DONATE_EXTENT_MIB=256 $SRC $IN/ps5wl_donate.c -o "$T/window" $LIBS
     echo "== with 3072 MiB windowed donation"; "$T/window"

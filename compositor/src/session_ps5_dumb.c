@@ -23,7 +23,6 @@
 #define GUEST_PROT_CPU_GPU_RW 0x33
 #define GUEST_MAP_FIXED 0x10
 #define GUEST_PAGE 0x4000u
-#define LEAF_BYTES ((uint64_t)2 << 20)
 /* Where the search for a guest range starts: above everything else the process places (the system's default window below 0x800000000 with RADV's 32-bit
  * window in it, the PRT aperture at 0x1000000000 and RADV's device-memory region up to here), and far below 2^47, the end of what the GPU reaches.  The
  * default window has no hole for gpud's arena, and guest ranges there would take the addresses RADV's 32-bit buffers need. */
@@ -48,7 +47,7 @@ static struct {
 /* 2 MiB of direct memory of this process, zeroed, that stands behind every address gpud keeps without guest pages: a GPU access to a hole stops
  * the PS5's GPU for good, and games read memory they freed (gpu-server/core/gpud_guest_va.h).  At its own offset in each 2 MiB of addresses, so a
  * whole 2 MiB is one large leaf.  -1: there is none, and such addresses are holes. */
-#define SPARE_BYTES LEAF_BYTES
+#define SPARE_BYTES ((uint64_t)2 << 20)
 #define SPARE_TYPE 12          /* the type of RADV's and the display's memory */
 static int64_t spare = -1;
 
@@ -99,8 +98,8 @@ static int guest_reserve(void *opaque, uint64_t bytes, uint64_t alignment, void 
     return 0;
 }
 
-/* The system's page-table pool (domain 0, fixed size, shared with the whole OS) can take the tables of a mapping of `bytes`, one per 2 MiB and
- * one more, and still keep its floor.  Refusing here fails one GPU allocation; an empty pool panics the console. */
+/* The title's page-table pool (16384 pages of its own) has one for each 2 MiB of a mapping of `bytes` and one more.  The kernel reserves one for
+ * every 2 MiB of addresses with memory behind it, a large leaf too, and refuses a mapping that does not fit. */
 static bool map_room(uint64_t bytes)
 {
     struct lkl_ctl_ram_args args = {.size = sizeof(args), .cmd = LKL_RAM_MAP_ROOM, .donated = bytes};
@@ -125,37 +124,13 @@ static uint64_t guest_piece(uint64_t offset, uint64_t bytes, int64_t *phys)
     return 0;
 }
 
-/* The page-table pages the views of [offset, offset + bytes) at va can take: a whole 2 MiB of addresses over 2 MiB of memory at the same offset in
- * its own 2 MiB is one large leaf and takes none (3 GiB of them took 3 pages on the console), every other 2 MiB block touched takes one, and
- * each GiB one more above them. */
-static uint64_t guest_tables(uintptr_t va, uint64_t offset, uint64_t bytes)
-{
-    uint64_t tables = bytes >> 30;
-    while (bytes) {
-        int64_t phys;
-        const uint64_t seg = guest_piece(offset, bytes, &phys);
-        if (!seg) break;
-        const uint64_t blocks = ((va + seg - 1) >> 21) - (va >> 21) + 1;
-        if ((va ^ (uint64_t)phys) & (LEAF_BYTES - 1)) {
-            tables += blocks;
-        } else {
-            const bool head = va & (LEAF_BYTES - 1), tail = (va + seg) & (LEAF_BYTES - 1);
-            tables += blocks == 1 ? head || tail : (uint64_t)head + tail;
-        }
-        va += seg;
-        offset += seg;
-        bytes -= seg;
-    }
-    return tables;
-}
-
 static int guest_map(void *opaque, void *va, uint64_t offset, uint64_t bytes)
 {
     (void)opaque;
     if (!bytes || !page_aligned(offset) || !page_aligned(bytes) || !page_aligned((uintptr_t)va) ||
         offset > guest.guest_bytes || bytes > guest.guest_bytes - offset)
         return -EINVAL;
-    if (!map_room(guest_tables((uintptr_t)va, offset, bytes) * LEAF_BYTES)) return -ENOMEM;
+    if (!map_room(bytes)) return -ENOMEM;
     uint8_t *cursor = va;
     while (bytes) {
         int64_t phys;
