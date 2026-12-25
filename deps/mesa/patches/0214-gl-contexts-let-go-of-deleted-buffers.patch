@@ -1,0 +1,161 @@
+A GL context lets go of the buffers another context deleted, when the GPU server asks.
+
+0206 and 0211 did this for textures.  A buffer of a guest program (guest RAM) stayed in use after the server had deleted it (a 1 MiB index
+buffer of Weston, until Weston ended):
+
+ - every vertex array keeps the buffers it was last drawn with, one that is seldom used for as long as the program runs; uniform binding
+   points do, too, and so do storage and atomic buffers and image units;
+ - what the last draw used stays bound in the driver until the next draw;
+ - a buffer belongs to the context that created it: deleted in another one, it waits for its own to create or delete a buffer.
+
+st_trim_current now unbinds the driver's vertex, uniform and storage buffers and its images (the next draw binds what it uses), takes
+deleted buffers out of all vertex arrays and binding points, and releases the context's own deleted ones.
+
+--- a/src/mesa/main/bufferobj.c
++++ b/src/mesa/main/bufferobj.c
+@@ -1946,6 +1946,71 @@
+ }
+ 
+ 
++static void
++unbind_deleted_from_vao(void *data, void *userData)
++{
++   struct gl_context *ctx = (struct gl_context *)userData;
++   struct gl_vertex_array_object *vao = (struct gl_vertex_array_object *)data;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(vao->BufferBinding); i++) {
++      if (vao->BufferBinding[i].BufferObj && vao->BufferBinding[i].BufferObj->DeletePending)
++         unbind(ctx, vao, i, vao->BufferBinding[i].BufferObj);
++   }
++   if (vao->IndexBufferObj && vao->IndexBufferObj->DeletePending)
++      _mesa_reference_buffer_object(ctx, &vao->IndexBufferObj, NULL);
++}
++
++/**
++ * Lets go of the buffers another context deleted.  glDeleteBuffers unbinds a buffer in its own context only: here it stays bound in every
++ * vertex array and to every other binding point that had it, until something else is bound there.  And a buffer this context created
++ * waits for it to create or delete another one (unreference_zombie_buffers_for_ctx).
++ */
++void
++_mesa_release_deleted_buffers(struct gl_context *ctx)
++{
++   _mesa_HashWalk(&ctx->Array.Objects, unbind_deleted_from_vao, ctx);
++   unbind_deleted_from_vao(ctx->Array.DefaultVAO, ctx);
++
++   for (unsigned i = 0; i < ctx->Const.MaxUniformBufferBindings; i++) {
++      struct gl_buffer_object *buf = ctx->UniformBufferBindings[i].BufferObject;
++      if (buf && buf->DeletePending)
++         bind_uniform_buffer(ctx, i, NULL, -1, -1, GL_TRUE);
++   }
++   for (unsigned i = 0; i < ctx->Const.MaxShaderStorageBufferBindings; i++) {
++      struct gl_buffer_object *buf = ctx->ShaderStorageBufferBindings[i].BufferObject;
++      if (buf && buf->DeletePending)
++         bind_shader_storage_buffer(ctx, i, NULL, -1, -1, GL_TRUE);
++   }
++   for (unsigned i = 0; i < ctx->Const.MaxAtomicBufferBindings; i++) {
++      struct gl_buffer_object *buf = ctx->AtomicBufferBindings[i].BufferObject;
++      if (buf && buf->DeletePending)
++         bind_atomic_buffer(ctx, i, NULL, -1, -1, GL_TRUE);
++   }
++
++   struct gl_transform_feedback_object *xfb = ctx->TransformFeedback.CurrentObject;
++   for (unsigned i = 0; i < MAX_FEEDBACK_BUFFERS && !xfb->Active; i++) {
++      if (xfb->Buffers[i] && xfb->Buffers[i]->DeletePending)
++         _mesa_set_transform_feedback_binding(ctx, xfb, i, NULL, 0, 0);
++   }
++
++   struct gl_buffer_object **points[] = {
++      &ctx->Array.ArrayBufferObj, &ctx->DrawIndirectBuffer, &ctx->ParameterBuffer, &ctx->DispatchIndirectBuffer,
++      &ctx->CopyReadBuffer, &ctx->CopyWriteBuffer, &ctx->TransformFeedback.CurrentBuffer, &ctx->UniformBuffer,
++      &ctx->ShaderStorageBuffer, &ctx->AtomicBuffer, &ctx->Pack.BufferObj, &ctx->Unpack.BufferObj,
++      &ctx->Texture.BufferObject, &ctx->ExternalVirtualMemoryBuffer, &ctx->QueryBuffer,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(points); i++) {
++      if (*points[i] && (*points[i])->DeletePending)
++         _mesa_reference_buffer_object(ctx, points[i], NULL);
++   }
++
++   _mesa_HashLockMaybeLocked(&ctx->Shared->BufferObjects,
++                             ctx->BufferObjectsLocked);
++   unreference_zombie_buffers_for_ctx(ctx);
++   _mesa_HashUnlockMaybeLocked(&ctx->Shared->BufferObjects,
++                               ctx->BufferObjectsLocked);
++}
++
+ /**
+  * This is the implementation for glGenBuffers and glCreateBuffers. It is not
+  * exposed to the rest of Mesa to encourage the use of nameless buffers in
+--- a/src/mesa/main/bufferobj.h
++++ b/src/mesa/main/bufferobj.h
+@@ -223,6 +223,9 @@
+                                 struct gl_buffer_object *bufObj);
+ 
+ extern void
++_mesa_release_deleted_buffers(struct gl_context *ctx);
++
++extern void
+ _mesa_ClearBufferSubData_sw(struct gl_context *ctx,
+                             GLintptr offset, GLsizeiptr size,
+                             const GLvoid *clearValue,
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -27,10 +27,12 @@
+ 
+ 
+ #include "main/accum.h"
++#include "main/bufferobj.h"
+ #include "main/context.h"
+ #include "main/debug_output.h"
+ #include "main/framebuffer.h"
+ #include "main/glthread.h"
++#include "main/shaderimage.h"
+ #include "main/shaderobj.h"
+ #include "main/state.h"
+ #include "main/texobj.h"
+@@ -77,9 +79,9 @@
+ extern void ps5wl_gl_trim_register(void (*trim)(void)) __attribute__((weak));
+ 
+ /*
+- * The current context lets go of textures deleted by another context, so that their memory goes even when it never draws again.  The
+- * GPU server deletes a guest's texture on a context of its own, and GL unbinds it only there: here it stays bound to its texture unit
+- * until something else is bound to that unit, and what the last draw used stays bound in the driver until the next draw.
++ * The current context lets go of textures and buffers deleted by another context, so that their memory goes even when it never draws
++ * again.  The GPU server deletes a guest's texture on a context of its own, and GL unbinds it only there: here it stays bound to its
++ * texture unit until something else is bound to that unit, and what the last draw used stays bound in the driver until the next draw.
+  */
+ static void
+ st_trim_current(void)
+@@ -128,6 +130,33 @@
+    ST_SET_STATE4(ctx->NewDriverState, ST_NEW_FS_SAMPLER_VIEWS, ST_NEW_CS_SAMPLER_VIEWS,
+                  ST_NEW_TS_SAMPLER_VIEWS, ST_NEW_MS_SAMPLER_VIEWS);
+ 
++   static const struct pipe_vertex_buffer no_buffers[PIPE_MAX_ATTRIBS];
++   cso_set_vertex_buffers(st->cso_context, 0, NULL);          /* u_vbuf forgets them; it would tell the driver at the next draw only */
++   pipe->set_vertex_buffers(pipe, PIPE_MAX_ATTRIBS, no_buffers);
++   ST_SET_STATE(ctx->NewDriverState, ST_NEW_VERTEX_ARRAYS);
++   for (unsigned stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
++      for (unsigned i = PIPE_MAX_CONSTANT_BUFFERS - 1; i; i--)   /* 0: the default uniforms, the driver's own copy */
++         pipe->set_constant_buffer(pipe, stage, i, NULL);
++      if (pipe->set_shader_buffers)
++         pipe->set_shader_buffers(pipe, stage, 0, PIPE_MAX_SHADER_BUFFERS, NULL, 0);
++      if (st->state.num_images[stage]) {
++         pipe->set_shader_images(pipe, stage, 0, 0, st->state.num_images[stage], NULL);
++         st->state.num_images[stage] = 0;
++      }
++   }
++   for (unsigned i = 0; i < ctx->Const.MaxImageUnits; i++) {
++      struct gl_image_unit *unit = &ctx->ImageUnits[i];
++      if (unit->TexObj && unit->TexObj->DeletePending) {
++         _mesa_reference_texobj(&unit->TexObj, NULL);
++         *unit = _mesa_default_image_unit(ctx);
++      }
++   }
++   ST_SET_SHADER_STATES(ctx->NewDriverState, UBOS);
++   ST_SET_SHADER_STATES(ctx->NewDriverState, SSBOS);
++   ST_SET_SHADER_STATES(ctx->NewDriverState, IMAGES);
++   ST_SET_STATES(ctx->NewDriverState, ctx->DriverFlags.NewAtomicBuffer);
++   _mesa_release_deleted_buffers(ctx);
++
+    const struct pipe_framebuffer_state none = {0};
+    st_flush_bitmap_cache(st);
+    cso_set_framebuffer(st->cso_context, &none);

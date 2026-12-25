@@ -1,0 +1,79 @@
+Subject: [PATCH] vrend: what a program closed is no longer bound
+
+A sub-context keeps a reference to the vertex, index, uniform and storage
+buffers and the images of its last draw until the guest sets those slots
+again. A context that draws nothing more, or nothing indexed, kept a buffer
+the guest had freed long before: the GL buffer was not even deleted, and its
+memory is guest RAM.
+
+They are unbound when the context gives the resource up. The guest's driver
+holds a resource as long as it is bound, so no draw can still mean it.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -16190,6 +16190,55 @@
+                              (struct vrend_resource *)res->pipe_resource);
+ }
+ 
++/* ps5wl: the guest closed the resource, and its driver holds what is bound: a vertex, index, uniform or storage buffer or an image still set here is left
++ * over from a draw, and no later one uses it before the guest sets that slot again.  It goes now, or a context that draws nothing more keeps it. */
++static void vrend_renderer_unbind_closed(struct vrend_context *ctx, struct vrend_resource *res)
++{
++   list_for_each_entry(struct vrend_sub_context, sub, &ctx->sub_ctxs, head) {
++      for (int i = 0; i < sub->num_vbos; i++) {
++         if ((struct vrend_resource *)sub->vbo[i].base.buffer != res)
++            continue;
++         vrend_resource_reference((struct vrend_resource **)&sub->vbo[i].base.buffer, NULL);
++         sub->vbo[i].res_id = 0;
++         sub->vbo_dirty = true;
++      }
++      if ((struct vrend_resource *)sub->ib.buffer == res)
++         vrend_resource_reference((struct vrend_resource **)&sub->ib.buffer, NULL);
++      for (enum pipe_shader_type type = 0; type < PIPE_SHADER_TYPES; type++) {
++         uint32_t mask = sub->const_bufs_used_mask[type];
++         while (mask) {
++            const int i = u_bit_scan(&mask);
++            if ((struct vrend_resource *)sub->cbs[type][i].buffer != res)
++               continue;
++            vrend_resource_reference((struct vrend_resource **)&sub->cbs[type][i].buffer, NULL);
++            sub->const_bufs_used_mask[type] &= ~(1u << i);
++            sub->const_bufs_dirty[type] |= 1u << i;
++         }
++         mask = sub->ssbo_used_mask[type];
++         while (mask) {
++            const int i = u_bit_scan(&mask);
++            if (sub->ssbo[type][i].res != res)
++               continue;
++            vrend_resource_reference(&sub->ssbo[type][i].res, NULL);
++            sub->ssbo_used_mask[type] &= ~(1u << i);
++         }
++         mask = sub->images_used_mask[type];
++         while (mask) {
++            const int i = u_bit_scan(&mask);
++            struct vrend_image_view *iview = &sub->image_views[type][i];
++            if (iview->texture != res)
++               continue;
++            vrend_resource_reference(&iview->texture, NULL);
++            iview->format = 0;
++            if (iview->view_id)
++               glDeleteTextures(1, &iview->view_id);         /* it shares the texture's storage */
++            iview->view_id = 0;
++            sub->images_used_mask[type] &= ~(1u << i);
++         }
++      }
++   }
++}
++
+ void vrend_renderer_detach_res_ctx(struct vrend_context *ctx,
+                                    struct virgl_resource *res)
+ {
+@@ -16208,6 +16257,9 @@
+       return;
+    }
+ 
++   struct vrend_resource *bound = vrend_ctx_resource_lookup(ctx->res_hash, res->res_id);
++   if (bound)
++      vrend_renderer_unbind_closed(ctx, bound);
+    vrend_ctx_resource_remove(ctx->res_hash, res->res_id);
+ }
+ 

@@ -950,6 +950,9 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   texture unit until something else is bound there, and an idle one keeps what its last draw and its finished batches used. The state tracker hands the
   server a function that makes the current context drop all three (`ps5wl_gl_trim_register`, weak). 0211 adds the two references a context keeps
   of what it drew with last when it draws nothing more: the texture unit's own, and the one on its empty current batch.
+- **Idle contexts keep no deleted buffer (0214).** Contexts share their objects, but a deleted buffer stayed in every other context's vertex arrays and
+  uniform, storage and image slots, in the driver's own slots, and on the list of buffers their creating context frees when it makes its next one. The
+  same trim call as above drops all of them. The server's renderer had kept its own references, too (gpud patch 0229).
 - **Zink submits batches in the order of their numbers (0207).** A batch's number is its value of one timeline semaphore for all contexts, and a reached number
   counts for every batch before it. Zink took the number before the queue's lock; with `GALLIUM_THREAD=0` every context submits on its own thread, so a later
   number could go first, and what the earlier batch still used was freed. Upstream still does this.

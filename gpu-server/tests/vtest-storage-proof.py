@@ -13,7 +13,9 @@ sent earlier gives the guest pages it hands out again at once, and gpud refuses 
   context goes on submitting or goes idle (pf296: KWin's effect textures never came back), and when it was another GL context of the same
   connection that sampled it and only the connection's current one goes on (a program with several);
 - a texture comes back while an idle context has it on its list of needed barriers (Mesa patch 0208): that context copied from it while another
-  one sampled it.  Both contexts draw on afterwards.
+  one sampled it.  Both contexts draw on afterwards;
+- vertex, index, storage and image buffers come back too (renderer patch 0229, Mesa patch 0214), whether never used or drawn with last by a context that then does nothing:
+  a program's 96 KiB vertex buffer once kept its memory for minutes because no program made another buffer.  Contexts of one process share their GL objects.
 It needs a Zink that takes guest storage (Mesa patch 0198) and a Vulkan driver, or a layer over lavapipe, that reports host-pointer imports
 to gpud as the PS5's RADV does; exit 77 without them.
 """
@@ -35,7 +37,8 @@ spec.loader.exec_module(gl)
 SUBMIT_CMD, ATTACH_GLOBAL, CREATE_GLOBAL, GET_STATUS = 6, 0x101, 0x102, 0x109
 PARAM_RETIRE_PROOF = 0x10A5
 REF, OWNER, CLOSE, PAGES, DONE, PENDING = 1, 3, 4, 7, 0, 1
-RESOURCE_COPY_REGION = 17
+RESOURCE_COPY_REGION, SET_INDEX_BUFFER, SET_SHADER_BUFFERS, SET_SHADER_IMAGES = 17, 11, 34, 35
+LAYOUT, VERTICES = 5, 921      # vertex layout and buffer that `busy` draws with
 MIB = 1 << 20
 W, H = 3840, 2160
 TEXTURE = [2, 67, 0xa, W, H, 1, 1, 0, 0, 0]    # PIPE_TEXTURE_2D, R8G8B8A8_UNORM, sampler view | render target
@@ -221,6 +224,49 @@ def main():
             sample(conn, ident)
             assert forget(conn, ident) == 0
         gp.check('both contexts draw on', server.poll() is None)
+
+        cmd, index, vertex, storage, image = gl.cmd, 1 << 5, 1 << 4, 1 << 14, 1 << 15
+        layout = lambda n: cmd(gl.BIND_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [n])
+        set_index = lambda n: cmd(SET_INDEX_BUFFER, 0, [n, 2, 0] if n else [0])
+        set_vertex = lambda n: cmd(gl.SET_VERTEX_BUFFERS, 0, [16, 0, n])
+        program = lambda n: cmd(gl.BIND_SHADER, 0, [n, 1])
+        set_storage = lambda n: cmd(SET_SHADER_BUFFERS, 0, [1, 0, 0, 96 << 10 if n else 0, n])
+        set_image = lambda n: cmd(SET_SHADER_IMAGES, 0, [1, 0, 67 if n else 0, 3, 0, 96 << 10 if n else 0, n])
+        draw, draw_indexed = (cmd(gl.DRAW_VBO, 0, [0, 4, LAYOUT, indexed, 1, 0, 0, 0, 0, 0, 3, 0]) for indexed in (0, 1))
+
+        # each case makes a buffer through `anchor`, uses it in `busy`, frees it in both, and leaves every context idle
+        assert gl.submit(busy, cmd(gl.CREATE_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [LAYOUT + 72, 0, 0, 0, gl.FORMAT_R32G32B32A32_FLOAT]) +
+                         gl.shader(9, 1, 'FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL OUT[0], COLOR\nDCL BUFFER[0]\nIMM[0] UINT32 {0, 7, 0, 0}\n'
+                                         'IMM[1] FLT32 {0.0, 1.0, 0.0, 1.0}\n  0: STORE BUFFER[0].x, IMM[0].xxxx, IMM[0].yyyy\n  1: MOV OUT[0], IMM[1]\n'
+                                         '  2: END\n')) == 0
+        cases = (
+            ('never used', index, lambda n: draw),
+            ('index: drawn with, cleared, draws on', index, lambda n: set_index(n) + draw_indexed + set_index(0) + draw),
+            ('index: drawn with, cleared, another layout', index, lambda n: set_index(n) + draw_indexed + set_index(0) + layout(LAYOUT + 72) + draw),
+            ('index: drawn with, cleared', index, lambda n: set_index(n) + draw_indexed + set_index(0)),
+            ('index: drawn with last', index, lambda n: set_index(n) + draw_indexed),
+            ('vertex: drawn with, replaced, draws on', vertex, lambda n: set_vertex(n) + draw + set_vertex(VERTICES) + draw),
+            ('vertex: drawn with, replaced, another layout', vertex, lambda n: set_vertex(n) + draw + set_vertex(VERTICES) + layout(LAYOUT + 72) + draw),
+            ('vertex: drawn with, replaced', vertex, lambda n: set_vertex(n) + draw + set_vertex(VERTICES)),
+            ('vertex: drawn with last', vertex, lambda n: set_vertex(n) + draw),
+            ('storage: written by the last draw', storage, lambda n: program(9) + set_storage(n) + draw),
+            ('storage: written, cleared', storage, lambda n: program(9) + set_storage(n) + draw + set_storage(0)),
+            ('image: set last', image, lambda n: set_image(n) + draw))
+        for i, (name, bind, words) in enumerate(cases):
+            ident, args = 960 + i, [0, 64, bind, 1 << 20 if bind == index else 96 << 10, 1, 1, 1, 0, 0, 0]
+            for _ in range(4):                                             # the size settles once the driver has seen the kind
+                pool.send(gp.SIZE_3D, [0] + args)
+                lo = pool.recv(gp.SIZE_3D, 4)[1]
+            # memory of its own for each: one that is kept must not fail the next
+            assert gp.run_chunks(anchor, gp.CREATE_STORAGE, [ident] + args, [((1088 + 2 * i) * MIB, lo + 0xffff & ~0xffff)])[-1][0] == 0, name
+            busy.send(ATTACH_GLOBAL, [ident])
+            assert busy.recv(ATTACH_GLOBAL, 1) == (0,)
+            assert gl.submit(busy, words(ident)) == 0, name
+            assert retire(busy, REF, ident)[0] == DONE and retire(anchor, OWNER, ident)[0] == DONE
+            seconds = released(ident, 5)
+            gp.check('a freed buffer comes back: ' + name, seconds is not None, 'after %s s' % seconds)
+            assert gl.submit(busy, set_index(0) + set_vertex(VERTICES) + set_storage(0) + set_image(0) + program(7) + layout(LAYOUT) + draw) == 0
+        gp.check('the server draws on after the buffers', server.poll() is None)
     finally:
         server.terminate()
         try:
