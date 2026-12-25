@@ -36,7 +36,7 @@ struct venus_streams;
 
 enum {
     VENUS_STREAMS_MAX_WORKERS = 8,
-    /* Workers a Venus context gets when the profile does not name a fifth value (venus_profile_start): the bench's
+    /* Streams a Venus context replays at once when the profile does not name a fifth value (venus_profile_start): the bench's
      * speedup is the same for 2, 3 and 4, and the console keeps cores for the game's own threads. */
     VENUS_STREAMS_DEFAULT_WORKERS = 3,
     VENUS_STREAMS_JOBS = 64,
@@ -47,7 +47,8 @@ enum {
     VENUS_STREAMS_KEEP_BYTES = 64u << 10,
 };
 
-/* Runs on a worker. `payload` is what the producer wrote after reserve. The
+/* Runs on a worker: a thread shared with the other contexts' schedulers (venus_workers.h). `worker` is one of the `workers` places of this scheduler, held by one
+ * job at a time, not a thread. `payload` is what the producer wrote after reserve. The
  * callback must poll venus_streams_cancelled between commands. */
 typedef void (*venus_streams_run)(void *payload, void *user, unsigned worker, uint64_t seq);
 /* Publishes a ring head. Called with the scheduler lock held, in order. */
@@ -82,7 +83,7 @@ void venus_streams_publish(struct venus_streams *q, uint32_t head);
  * stopped, in which case the caller abandons its job. */
 bool venus_streams_ordered(struct venus_streams *q, uint64_t seq);
 bool venus_streams_cancelled(const struct venus_streams *q);
-/* Producer: abandon queued jobs, wait for running ones, join the workers. */
+/* Producer: abandon queued jobs, wait for running ones. */
 void venus_streams_stop(struct venus_streams *q);
 
 struct venus_stream_stats {

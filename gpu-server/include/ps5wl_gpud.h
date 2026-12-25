@@ -28,7 +28,7 @@ struct ps5wl_gpud_memory_usage {
 int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg);
 int ps5wl_thread_join(pthread_t thread, void **result);
 int ps5wl_thread_adopt(pthread_t thread);
-/* Makes every pooled stack slot now (224 x 512 KiB of direct memory); call right after the RAM donation.  0 or -ENOMEM. */
+/* Makes every pooled stack slot now (160 x 512 KiB of direct memory); call right after the RAM donation.  0 or -ENOMEM. */
 int ps5wl_gpud_reserve_stacks(void);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */

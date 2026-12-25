@@ -72,6 +72,7 @@ endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
 sources += 'core/venus_lanes.c'
 sources += 'core/venus_streams.c'
+sources += 'core/venus_workers.c'
 sources += 'core/venus_place.c'
 # The embedded render server serves each Venus context on its own worker.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
@@ -234,15 +235,18 @@ if not meson.is_cross_build()
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-streams', venus_streams, timeout: 600) # ~160 s under MALLOC_PERTURB_ (a 40 MiB arena per fixture)
   # The stream scheduler alone with threads delayed around its lock-free head publication (run under -Db_sanitize=thread too).
-  test('venus-streams-publish', executable('venus-streams-publish-test', 'tests/venus-streams-publish.c', 'core/venus_streams.c', 'core/venus_place.c',
+  test('venus-streams-publish', executable('venus-streams-publish-test', 'tests/venus-streams-publish.c', 'core/venus_streams.c', 'core/venus_workers.c', 'core/venus_place.c',
     c_args: ['-DVENUS_STREAMS_TEST_JITTER'], dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']),
     args: ['1', '100000'])
+  # The threads all contexts share (core/venus_workers.c): how many there are, that no context waits for another, stop, churn (under thread sanitizer too).
+  test('venus-workers', executable('venus-workers-test', 'tests/venus-workers.c', 'core/venus_streams.c', 'core/venus_workers.c', 'core/venus_place.c',
+    dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']), timeout: 150)
   if host_machine.system() == 'linux'
     # Heap measured with glibc's counters (mallinfo2): a destroyed ring frees its decoder (a context per few seconds leaked 64 KiB each before)
     # and a live one keeps at most 256 KiB of temp pool; a job slot frees a payload buffer over 64 KiB once its job ran (core/venus_streams.c).
     test('venus-ring-destroy-leak', executable('venus-ring-destroy-leak-test', 'tests/venus-ring-destroy-leak.c',
       dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']), timeout: 120)
-    test('venus-streams-release', executable('venus-streams-release-test', 'tests/venus-streams-release.c', 'core/venus_streams.c', 'core/venus_place.c',
+    test('venus-streams-release', executable('venus-streams-release-test', 'tests/venus-streams-release.c', 'core/venus_streams.c', 'core/venus_workers.c', 'core/venus_place.c',
       dependencies: deps, include_directories: inc, override_options: ['b_ndebug=false']))
     # The PS5 variant of the renderer (the submit gate and the other PS5WL_PS5 code of the vkr sources) built for the Linux host: real contexts torn down in bursts
     # (tests/venus-context-teardown.c; run under ThreadSanitizer for 0159/0162).  Skipped (exit 77) when libvulkan cannot be loaded.

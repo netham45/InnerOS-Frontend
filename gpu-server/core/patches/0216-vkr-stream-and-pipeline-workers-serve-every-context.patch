@@ -1,0 +1,259 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: stream and pipeline workers serve every context
+
+Each context's main ring had three threads for its command streams and three for its pipeline compiles: 72 stacks in a game session with 12
+contexts, of which one or two work at a time.  Both now come from pools shared by all contexts (gpu-server/core/venus_workers.h).  A context
+keeps its limit of jobs at once and a decoder for each; only the thread that runs a job is no longer its own, so what was set per worker
+(the name, the permission to wait for the guest's memory) is set per thread.
+---
+--- a/src/venus/vkr_pipeline_jobs.c
++++ b/src/venus/vkr_pipeline_jobs.c
+@@ -7,10 +7,9 @@
+ /* The command a worker runs is the guest's own bytes, decoded and dispatched by the generic handler (vkr_pipeline.c), so a job makes exactly what the ring thread
+  * would have made.  See vkr_pipeline_jobs.h for what waits for what. */
+ 
++/* What one running job needs; the thread that uses it changes. */
+ struct vkr_pjob_worker {
+-   struct vkr_context *ctx;
+-   thrd_t thread;
+-   bool started;
++   bool busy;
+    struct vkr_cs_decoder dec;
+    struct vkr_cs_encoder enc;
+    struct vn_dispatch_context dispatch;
+@@ -24,12 +23,7 @@
+    list_inithead(&p->jobs);
+    if (mtx_init(&p->mtx, mtx_plain) != thrd_success)
+       return;
+-   if (cnd_init(&p->cv_work) != thrd_success) {
+-      mtx_destroy(&p->mtx);
+-      return;
+-   }
+    if (cnd_init(&p->cv_done) != thrd_success) {
+-      cnd_destroy(&p->cv_work);
+       mtx_destroy(&p->mtx);
+       return;
+    }
+@@ -43,7 +37,6 @@
+       return;
+    assert(!p->started && list_is_empty(&p->jobs));
+    cnd_destroy(&p->cv_done);
+-   cnd_destroy(&p->cv_work);
+    mtx_destroy(&p->mtx);
+    p->inited = false;
+ }
+@@ -71,37 +64,47 @@
+    vkr_cs_decoder_reset(&w->dec);
+ }
+ 
+-static int
+-worker_main(void *arg)
++static void
++thread_start(void)
+ {
+-   struct vkr_pjob_worker *w = arg;
+-   struct vkr_context *ctx = w->ctx;
+-   struct vkr_pjobs *p = &ctx->pjobs;
+-   char name[16];
+-
+-   snprintf(name, sizeof(name), "vkr-pipe-%u", ctx->ctx_id);
+-   u_thread_setname(name);
+-   /* ps5wl: a worker of this context only: the device's own blocks a pipeline needs may wait for the guest's chunks */
++   u_thread_setname("vkr-pipe");
++   /* ps5wl: the device's own blocks a pipeline needs may wait for the guest's chunks (a context that waits holds up no other: venus_workers.h) */
+    gpud_guest_arena_wait_scope(true);
++}
+ 
++/* The threads of every context's jobs. */
++static struct venus_workers pool = VENUS_WORKERS_INIT(thread_start);
++
++/* A thread of the pool, while a job is queued and one of the context's workers is free.  With all of them busy it leaves: the threads that have them look for the
++ * next job themselves. */
++static void
++serve(struct venus_source *source)
++{
++   struct vkr_pjobs *p = container_of(source, struct vkr_pjobs, source);
++   struct vkr_context *ctx = container_of(p, struct vkr_context, pjobs);
++   struct vkr_pjob_worker *w = NULL;
++
+    mtx_lock(&p->mtx);
+-   for (;;) {
++   for (unsigned i = 0; !w && i < p->nworkers; i++) {
++      if (!p->workers[i].busy)
++         w = &p->workers[i];
++   }
++   if (!w) {
++      mtx_unlock(&p->mtx);
++      return;
++   }
++   w->busy = true;
++   while (!p->stopping) {
+       struct vkr_pjob *job = NULL;
+ 
+-      if (!p->stopping) {
+-         list_for_each_entry (struct vkr_pjob, j, &p->jobs, head) {
+-            if (!j->running) {
+-               job = j;
+-               break;
+-            }
++      list_for_each_entry (struct vkr_pjob, j, &p->jobs, head) {
++         if (!j->running) {
++            job = j;
++            break;
+          }
+       }
+-      if (!job) {
+-         if (p->stopping)
+-            break;
+-         cnd_wait(&p->cv_work, &p->mtx);
+-         continue;
+-      }
++      if (!job)
++         break;
+ 
+       job->running = true;
+       job->start_ns = venus_mono_ns();
+@@ -124,8 +127,8 @@
+       cnd_broadcast(&p->cv_done);
+       job_free(job);
+    }
++   w->busy = false;
+    mtx_unlock(&p->mtx);
+-   return 0;
+ }
+ 
+ static void
+@@ -138,7 +141,6 @@
+ static bool
+ worker_init(struct vkr_context *ctx, struct vkr_pjob_worker *w)
+ {
+-   w->ctx = ctx;
+    if (vkr_cs_decoder_init(&w->dec, ctx))
+       return false;
+    if (vkr_cs_encoder_init(&w->enc, &ctx->cs_fatal_error)) {
+@@ -166,19 +168,12 @@
+    if (!p->workers)
+       return false;
+ 
+-   for (unsigned i = 0; i < nworkers; i++) {
+-      struct vkr_pjob_worker *w = &p->workers[i];
+-
+-      if (!worker_init(ctx, w))
+-         break;
+-      if (thrd_create(&w->thread, worker_main, w) != thrd_success) {
+-         worker_fini(w);
+-         break;
+-      }
+-      w->started = true;
++   while (p->nworkers < nworkers && worker_init(ctx, &p->workers[p->nworkers]))
+       p->nworkers++;
+-   }
+-   if (!p->nworkers) {
++   p->source = (struct venus_source){ .serve = serve };
++   if (!p->nworkers || !venus_workers_add(&pool, &p->source, p->nworkers)) {
++      while (p->nworkers)
++         worker_fini(&p->workers[--p->nworkers]);
+       free(p->workers);
+       p->workers = NULL;
+       return false;
+@@ -197,15 +192,13 @@
+ 
+    mtx_lock(&p->mtx);
+    p->stopping = true;
+-   cnd_broadcast(&p->cv_work);
+    cnd_broadcast(&p->cv_done);
+    mtx_unlock(&p->mtx);
+ 
+    /* a job that runs finishes (a native compile cannot be called off); the queued ones are dropped below */
+-   for (unsigned i = 0; i < p->nworkers; i++) {
+-      thrd_join(p->workers[i].thread, NULL);
++   venus_workers_remove(&pool, &p->source);
++   for (unsigned i = 0; i < p->nworkers; i++)
+       worker_fini(&p->workers[i]);
+-   }
+    free(p->workers);
+    p->workers = NULL;
+    p->nworkers = 0;
+@@ -525,8 +518,8 @@
+    p->stats.jobs++;
+    p->stats.bytes += job->size;
+    p->stats.max_queued = MAX2(p->stats.max_queued, pending);
+-   cnd_signal(&p->cv_work);
+    mtx_unlock(&p->mtx);
++   venus_workers_wake(&pool, &p->source);
+    return true;
+ }
+ 
+--- a/src/venus/vkr_pipeline_jobs.h
++++ b/src/venus/vkr_pipeline_jobs.h
+@@ -4,6 +4,7 @@
+ 
+ #include "vkr_common.h"
+ #include "venus_metrics.h"
++#include "venus_workers.h"
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ 
+ /* Pipeline creation beside the main ring.
+@@ -22,8 +23,9 @@
+  *    when the command is decoded) waits for those jobs; so do vkGetPipelineCacheData and vkMergePipelineCaches on a cache a job uses.
+  *  - vkDestroyDevice and vkDestroyInstance wait for every job; so does the teardown of the ring.
+  *  - Jobs are taken in order, so a job that waits for another waits for an older one, which a worker already has.
++ * The threads are shared by every context (venus_workers.h): a context has room for some jobs at a time, each with a decoder of its own, not threads.
+  * A command with a reply (the guest waits for it), a ray tracing pipeline, a command run from a nested stream and any command while the jobs are off run inline as
+- * before.  PS5WL_VENUS_PIPELINE_JOBS=0 turns the jobs off, PS5WL_VENUS_PIPELINE_WORKERS=n sets the worker count (default 3). */
++ * before.  PS5WL_VENUS_PIPELINE_JOBS=0 turns the jobs off, PS5WL_VENUS_PIPELINE_WORKERS=n sets how many of a context run at once (default 3). */
+ 
+ #define VKR_PJOBS_MAX_WORKERS 8
+ #define VKR_PJOB_REFS 24
+@@ -64,7 +66,8 @@
+    /* read by every decoder without the mutex: how many jobs are queued or running */
+    atomic_uint pending;
+    mtx_t mtx;
+-   cnd_t cv_work, cv_done;
++   cnd_t cv_done;
++   struct venus_source source;
+    struct list_head jobs;             /* oldest first, queued and running */
+    struct vkr_pjob_worker *workers;
+    unsigned nworkers;
+@@ -80,7 +83,7 @@
+ void
+ vkr_pjobs_fini(struct vkr_pjobs *p);
+ 
+-/* Starts nworkers worker threads for the context (the main ring's streams do, vkr_streams_start); false when none could be made. */
++/* The context's jobs run from now on, up to nworkers at once (the main ring's streams do this, vkr_streams_start); false when they cannot. */
+ bool
+ vkr_pjobs_start(struct vkr_context *ctx, unsigned nworkers);
+ 
+--- a/src/venus/vkr_streams.c
++++ b/src/venus/vkr_streams.c
+@@ -88,7 +88,7 @@
+    struct vkr_cs_encoder enc;
+    struct vn_dispatch_context dispatch;
+    struct vkr_stream_job job;
+-   bool named, ready;
++   bool ready;
+ };
+ 
+ struct vkr_streams {
+@@ -479,14 +479,14 @@
+    struct vkr_cs_decoder *dec = &w->dec;
+    struct vkr_context *ctx = s->ctx;
+ 
+-   if (!w->named) {
+-      char name[16];
+-      snprintf(name, sizeof(name), "vkr-stream-%u", index);
+-      u_thread_setname(name);
+-      /* ps5wl: a worker of this ring only, so the client's own thread: the arena blocks it records into (command-stream chunks) and the
+-       * device's own blocks may wait for the guest's chunks, as on the ring thread; for the thread's life */
++   static _Thread_local bool named;
++   if (!named) {
++      u_thread_setname("vkr-stream");
++      /* ps5wl: the arena blocks a stream records into (command-stream chunks) and the device's own blocks may wait for the guest's chunks,
++       * as on the ring thread; for the thread's life.  A context that waits holds up no other: the pool starts a thread for each job that
++       * finds none free (venus_workers.h). */
+       gpud_guest_arena_wait_scope(true);
+-      w->named = true;
++      named = true;
+    }
+ 
+    w->job = (struct vkr_stream_job){

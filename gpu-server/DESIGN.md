@@ -3305,3 +3305,11 @@ entry existed every lookup that missed the tree (also the creation of any object
 the churning IDs never meet a long-lived object, which is in `object_table`), and `ovf_dir` counts the overflow entries per directory entry so that a tree miss locks only where one exists.  The ring
 bench (`PIN=n`) cannot show it: its set IDs are a fixed range reused every frame, not a counter that grows; the table model is the measurement.  Left open: the stream join (op87) is the
 workers' time and the ring waits for it.
+
+### Worker threads serve every Venus context (`core/venus_workers.c`, vkr 0216)
+
+A context's main ring hands command streams and pipeline compiles to other threads, up to three at once of each.  With threads of its own that was six per context: 78 in a game session with 13
+contexts (pf344), of which one or two contexts work at a time.  Two pools, one for streams and one for compiles, now serve all contexts.  A pool has as many threads as work at the same time plus
+one that waits, up to the sum of the contexts' limits, so a stream that waits for a compile or for the guest's memory holds up no other context.  Ordering stays with the scheduler: it always takes
+the oldest job that may run, so the oldest unfinished job of a context runs or finds a thread.  The measured peak of that session was 198 pooled stacks; without the 39 compile threads, the disk
+cache writers (Mesa 0203) and the ring monitors (0207) of each context about 120 remain, and the pool is 160 slots (80 MiB).  The margin covers the shared workers, whose number overshoots when threads are preempted (12 contexts in turn on a loaded host: 7 to 11).

@@ -89,14 +89,15 @@ void ps5wl_gpud_log_threads(void)
 
 /* ---- pooled thread stacks (ps5wl_gpud.h) ----
  * A stack slot is 512 KiB of direct memory (the PS5 default is 2 MiB, resident in full either way; the deepest thread measured on the console used 311 KiB), with its
- * lowest 16 KiB made inaccessible as the guard.  At most 224 slots (sessions measured made up to 219): 112 MiB, the stacks' part of the GPU
- * server's fixed host share, all made at once right after the RAM donation (ps5wl_gpud_reserve_stacks).  Slots are never returned to the SDK: the pool stays at its high-water mark in direct memory (the GPU pool), not in flexible memory, and a slot
+ * lowest 16 KiB made inaccessible as the guard.  At most 160 slots: 80 MiB, the stacks' part of the GPU server's fixed host share.  A game session needed
+ * up to 219 when every context had a ring monitor, disk cache writers and pipeline workers of its own; about 80 of those threads are gone (one monitor, one set
+ * of writers, venus_workers.c).  A thread beyond the slots gets a stack of the same size from flexible memory.  All are made at once right after the RAM donation (ps5wl_gpud_reserve_stacks).  Slots are never returned to the SDK: the pool stays at its high-water mark in direct memory (the GPU pool), not in flexible memory, and a slot
  * is reused only after pthread_join of its last thread has returned, when that thread can no longer run on it.  The stacks of the threads Mesa and the core start (the
  * compile rings and workers, the stream workers, the Zink and vrend threads) were measured on the host model at under 100 KiB for the 300 KiB UE-style shaders of the
  * benchmark (ulimit -s: the compile threads fail at 80 KiB, pass at 96 KiB); used_max_kib on the pool's log line is the real number on the console. */
 #define STACK_BYTES (UINT64_C(512) << 10)
 #define STACK_GUARD UINT64_C(16384)
-#define STACK_SLOTS 224u
+#define STACK_SLOTS 160u
 
 /* A new slot is painted with STACK_PAINT from the guard to the top, so the deepest a thread of the slot ever went can be read back (stack_highwater): a stack grows down
  * from the top, so the untouched part is the bottom and the first word that is not the pattern, scanned from the bottom, is the deepest frame.  The scan reads every

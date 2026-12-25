@@ -1,5 +1,6 @@
 #include "venus_streams.h"
 #include "venus_place.h"
+#include "venus_workers.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -24,16 +25,16 @@ struct sowner {
     bool active;
 };
 
-struct worker {
-    struct venus_streams *q;
-    pthread_t thread;
-    unsigned index;
-    struct venus_place_tally tally; /* this thread's; the collector reads snapshots */
+/* One of the jobs the queue may run at the same time; the thread that runs it changes. */
+struct lane {
+    bool busy;
+    struct venus_place_tally tally; /* written by the thread that has the lane; the collector reads snapshots */
 };
 
 struct venus_streams {
     pthread_mutex_t lock;
-    pthread_cond_t work, done;
+    pthread_cond_t done;
+    struct venus_source source;
     atomic_bool stopping;
     bool joined;
     const atomic_bool *running;
@@ -41,8 +42,8 @@ struct venus_streams {
     void *user;
     void *ring;
     venus_streams_head publish;
-    unsigned nworkers, started;
-    struct worker worker[VENUS_STREAMS_MAX_WORKERS];
+    unsigned nworkers;
+    struct lane lane[VENUS_STREAMS_MAX_WORKERS];
     /* [head_seq, tail_seq) are submitted and not yet retired. Sequence
      * numbers start at 1; head_seq is the oldest unfinished job. */
     uint64_t head_seq, tail_seq;
@@ -56,6 +57,16 @@ struct venus_streams {
     uint64_t started_ns;
     struct venus_stream_stats stats;
 };
+
+/* Off the ring threads' CPUs, on pairs of their own (venus_place.h); a no-op unless PS5WL_VENUS_PLACE or the venus-place file asks. */
+static void worker_place(void)
+{
+    static atomic_uint workers;
+    venus_place_apply(VENUS_PLACE_WORKER, atomic_fetch_add_explicit(&workers, 1, memory_order_relaxed));
+}
+
+/* The threads of every ring's streams. */
+static struct venus_workers pool = VENUS_WORKERS_INIT(worker_place);
 
 static uint64_t now_ns(void)
 {
@@ -151,38 +162,38 @@ static void finish_locked(struct venus_streams *q, struct sjob *j)
     if (q->done_waiters)
         pthread_cond_broadcast(&q->done);
     /* This worker takes the next job itself.  A second one is only newly runnable if it waited behind this owner. */
-    if (atomic_load_explicit(&q->stopping, memory_order_acquire))
-        pthread_cond_broadcast(&q->work);
-    else if (o->inflight)
-        pthread_cond_signal(&q->work);
+    if (o->inflight)
+        venus_workers_wake(&pool, &q->source);
 }
 
-static void *worker_main(void *arg)
+/* A thread of the pool, while the queue has a job it can run and a lane is free.  With every lane busy it leaves: the threads that have them look for the next job
+ * themselves. */
+static void serve(struct venus_source *source)
 {
-    struct worker *w = arg;
-    struct venus_streams *q = w->q;
-    /* Off the ring thread's CPUs, on a pair of their own (venus_place.h); a no-op unless PS5WL_VENUS_PLACE or the venus-place file asks. */
-    venus_place_apply(VENUS_PLACE_WORKER, w->index);
+    struct venus_streams *q = (struct venus_streams *)((char *)source - offsetof(struct venus_streams, source));
+    static _Thread_local unsigned last_cpu; /* venus_place_tally.last_plus1 of this thread, whichever lane it had */
     pthread_mutex_lock(&q->lock);
-    for (;;) {
-        struct sjob *j = claim_locked(q);
-        if (!j) {
-            if (atomic_load_explicit(&q->stopping, memory_order_acquire) &&
-                q->head_seq == q->tail_seq)
-                break;
-            pthread_cond_wait(&q->work, &q->lock);
-            continue;
-        }
+    unsigned index = 0;
+    while (index < q->nworkers && q->lane[index].busy) index++;
+    struct sjob *j = index < q->nworkers ? claim_locked(q) : NULL;
+    if (!j) {
+        pthread_mutex_unlock(&q->lock);
+        return;
+    }
+    struct lane *lane = &q->lane[index];
+    lane->busy = true;
+    lane->tally.last_plus1 = last_cpu;
+    do {
         const bool run = !venus_streams_cancelled(q);
         const uint64_t seq = j->seq;
         pthread_mutex_unlock(&q->lock);
         uint64_t begin = 0;
         if (run) {
             begin = now_ns();
-            q->run(j->buf, q->user, w->index, seq);
+            q->run(j->buf, q->user, index, seq);
         }
         const uint64_t busy = run ? now_ns() - begin : 0;
-        if (run) venus_place_tally_note(&w->tally, venus_place_aux()); /* where the job ended */
+        if (run) venus_place_tally_note(&lane->tally, venus_place_aux()); /* where the job ended */
         /* A slot keeps a buffer up to VENUS_STREAMS_KEEP_BYTES for its next job; a larger one goes back now (64 slots each kept the largest they
          * ever got).  The slot is still in [head_seq, tail_seq): the producer does not touch it until finish_locked. */
         if (j->cap > VENUS_STREAMS_KEEP_BYTES) {
@@ -194,9 +205,10 @@ static void *worker_main(void *arg)
         q->stats.busy_ns += busy;
         if (!run) q->stats.aborted++;
         finish_locked(q, j);
-    }
+    } while ((j = claim_locked(q)));
+    last_cpu = lane->tally.last_plus1;
+    lane->busy = false;
     pthread_mutex_unlock(&q->lock);
-    return NULL;
 }
 
 struct venus_streams *venus_streams_create(unsigned workers, const atomic_bool *running,
@@ -207,8 +219,7 @@ struct venus_streams *venus_streams_create(unsigned workers, const atomic_bool *
     struct venus_streams *q = calloc(1, sizeof(*q));
     if (!q) return NULL;
     if (pthread_mutex_init(&q->lock, NULL)) goto fail;
-    if (pthread_cond_init(&q->work, NULL)) goto fail_lock;
-    if (pthread_cond_init(&q->done, NULL)) goto fail_work;
+    if (pthread_cond_init(&q->done, NULL)) goto fail_lock;
     atomic_init(&q->stopping, false);
     atomic_init(&q->inflight, 0);
     q->running = running;
@@ -222,25 +233,14 @@ struct venus_streams *venus_streams_create(unsigned workers, const atomic_bool *
     q->published = head0;
     q->stats.workers = workers;
     q->started_ns = now_ns();
-    for (unsigned i = 0; i < workers; i++) {
-        q->worker[i].q = q;
-        q->worker[i].index = i;
-        if (pthread_create(&q->worker[i].thread, NULL, worker_main, &q->worker[i])) {
-            q->started = i;
-            venus_streams_stop(q);
-            goto fail_done;
-        }
-    }
-    q->started = workers;
+    q->source.serve = serve;
+    if (!venus_workers_add(&pool, &q->source, workers)) goto fail_done;
     return q;
 fail_done:
     pthread_cond_destroy(&q->done);
-fail_work:
-    pthread_cond_destroy(&q->work);
 fail_lock:
     pthread_mutex_destroy(&q->lock);
 fail:
-    for (unsigned i = 0; i < VENUS_STREAMS_JOBS; i++) free(q->job[i].buf);
     free(q);
     return NULL;
 }
@@ -250,12 +250,15 @@ void venus_streams_stop(struct venus_streams *q)
     if (!q || q->joined) return;
     pthread_mutex_lock(&q->lock);
     atomic_store_explicit(&q->stopping, true, memory_order_release);
-    pthread_cond_broadcast(&q->work);
     pthread_cond_broadcast(&q->done);
+    /* The queued jobs are dropped here; those behind a running job of the same owner by the thread that runs it. */
+    for (struct sjob *j; (j = claim_locked(q));) {
+        q->stats.aborted++;
+        finish_locked(q, j);
+    }
     pthread_mutex_unlock(&q->lock);
-    for (unsigned i = 0; i < q->started; i++) pthread_join(q->worker[i].thread, NULL);
+    venus_workers_remove(&pool, &q->source);
     q->joined = true;
-    q->started = 0;
 }
 
 void venus_streams_destroy(struct venus_streams *q)
@@ -264,7 +267,6 @@ void venus_streams_destroy(struct venus_streams *q)
     venus_streams_stop(q);
     assert(q->head_seq == q->tail_seq);
     pthread_cond_destroy(&q->done);
-    pthread_cond_destroy(&q->work);
     pthread_mutex_destroy(&q->lock);
     for (unsigned i = 0; i < VENUS_STREAMS_JOBS; i++) free(q->job[i].buf);
     free(q);
@@ -340,8 +342,8 @@ uint64_t venus_streams_submit(struct venus_streams *q, const void *owner, uint32
     if (now > q->stats.max_inflight) q->stats.max_inflight = now;
     q->tail_seq++;
     const uint64_t seq = j->seq;
-    pthread_cond_signal(&q->work);
     pthread_mutex_unlock(&q->lock);
+    venus_workers_wake(&pool, &q->source);
     return seq;
 }
 
@@ -442,11 +444,11 @@ struct venus_stream_stats venus_streams_collect(const struct venus_streams *q)
     pthread_mutex_lock(&m->lock);
     struct venus_stream_stats stats = q->stats;
     pthread_mutex_unlock(&m->lock);
-    /* The workers' placement since the scheduler started: a snapshot of each worker's tally (their writers are the workers, no lock is held). */
+    /* The workers' placement since the scheduler started: a snapshot of each lane's tally (their writers are the workers, no lock is held). */
     memset(&stats.workers_place, 0, sizeof(stats.workers_place));
-    for (unsigned i = 0; i < q->started; i++) {
+    for (unsigned i = 0; i < q->nworkers; i++) {
         struct venus_place_tally t;
-        venus_place_tally_snapshot(&q->worker[i].tally, &t);
+        venus_place_tally_snapshot(&q->lane[i].tally, &t);
         venus_place_tally_add(&stats.workers_place, &t);
     }
     stats.up_ns = now_ns() - q->started_ns;
