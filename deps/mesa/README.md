@@ -953,6 +953,11 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **Zink submits batches in the order of their numbers (0207).** A batch's number is its value of one timeline semaphore for all contexts, and a reached number
   counts for every batch before it. Zink took the number before the queue's lock; with `GALLIUM_THREAD=0` every context submits on its own thread, so a later
   number could go first, and what the earlier batch still used was freed. Upstream still does this.
+- **Zink contexts reference what they point at (0208, 0209, 0210).** The server uses and deletes one GL object on several contexts and threads. A context now
+  references the resources on its list of needed barriers (every flush of any context takes off what is bound nowhere: an idle context keeps no deleted
+  texture), its bound shaders and the program of its last draw, and a batch's list of waiting fences has a lock (upstream d849eadd1579).
+- **Zink contexts end alone (0212, 0213).** An ending context waited for the whole GPU queue with the queue's lock held, so no other program could submit
+  meanwhile; it waits for its own last batch now. Its GL programs go with it, not with the last of their shaders, which programs of other contexts can share.
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).

@@ -1,0 +1,139 @@
+A program that no context can use any more goes, although one of its shaders lives on.
+
+Each shader of a program references it, and the program went with its last shader.  Shaders are shared: the same GLSL gives one zink_shader for all
+programs of all contexts.  The programs of a context that had ended, and those that had lost another shader, therefore stayed for as long as the
+shared one lived, with their pipelines.  In the GPU server a guest program that was killed left hundreds behind.
+
+A program lets go of all its shaders when the first of them goes, and when its context ends.  A lock of the screen keeps the two apart: they can happen
+at the same time on two threads.  It also covers the use of the program's context when a shader goes, which could already be freed.
+
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -5909,6 +5909,7 @@
+ static bool
+ gfx_shader_prune(struct zink_screen *screen, struct zink_shader *shader)
+ {
++   simple_mtx_lock(&screen->program_shaders_lock);
+    /* this shader may still be precompiling, so access here must be locked and singular */
+    simple_mtx_lock(&shader->lock);
+    struct set_entry *entry = _mesa_set_next_entry(shader->programs, NULL);
+@@ -5916,8 +5917,10 @@
+    if (entry)
+       _mesa_set_remove(shader->programs, entry);
+    simple_mtx_unlock(&shader->lock);
+-   if (!prog)
++   if (!prog) {
++      simple_mtx_unlock(&screen->program_shaders_lock);
+       return false;
++   }
+    mesa_shader_stage stage = shader->info.stage;
+    assert(!mesa_shader_stage_is_compute(stage));
+    util_queue_fence_wait(&prog->base.cache_fence);
+@@ -5960,7 +5963,13 @@
+       prog->shaders[MESA_SHADER_GEOMETRY]->non_fs.parent == shader) {
+       prog->shaders[MESA_SHADER_GEOMETRY] = NULL;
+    }
+-   zink_gfx_program_reference(screen, &prog, NULL);
++   /* without this shader the others have no use for the program */
++   unsigned refs = 1 + zink_gfx_program_detach(prog);
++   simple_mtx_unlock(&screen->program_shaders_lock);
++   while (refs--) {
++      struct zink_gfx_program *ref = prog;
++      zink_gfx_program_reference(screen, &ref, NULL);
++   }
+    return true;
+ }
+ 
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -209,6 +209,25 @@
+       simple_mtx_unlock((&ctx->mesh_lock[i]));
+    }
+ 
++   /* none of this context's programs is ever used again: they go now, not with the last of their shaders, which another program may keep */
++   struct util_dynarray gone = UTIL_DYNARRAY_INIT;
++   simple_mtx_lock(&screen->program_shaders_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->program_cache) + ARRAY_SIZE(ctx->mesh_cache); i++) {
++      struct hash_table *ht = i < ARRAY_SIZE(ctx->program_cache) ? &ctx->program_cache[i] : &ctx->mesh_cache[i - ARRAY_SIZE(ctx->program_cache)];
++      hash_table_foreach(ht, entry) {
++         struct zink_gfx_program *prog = entry->data;
++         struct zink_gfx_program *full = prog->is_separable ? prog->full_prog : NULL;
++         for (unsigned refs = full ? zink_gfx_program_detach(full) : 0; refs; refs--)
++            util_dynarray_append(&gone, full);
++         for (unsigned refs = zink_gfx_program_detach(prog); refs; refs--)
++            util_dynarray_append(&gone, prog);
++      }
++   }
++   simple_mtx_unlock(&screen->program_shaders_lock);
++   util_dynarray_foreach(&gone, struct zink_gfx_program *, prog)
++      zink_gfx_program_reference(screen, prog, NULL);
++   util_dynarray_fini(&gone);
++
+    release_current_programs(ctx, true);
+    zink_compute_program_reference(screen, &ctx->curr_compute, NULL);
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx->bound_shaders); i++)
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -1855,6 +1855,30 @@
+    zink_descriptor_program_deinit(screen, pg);
+ }
+ 
++/* No context can draw with prog any more: takes it off the lists of its shaders, each of which references it and may be shared with other programs
++ * and live much longer.  Returns the references, for the caller to drop without the lock.  Under program_shaders_lock. */
++unsigned
++zink_gfx_program_detach(struct zink_gfx_program *prog)
++{
++   unsigned refs = 0;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(prog->shaders); i++) {
++      struct zink_shader *shader = prog->shaders[i];
++      if (!shader)
++         continue;
++      simple_mtx_lock(&shader->lock);
++      struct set_entry *entry = _mesa_set_search(shader->programs, prog);
++      if (entry) {
++         _mesa_set_remove(shader->programs, entry);
++         refs++;
++      }
++      simple_mtx_unlock(&shader->lock);
++      prog->shaders[i] = NULL;
++   }
++   prog->stages_remaining = 0;
++   return refs;
++}
++
+ void
+ zink_destroy_gfx_program(struct zink_screen *screen,
+                          struct zink_gfx_program *prog)
+--- a/src/gallium/drivers/zink/zink_program.h
++++ b/src/gallium/drivers/zink/zink_program.h
+@@ -172,6 +172,9 @@
+ void
+ debug_describe_zink_gfx_program(char* buf, const struct zink_gfx_program *ptr);
+ 
++unsigned
++zink_gfx_program_detach(struct zink_gfx_program *prog);
++
+ static inline bool
+ zink_gfx_program_reference(struct zink_screen *screen,
+                            struct zink_gfx_program **dst,
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3859,6 +3859,7 @@
+    }
+ 
+    simple_mtx_init(&screen->free_batch_states_lock, mtx_plain);
++   simple_mtx_init(&screen->program_shaders_lock, mtx_plain);
+    simple_mtx_init(&screen->need_barriers_ctxs_lock, mtx_plain);
+    list_inithead(&screen->need_barriers_ctxs);
+    simple_mtx_init(&screen->active_batch_states_lock, mtx_plain);
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1442,6 +1442,7 @@
+    struct zink_batch_state *free_batch_states; //unused batch states
+    struct zink_batch_state *last_free_batch_state; //for appending
+    simple_mtx_t free_batch_states_lock;
++   simple_mtx_t program_shaders_lock; //zink_gfx_program::shaders of a program that goes: its shaders may go at the same time, on another thread
+    simple_mtx_t need_barriers_ctxs_lock;
+    struct list_head need_barriers_ctxs; //every zink_context
+ 
