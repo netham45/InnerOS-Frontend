@@ -1,10 +1,24 @@
 name: Test InnerOS Frontend
+run-name: Tests ${{ inputs.label }}
 
 on:
   workflow_dispatch:
     inputs:
       core_tag:
         description: InnerOS-Kernel tag (overrides INNEROS_KERNEL_TAG)
+        type: string
+      patch:
+        description: base64 of an xz compressed diff applied to the head before the tests (InnerOS-Kernel tools/ci-test.py --frontend)
+        type: string
+      jobs:
+        description: 'Jobs to run: compositor gpud asan'
+        type: string
+        default: compositor gpud asan
+      tests:
+        description: 'gpud and asan jobs: only these meson tests'
+        type: string
+      label:
+        description: Name of the run
         type: string
 
 permissions:
@@ -15,6 +29,7 @@ env:
 
 jobs:
   compositor:
+    if: contains(inputs.jobs, 'compositor')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -24,6 +39,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
       - name: Prepare workspace scratch
         run: |
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
@@ -59,3 +77,75 @@ jobs:
         with:
           mode: save
           profile: host-ci
+
+  gpud:
+    if: contains(inputs.jobs, 'gpud')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: netham45/InnerOS-Kernel
+          path: kernel-repo
+          sparse-checkout: testbed/vm/mesa-patches
+          persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkgconf bison flex glslang-tools llvm-19-dev libdrm-dev libelf-dev libepoxy-dev \
+            libvulkan-dev libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxrandr-dev libxdamage-dev libxxf86vm-dev libxshmfence-dev libxcb1-dev \
+            libxcb-dri2-0-dev libxcb-dri3-dev libxcb-glx0-dev libxcb-keysyms1-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
+            libxcb-xfixes0-dev libxcb-shape0-dev x11proto-dev zlib1g-dev
+          sudo pip3 install --break-system-packages meson==1.9.1 mako pyyaml packaging
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/ci-mesa/install
+            .cache/deps
+          key: gpud-mesa-v1-${{ hashFiles('deps/versions.lock.json', 'deps/mesa/patches/*.patch', 'kernel-repo/testbed/vm/mesa-patches/*.patch', '.github/ci/gpud-host.sh') }}
+      - name: gpud on the software driver
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: .github/ci/gpud-host.sh kernel-repo
+
+  asan:
+    if: contains(inputs.jobs, 'asan')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: netham45/InnerOS-Kernel
+          path: kernel-repo
+          sparse-checkout: testbed/vm/mesa-patches
+          persist-credentials: false
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkgconf bison flex glslang-tools llvm-19-dev libdrm-dev libelf-dev libepoxy-dev \
+            libvulkan-dev libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxrandr-dev libxdamage-dev libxxf86vm-dev libxshmfence-dev libxcb1-dev \
+            libxcb-dri2-0-dev libxcb-dri3-dev libxcb-glx0-dev libxcb-keysyms1-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev \
+            libxcb-xfixes0-dev libxcb-shape0-dev x11proto-dev zlib1g-dev
+          sudo pip3 install --break-system-packages meson==1.9.1 mako pyyaml packaging
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/ci-mesa/install
+            .cache/deps
+          key: gpud-mesa-v1-${{ hashFiles('deps/versions.lock.json', 'deps/mesa/patches/*.patch', 'kernel-repo/testbed/vm/mesa-patches/*.patch', '.github/ci/gpud-host.sh') }}
+      - name: gpud on the software driver under AddressSanitizer and UBSan
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: .github/ci/gpud-host.sh kernel-repo --sanitize
