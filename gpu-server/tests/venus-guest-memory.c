@@ -68,6 +68,23 @@ static uint32_t guest_word(uint64_t addr)
     return value;
 }
 
+/* what the guest is told about memory, read through a reply stream in guest pages as its driver does */
+static unsigned query_heaps(struct vkr_context *ctx, struct wire *w, const struct wire_ids *ids, struct wire_heap heaps[16])
+{
+    const struct gpud_guest_run run = {64 * MIB, 64 * 1024};
+    const uint32_t res = 0x80000002u;
+    struct gpud_guest_map *map;
+    assert(gpud_guest_map_create(&run, 1, true, &map) == 0);
+    assert(vkr_context_create_guest_resource(ctx, res, run.length, map));
+    assert(gpud_guest_map_drop(map) == 0);
+    wire_memory_query(w, ids, res, run.length);
+    assert(submit(ctx, w));
+    static uint8_t reply[64 * 1024];
+    assert(pread(guest_fd, reply, sizeof(reply), (off_t)run.addr) == (ssize_t)sizeof(reply));
+    vkr_context_destroy_resource(ctx, res);
+    return wire_memory_reply(reply, sizeof(reply), heaps);
+}
+
 static int test_room(void *opaque, uint64_t bytes)
 {
     (void)opaque;
@@ -141,6 +158,18 @@ int main(void)
     assert(heap_grown < 2 * (long long)MIB);
     wire_destroy_shader_modules(&w, &ids, 0x9000, 64);
     assert(submit(ctx, &w));
+
+    /* Programs rank devices by their heaps.  Shadow of the Tomb Raider's sort: a device with a heap that is not device local first, then the one
+     * with more device-local memory.  Lavapipe's one heap is all of the guest's RAM, more than any game's limit, so Venus must have both kinds.
+     * The device-local heap and its budget are the game's limit; no type names the other heap, so it promises nothing a program could allocate. */
+    struct wire_heap heaps[16];
+    const unsigned nheaps = query_heaps(ctx, &w, &ids, heaps);
+    assert(nheaps == 2);
+    assert(heaps[0].device_local && heaps[0].size == UINT64_C(1) << 30 && heaps[0].budget == heaps[0].size && heaps[0].types > 0);
+    assert(!heaps[1].device_local && heaps[1].size > 0 && heaps[1].budget == heaps[1].size && !heaps[1].usage && heaps[1].types == 0);
+    printf("venus-guest-memory: heaps: %llu MiB device local, %llu MiB system\n",
+           (unsigned long long)(heaps[0].size / MIB), (unsigned long long)(heaps[1].size / MIB));
+    fflush(stdout);
 
     /* 64 KiB of guest memory in two runs, the second before the first in guest RAM */
     const struct gpud_guest_run runs[] = {{40 * MIB, 48 * 1024}, {8 * MIB + 16 * 1024, 16 * 1024}};
