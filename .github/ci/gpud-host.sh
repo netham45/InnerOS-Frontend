@@ -41,6 +41,10 @@ if [ -n "$san" ]; then
 import json, shlex, sys
 print(shlex.join(next(o['value'] for o in json.load(sys.stdin) if o['name'] == 'c_args') + ['-fno-sanitize=alignment']))")
     meson configure "$build" -Dc_args="$args"
+    # not leaks: the tests' own stand-ins for a guest live until the process ends
+    export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1:print_summary=1
 fi
+TMPDIR=$(mktemp -d /tmp/gpud.XXXXXX)    # sockets: a path in the build folder is longer than one may be
+export TMPDIR
 # shellcheck disable=SC2086
 meson test -C "$build" --print-errorlogs --timeout-multiplier 3 ${TESTS:-}
