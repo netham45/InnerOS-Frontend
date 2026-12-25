@@ -704,6 +704,7 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     if (!raw || raw->size != DESC_WORDS * sizeof(uint32_t) || !raw->data) {
         image_fail(image, EINVAL); return;
     }
+    if (!owner->output) { image_fail(image, ENODEV); return; }
     if (owner->imported + owner->importing >= PS5_ZC_MAX_IMAGES) {
         image_fail(image, EAGAIN);
         return;
@@ -848,10 +849,8 @@ void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commi
     }
 }
 
-static void output_destroy(struct wl_listener *listener, void *event_data) {
-    PS5_SAFETY_MARK_CALLBACK("zc_output_destroy");
-    (void)event_data;
-    struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_destroy);
+void ps5_zc_scanout_off(struct ps5_zc_scanout *owner) {
+    if (!owner->output) return;
     ps5_backend_set_vblank(owner->backend, NULL, NULL);
     wl_list_remove(&owner->output_commit.link);
     wl_list_remove(&owner->output_destroy.link);
@@ -860,6 +859,13 @@ static void output_destroy(struct wl_listener *listener, void *event_data) {
     owner->output = NULL;
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) image_fail(image, ENODEV);
+}
+
+static void output_destroy(struct wl_listener *listener, void *event_data) {
+    PS5_SAFETY_MARK_CALLBACK("zc_output_destroy");
+    (void)event_data;
+    struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_destroy);
+    ps5_zc_scanout_off(owner);
 }
 
 static void new_output(struct wl_listener *listener, void *data) {

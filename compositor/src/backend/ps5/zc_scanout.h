@@ -32,6 +32,8 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
 struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     size_t words, uint32_t width, uint32_t height, int *error);
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner);
+/* Nothing is shown any more, for good: every image fails, now and later. The core waits for each present's answer without a deadline, and the guest with it. */
+void ps5_zc_scanout_off(struct ps5_zc_scanout *owner);
 /* Choose the guest's wl_shm plane only on a real buffer attachment. Zero-copy
  * presents also issue a bare wl_surface.commit, which must not select SHM. */
 void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,

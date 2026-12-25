@@ -424,6 +424,8 @@ static void replace_renderer_cb(void *p) {
 	wlr_renderer_destroy(old);
 }
 
+static void off_cb(void *arg) { (void)arg; ps5_zc_scanout_off(zc); }
+
 int main(void) {
 	{
 		int x, y, w, h;
@@ -812,6 +814,18 @@ int main(void) {
 		puts("SHM -> cached ZC -> SHM: the currently presented buffer wins, without reimport or early done");
 	}
 	assert(guest_present_calls > 0);
+	/* Nothing is shown any more (the GPU is lost for good): the present that waits and every later image are answered at once. */
+	{
+		unsigned acquired = acquires;
+		present(retry, 900);
+		on_server(off_cb, NULL);
+		sync_client();
+		assert(retry->failed && retry->reason == ENODEV && img[0]->failed && img[0]->reason == ENODEV);
+		struct cimage *late = create_image(h[2], d[2]);
+		assert(late->failed && late->reason == ENODEV && acquires == acquired);
+		destroy_image(late);
+		puts("display off: the waiting present and later images fail at once");
+	}
 	/* 10. tear down: every ticket released, no node left. */
 	destroy_image(retry); destroy_image(img[0]);
 	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);

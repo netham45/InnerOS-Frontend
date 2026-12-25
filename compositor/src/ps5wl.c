@@ -1789,6 +1789,8 @@ static void server_gpu_dead_begin(struct tinywl_server *server, const char *why)
 		return;
 #ifdef PS5WL_PS5
 	ps5log("GPU lost for good (%s): shutting the guest down; no more rendering", why);
+	if (server->zc_scanout != NULL)
+		ps5_zc_scanout_off(server->zc_scanout);   /* the guest shuts down without waiting for its last picture */
 #else
 	wlr_log(WLR_ERROR, "GPU lost for good (%s): shutting the guest down; no more rendering", why);
 #endif
