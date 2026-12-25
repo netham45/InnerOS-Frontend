@@ -83,6 +83,36 @@ def read_pixel(conn, rt):
     return data[(H // 2 * W + W // 2) * 4:(H // 2 * W + W // 2) * 4 + 4]
 
 
+def draw_programs(a, programs):
+    """Draws once with each of `programs` programs on the connection a and checks the pixels."""
+    rt, vb = 301, 302
+    check('render target created', status(a, CREATE, [rt, 2, FORMAT_B8G8R8A8, (1 << 1) | (1 << 3), W, H, 1, 1, 0, 0, 0]) == 0)
+    check('vertex buffer created', status(a, CREATE, [vb, 0, FORMAT_R8, 1 << 4, 64, 1, 1, 1, 0, 0, 0]) == 0)
+    quad = [f(v) for v in (-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1)]
+    setup = (cmd(CREATE_OBJECT, OBJ_SURFACE, [1, rt, FORMAT_B8G8R8A8, 0, 0]) +
+             cmd(CREATE_OBJECT, OBJ_BLEND, [2, 0, 0, 0xf << 27] + [0] * 7) +
+             cmd(CREATE_OBJECT, OBJ_DSA, [3, 0, 0, 0, 0]) +
+             cmd(CREATE_OBJECT, OBJ_RASTERIZER, [4, (1 << 1) | (1 << 29), f(1.0), 0, 0, f(1.0), 0, 0, 0]) +
+             cmd(CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, [5, 0, 0, 0, FORMAT_R32G32B32A32_FLOAT]) +
+             cmd(BIND_OBJECT, OBJ_BLEND, [2]) + cmd(BIND_OBJECT, OBJ_DSA, [3]) +
+             cmd(BIND_OBJECT, OBJ_RASTERIZER, [4]) + cmd(BIND_OBJECT, OBJ_VERTEX_ELEMENTS, [5]) +
+             cmd(SET_FRAMEBUFFER, 0, [1, 0, 1]) +
+             cmd(SET_VIEWPORT, 0, [0, f(W / 2), f(H / 2), f(0.5), f(W / 2), f(H / 2), f(0.5)]) +
+             cmd(INLINE_WRITE, 0, [vb, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1] + quad) +
+             cmd(SET_VERTEX_BUFFERS, 0, [16, 0, vb]) +
+             shader(6, 0, VS) + cmd(BIND_SHADER, 0, [6, 0]))
+    check('state set up', submit(a, setup) == 0)
+    for i in range(programs):
+        rgba = ((i % 3 == 0) * 1.0, (i % 3 == 1) * 1.0, (i % 3 == 2) * 1.0, 1.0)
+        draw = (cmd(CLEAR, 0, [4, f(0.5), f(0.5), f(0.5), f(1.0), 0, 0, 0]) +
+                shader(10 + i, 1, fs(rgba)) + cmd(BIND_SHADER, 0, [10 + i, 1]) +
+                cmd(DRAW_VBO, 0, [0, 4, 5, 0, 1, 0, 0, 0, 0, 0, 3, 0]))
+        rc = submit(a, draw)
+        pixel = read_pixel(a, rt)
+        want = bytes((int(rgba[2] * 255), int(rgba[1] * 255), int(rgba[0] * 255), 255))   # B, G, R, A
+        check('program %d draws its colour' % i, rc == 0 and pixel == want, (rc, pixel.hex(), want.hex()))
+
+
 def main():
     exe = Path(sys.argv[1]).resolve()
     tmp = Path(tempfile.mkdtemp(prefix='vtest-gl-draw-', dir=os.environ.get('TMPDIR', '.')))
@@ -103,32 +133,7 @@ def main():
                 raise RuntimeError('gpud-host exited: ' + server.stderr.read())
             time.sleep(0.05)
         a = wire.Conn(tmp / 'vtest', 'gl-draw', capset=2)
-        rt, vb = 301, 302
-        check('render target created', status(a, CREATE, [rt, 2, FORMAT_B8G8R8A8, (1 << 1) | (1 << 3), W, H, 1, 1, 0, 0, 0]) == 0)
-        check('vertex buffer created', status(a, CREATE, [vb, 0, FORMAT_R8, 1 << 4, 64, 1, 1, 1, 0, 0, 0]) == 0)
-        quad = [f(v) for v in (-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1)]
-        setup = (cmd(CREATE_OBJECT, OBJ_SURFACE, [1, rt, FORMAT_B8G8R8A8, 0, 0]) +
-                 cmd(CREATE_OBJECT, OBJ_BLEND, [2, 0, 0, 0xf << 27] + [0] * 7) +
-                 cmd(CREATE_OBJECT, OBJ_DSA, [3, 0, 0, 0, 0]) +
-                 cmd(CREATE_OBJECT, OBJ_RASTERIZER, [4, (1 << 1) | (1 << 29), f(1.0), 0, 0, f(1.0), 0, 0, 0]) +
-                 cmd(CREATE_OBJECT, OBJ_VERTEX_ELEMENTS, [5, 0, 0, 0, FORMAT_R32G32B32A32_FLOAT]) +
-                 cmd(BIND_OBJECT, OBJ_BLEND, [2]) + cmd(BIND_OBJECT, OBJ_DSA, [3]) +
-                 cmd(BIND_OBJECT, OBJ_RASTERIZER, [4]) + cmd(BIND_OBJECT, OBJ_VERTEX_ELEMENTS, [5]) +
-                 cmd(SET_FRAMEBUFFER, 0, [1, 0, 1]) +
-                 cmd(SET_VIEWPORT, 0, [0, f(W / 2), f(H / 2), f(0.5), f(W / 2), f(H / 2), f(0.5)]) +
-                 cmd(INLINE_WRITE, 0, [vb, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1] + quad) +
-                 cmd(SET_VERTEX_BUFFERS, 0, [16, 0, vb]) +
-                 shader(6, 0, VS) + cmd(BIND_SHADER, 0, [6, 0]))
-        check('state set up', submit(a, setup) == 0)
-        for i in range(PROGRAMS):
-            rgba = ((i % 3 == 0) * 1.0, (i % 3 == 1) * 1.0, (i % 3 == 2) * 1.0, 1.0)
-            draw = (cmd(CLEAR, 0, [4, f(0.5), f(0.5), f(0.5), f(1.0), 0, 0, 0]) +
-                    shader(10 + i, 1, fs(rgba)) + cmd(BIND_SHADER, 0, [10 + i, 1]) +
-                    cmd(DRAW_VBO, 0, [0, 4, 5, 0, 1, 0, 0, 0, 0, 0, 3, 0]))
-            rc = submit(a, draw)
-            pixel = read_pixel(a, rt)
-            want = bytes((int(rgba[2] * 255), int(rgba[1] * 255), int(rgba[0] * 255), 255))   # B, G, R, A
-            check('program %d draws its colour' % i, rc == 0 and pixel == want, (rc, pixel.hex(), want.hex()))
+        draw_programs(a, PROGRAMS)
         ended = True
     finally:
         server.terminate()

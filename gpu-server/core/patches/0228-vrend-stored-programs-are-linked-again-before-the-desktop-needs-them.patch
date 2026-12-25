@@ -1,0 +1,1052 @@
+Stored programs are linked again before the desktop needs them.
+
+A driver that compiles differently takes none of the stored program binaries.  Each was linked again by the draw that needed it, and the desktop's first picture waited 1.7 to
+3.4 s for one of KWin's.
+
+The file of a program now also holds what its link needs: the GLSL and the link-time bindings.  As the renderer starts, 15 s and more before the first draw, a changed driver has
+the last session's programs linked again by a shader worker, in the order they were used.  A draw that comes while its program is being linked waits for that link instead of
+making a second one.  Files without that part get it at their next use.
+
+The files are written by a thread of their own: a draw no longer waits for the disk after its program is linked.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1757,8 +1757,23 @@
+    VREND_JOB_COMPILE,
+    VREND_JOB_LINK,
+    VREND_JOB_DELETE,
++   VREND_JOB_DRIVER,                    /* asks the driver for its name in the program binaries */
++   VREND_JOB_REBUILD,                   /* links a stored program again, ahead of its use (vrend_binary_refresh) */
+ };
+ 
++/* What a program's link depends on beside its GLSL: set by the owner before the link is queued. */
++struct vrend_link_state {
++   uint32_t attrib_mask;                /* the vertex inputs bound to their numbers */
++   int32_t num_outputs;                 /* the fragment shader's */
++   int8_t fs_output_layout[12];
++   uint32_t dual_src;
++   uint32_t xfb_count, xfb_bytes;       /* the transform feedback varyings: their names one after the other, each with its NUL */
++   char *xfb_names;
++};
++
++#define VREND_DRIVER_NAME_BYTES 24              /* the start of Mesa's program binaries: the format, and a hash of the driver and its build */
++struct vrend_binary_recipe;
++
+ enum vrend_binary_outcome {
+    VREND_BINARY_NONE,
+    VREND_BINARY_HIT,
+@@ -1790,6 +1805,10 @@
+    bool binary_saved;
+    GLuint shaders[PIPE_SHADER_TYPES];   /* link: the GL shaders attached to the program (see vrend_shader_locks_take) */
+    unsigned nshaders;
++   struct vrend_link_state link;        /* link: kept with the binary, so that the program can be linked again without its guest */
++   struct vrend_binary_recipe *recipe;  /* rebuild */
++   int64_t mtime;                       /* rebuild: the file's, which its new contents keep */
++   uint8_t driver[VREND_DRIVER_NAME_BYTES];     /* driver: the answer */
+ };
+ 
+ #define VREND_SHADER_LOCKS 64
+@@ -1842,6 +1861,8 @@
+ {
+    if (job && p_atomic_dec_zero(&job->refs)) {
+       free(job->log);
++      free(job->link.xfb_names);
++      free(job->recipe);
+       free(job);
+    }
+ }
+@@ -1853,7 +1874,7 @@
+       job->deps[job->ndeps++] = vrend_gl_job_ref(dep);
+ }
+ 
+-static const char *const vrend_gl_job_names[] = { "compile", "link", "delete" };
++static const char *const vrend_gl_job_names[] = { "compile", "link", "delete", "driver", "rebuild" };
+ static uint64_t vrend_async_totals_ns;
+ 
+ /* the workers' totals since the start, once in VREND_ASYNC_TOTALS_NS while jobs go through */
+@@ -1931,6 +1952,8 @@
+       vrend_async_stats.delete_n++;
+       vrend_async_stats.delete_ns += ns;
+       break;
++   default:
++      break;
+    }
+    if (ns > vrend_async_stats.max_ns)
+       vrend_async_stats.max_ns = ns;
+@@ -2075,6 +2098,30 @@
+       vrend_async_execute(job, true);
+ }
+ 
++#ifdef VREND_BINARY_CACHE
++/* Queues a job no guest asked for and waits until it is over.  False when there is no worker to run it. */
++static bool vrend_async_run_background(struct vrend_gl_job *job)
++{
++   pthread_mutex_lock(&vrend_async_lock);
++   const bool queued = !vrend_async_broken && !vrend_async_stopping && vrend_async_workers;
++   if (queued) {
++      job->next = NULL;
++      if (vrend_async_tail)
++         vrend_async_tail->next = job;
++      else
++         vrend_async_head = job;
++      vrend_async_tail = job;
++      job->queued = true;
++      vrend_async_queued++;
++      pthread_cond_signal(&vrend_async_work);
++      while (!job->done)
++         pthread_cond_wait(&vrend_async_finished, &vrend_async_lock);
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++   return queued;
++}
++#endif
++
+ /* A job someone waits for goes to the head of the queue, behind the jobs it needs (all queued before it: the order a worker needs, so that no worker waits for a job that
+  * is still in the queue behind it).  Under vrend_async_lock.  The dependencies of a job that is not in the queue are not read: its worker clears them. */
+ static void vrend_async_promote_locked(struct vrend_gl_job *job)
+@@ -2194,7 +2241,7 @@
+ }
+ 
+ #ifdef VREND_BINARY_CACHE
+-static void vrend_binary_wait_maintenance(void);
++static void vrend_binary_stop(void);
+ #endif
+ 
+ /* Ends the workers (after the jobs queued) before the renderer's GL goes. */
+@@ -2215,10 +2262,10 @@
+    vrend_async_broken = false;
+    pthread_mutex_unlock(&vrend_async_lock);
+ 
+-   vrend_async_log_totals();
+ #ifdef VREND_BINARY_CACHE
+-   vrend_binary_wait_maintenance();
++   vrend_binary_stop();
+ #endif
++   vrend_async_log_totals();
+ }
+ 
+ void virgl_renderer_gl_job_stats(struct virgl_gl_job_stats *out)
+@@ -2528,7 +2575,8 @@
+ 
+ static void set_stream_out_varyings(ASSERTED struct vrend_sub_context *sub_ctx,
+                                     int prog_id,
+-                                    struct vrend_shader_info *sinfo)
++                                    struct vrend_shader_info *sinfo,
++                                    struct vrend_link_state *link)
+ {
+    struct pipe_stream_output_info *so = &sinfo->so_info;
+    char *varyings[PIPE_MAX_SHADER_OUTPUTS*2];
+@@ -2581,6 +2629,18 @@
+    glTransformFeedbackVaryings(prog_id, n_outputs,
+                                (const GLchar **)varyings, GL_INTERLEAVED_ATTRIBS_EXT);
+ 
++   if (link) {
++      uint32_t bytes = 0;
++      for (i = 0; i < n_outputs; i++)
++         bytes += strlen(varyings[i]) + 1;
++      link->xfb_names = malloc(bytes);
++      link->xfb_count = n_outputs;
++      link->xfb_bytes = bytes;
++      char *at = link->xfb_names;
++      for (i = 0; at && i < n_outputs; i++)
++         at = stpcpy(at, varyings[i]) + 1;
++   }
++
+    for (i = 0; i < n_outputs; i++)
+       if (varyings[i])
+          free(varyings[i]);
+@@ -2872,13 +2932,62 @@
+ };
+ 
+ static char vrend_binary_dir[512];
+-static bool vrend_binary_checked;
+-static pthread_mutex_t vrend_binary_lock = PTHREAD_MUTEX_INITIALIZER;   /* the first call of vrend_binary_init only */
+-static bool vrend_binary_ready, vrend_binary_counted;
+-static int vrend_binary_maint_running;
+ static uint32_t vrend_binary_legacy_removed;
+-static void vrend_binary_kick_maintenance(void);
+ 
++/* Behind the binary in its file: all it takes to link the program again.  A driver that compiles differently takes none of the stored binaries, and the first picture of the
++ * desktop waited seconds for its programs to be linked anew.  With this they are linked by the shader workers while Linux still boots (vrend_binary_refresh).  Files of older
++ * builds have none; a hit adds it. */
++#define VREND_RECIPE_MAGIC 0x31706372u          /* the layout: another one is not read */
++#define VREND_RECIPE_MAX (1024 * 1024)
++struct vrend_binary_recipe {
++   uint32_t magic;
++   uint32_t size;                               /* with the names and the GLSL */
++   uint64_t hash;                               /* of all that follows it */
++   uint32_t attrib_mask;
++   int32_t num_outputs;
++   int8_t fs_output_layout[12];
++   uint32_t dual_src;
++   uint32_t xfb_count, xfb_bytes;
++   uint32_t nstages;
++   struct { uint32_t type, bytes; } stage[PIPE_SHADER_TYPES];
++   char text[];                                 /* the varyings' names, then each stage's GLSL, every one with its NUL */
++};
++
++static uint64_t vrend_recipe_hash(const struct vrend_binary_recipe *recipe)
++{
++   const size_t skip = offsetof(struct vrend_binary_recipe, attrib_mask);
++   return XXH64((const char *)recipe + skip, recipe->size - skip, 0);
++}
++
++static bool vrend_recipe_valid(const struct vrend_binary_recipe *recipe, size_t size)
++{
++   if (size < sizeof(*recipe) || size > VREND_RECIPE_MAX || recipe->magic != VREND_RECIPE_MAGIC || recipe->size != size || recipe->hash != vrend_recipe_hash(recipe))
++      return false;
++   return recipe->nstages <= PIPE_SHADER_TYPES;
++}
++
++/* The files are written, and the directory is walked, by one thread; no draw waits for the disk.  What it still has to write can already be loaded (vrend_store_find). */
++struct vrend_binary_store {
++   struct vrend_binary_store *next;
++   int refs;                                    /* the list's and one per reader */
++   uint64_t key[2];
++   GLenum format;
++   uint32_t size;
++   void *binary;                                /* NULL: only the recipe is added to the file */
++   struct vrend_binary_recipe *recipe;          /* NULL: none */
++   int64_t mtime;                               /* 0: now */
++};
++#define VREND_STORE_MAX (32ull << 20)           /* more than that waiting: the worker writes its own */
++static pthread_mutex_t vrend_store_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t vrend_store_changed = PTHREAD_COND_INITIALIZER;
++static struct vrend_binary_store *vrend_store_head, *vrend_store_tail;
++static uint64_t vrend_store_bytes;
++static thrd_t vrend_store_thread;
++static bool vrend_store_running, vrend_store_stopping, vrend_store_evict;
++/* the program a worker is linking again now: a draw that needs it waits for that and does not link it a second time */
++static bool vrend_rebuild_on;
++static uint64_t vrend_rebuild_key[2];
++
+ /* what a rejected file took out of the directory's size (never below zero) */
+ static void vrend_binary_bytes_sub(uint64_t size)
+ {
+@@ -2889,11 +2998,10 @@
+    } while (current != previous);
+ }
+ 
+-static void vrend_binary_init_locked(void)
++/* The renderer starts: is there a directory, and does the driver have program binaries? */
++static void vrend_binary_init(void)
+ {
+-   if (vrend_binary_checked)
+-      return;
+-   vrend_binary_checked = true;
++   vrend_binary_dir[0] = '\0';
+    const char *root = getenv("XDG_CACHE_HOME");
+    if (!root || !*root || strlen(root) + sizeof("/vrend-programs") > sizeof(vrend_binary_dir))
+       return;
+@@ -2915,23 +3023,6 @@
+    vrend_binary_dir[0] = '\0';
+ }
+ 
+-/* Every context owner calls this (on its own GL context, the renderer lock possibly lent): the first asks the environment and the driver and starts the count of the directory, the
+- * others read the answer (no lock once it is known). */
+-static void vrend_binary_init(void)
+-{
+-   if (__atomic_load_n(&vrend_binary_ready, __ATOMIC_ACQUIRE))
+-      return;
+-   pthread_mutex_lock(&vrend_binary_lock);
+-   vrend_binary_init_locked();
+-   const bool kick = vrend_binary_dir[0] && !vrend_binary_counted;
+-   if (kick)
+-      vrend_binary_counted = true;
+-   __atomic_store_n(&vrend_binary_ready, true, __ATOMIC_RELEASE);
+-   pthread_mutex_unlock(&vrend_binary_lock);
+-   if (kick)
+-      vrend_binary_kick_maintenance();
+-}
+-
+ static void vrend_binary_path(char *path, size_t capacity, const uint64_t key[2])
+ {
+    snprintf(path, capacity, "%s/%02x/%016llx%016llx.bin", vrend_binary_dir, (unsigned)(key[0] >> 56),
+@@ -3072,60 +3163,324 @@
+    return x < y ? -1 : x > y;
+ }
+ 
+-/* Everything that walks the directory runs on a thread of its own, with no lock the submit path takes: the count of what earlier runs left (once, as the directory is found), and the
+- * eviction when a save brings it over its cap.  The first walk of a directory of the first layout also removes its "%03x.bin" slot files: a thousand unlinks, seconds on the console, which
+- * were done by the job that saved the first program, with the lock that every draw's vrend_binary_init waits for (pf277: a draw 4.9 s in vrend_gl_jobs_wait, another 3.6 s in add_shader_program
++/* Everything that walks the directory runs on a thread of its own, with no lock the submit path takes: the count of what earlier runs left (once, as the renderer starts), and the
++ * eviction when a save brings it over its cap; the entries go to the caller, the oldest first.  The first walk of a directory of the first layout also removes its "%03x.bin" slot files: a thousand unlinks, seconds on the console, which
++ * were done by the job that saved the first program, with a lock that every draw waited for (pf277: a draw 4.9 s in vrend_gl_jobs_wait, another 3.6 s in add_shader_program
+  * with the renderer lock held, both ending together). */
+-static int vrend_binary_maintain(void *arg)
++static struct vrend_binary_entry *vrend_binary_maintain(size_t *count)
+ {
+-   (void)arg;
+    const uint64_t t0 = vrend_clock_ns();
+-   size_t n = 0;
++   size_t n = 0, gone = 0;
+    uint64_t bytes = 0, evicted = 0;
+    struct vrend_binary_entry *entries = vrend_binary_list(&n, &bytes);
+    if (entries) {
++      qsort(entries, n, sizeof(*entries), vrend_binary_entry_older);
+       if (bytes > VREND_BINARY_CAP) {
+-         qsort(entries, n, sizeof(*entries), vrend_binary_entry_older);
+          const uint64_t target = VREND_BINARY_CAP / 4 * 3;
+-         for (size_t i = 0; i < n && bytes > target; i++) {
++         for (; gone < n && bytes > target; gone++) {
+             char path[sizeof(vrend_binary_dir) + 48];
+-            snprintf(path, sizeof(path), "%s/%s", vrend_binary_dir, entries[i].name);
++            snprintf(path, sizeof(path), "%s/%s", vrend_binary_dir, entries[gone].name);
+             if (!unlink(path)) {
+-               bytes -= entries[i].size;
++               bytes -= entries[gone].size;
+                evicted++;
+                p_atomic_inc(&vrend_binary_stats.evicted);
+             }
+          }
++         memmove(entries, entries + gone, (n - gone) * sizeof(*entries));
+       }
+       p_atomic_set(&vrend_binary_bytes, bytes);
+-      free(entries);
+    }
+    VREND_SAY("gl-jobs binary directory ms=%llu files=%llu MiB=%llu evicted=%llu legacy_removed=%u",
+              (unsigned long long)((vrend_clock_ns() - t0) / 1000000u), (unsigned long long)n, (unsigned long long)(bytes >> 20), (unsigned long long)evicted,
+              p_atomic_read(&vrend_binary_legacy_removed));
+-   p_atomic_set(&vrend_binary_maint_running, 0);
+-   return 0;
++   *count = n - gone;
++   return entries;
+ }
+ 
+-static void vrend_binary_kick_maintenance(void)
++static bool vrend_write_all(int fd, const void *data, size_t size)
+ {
+-   if (p_atomic_cmpxchg(&vrend_binary_maint_running, 0, 1) != 0)
++   return !size || write(fd, data, size) == (ssize_t)size;
++}
++
++/* The whole file, or NULL: not there, or no file of this cache. */
++static struct vrend_binary_header *vrend_binary_read(const char *path, struct stat *st)
++{
++   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (fd < 0)
++      return NULL;
++   struct vrend_binary_header *file = NULL;
++   if (!fstat(fd, st) && S_ISREG(st->st_mode) && st->st_size > (off_t)sizeof(*file) &&
++       st->st_size <= (off_t)(sizeof(*file) + VREND_BINARY_MAX + VREND_RECIPE_MAX))
++      file = malloc(st->st_size);
++   if (file && (read(fd, file, st->st_size) != st->st_size || file->size > st->st_size - sizeof(*file))) {
++      free(file);
++      file = NULL;
++   }
++   close(fd);
++   return file;
++}
++
++static void vrend_binary_write(const struct vrend_binary_store *store)
++{
++   char path[sizeof(vrend_binary_dir) + 48], tmp[sizeof(vrend_binary_dir) + 32], sub[sizeof(vrend_binary_dir) + 8];
++   struct vrend_binary_header hdr = { { store->key[0], store->key[1] }, store->format, store->size }, *old = NULL;
++   const void *binary = store->binary;
++   int64_t mtime = store->mtime;
++   struct stat st;
++
++   vrend_binary_path(path, sizeof(path), store->key);
++   if (!binary) {
++      old = vrend_binary_read(path, &st);
++      if (!old)
++         return;
++      hdr = *old;
++      binary = old + 1;
++      mtime = st.st_mtime;
++   }
++   snprintf(tmp, sizeof(tmp), "%s/.binary-XXXXXX", vrend_binary_dir);
++   snprintf(sub, sizeof(sub), "%s/%02x", vrend_binary_dir, (unsigned)(store->key[0] >> 56));
++   int fd = (!mkdir(sub, 0700) || errno == EEXIST) ? mkstemp(tmp) : -1;
++   if (fd >= 0) {
++      const uint32_t extra = store->recipe ? store->recipe->size : 0;
++      const bool ok = vrend_write_all(fd, &hdr, sizeof(hdr)) && vrend_write_all(fd, binary, hdr.size) && vrend_write_all(fd, store->recipe, extra);
++      if (ok && mtime) {
++         const struct timeval times[2] = { { .tv_sec = mtime }, { .tv_sec = mtime } };
++         utimes(tmp, times);
++      }
++      const uint64_t replaced = lstat(path, &st) ? 0 : st.st_size;
++      if (close(fd) == 0 && ok && rename(tmp, path) == 0) {
++         vrend_binary_bytes_sub(replaced);
++         p_atomic_add(&vrend_binary_bytes, sizeof(hdr) + hdr.size + extra);
++         if (store->binary && !store->mtime)
++            p_atomic_inc(&vrend_binary_stats.saved);
++      } else {
++         unlink(tmp);
++      }
++   }
++   free(old);
++}
++
++/* With vrend_store_lock held. */
++static void vrend_store_unref(struct vrend_binary_store *store)
++{
++   if (--store->refs)
+       return;
+-   thrd_t thread = u_thread_create(vrend_binary_maintain, NULL);
+-   if (!thread) {
+-      p_atomic_set(&vrend_binary_maint_running, 0);
++   free(store->binary);
++   free(store->recipe);
++   free(store);
++}
++
++static uint64_t vrend_store_size(const struct vrend_binary_store *store)
++{
++   return store->size + (store->recipe ? store->recipe->size : 0);
++}
++
++/* Takes the binary and the recipe.  mtime: that of the file whose program was linked again, or 0. */
++static void vrend_store_add(const uint64_t key[2], GLenum format, void *binary, uint32_t size, struct vrend_binary_recipe *recipe, int64_t mtime)
++{
++   struct vrend_binary_store *store = CALLOC_STRUCT(vrend_binary_store);
++   if (!store) {
++      free(binary);
++      free(recipe);
+       return;
+    }
+-   thrd_detach(thread);
++   *store = (struct vrend_binary_store){ .refs = 1, .key = { key[0], key[1] }, .format = format, .size = size, .binary = binary, .recipe = recipe, .mtime = mtime };
++
++   pthread_mutex_lock(&vrend_store_lock);
++   const bool queue = vrend_store_running && vrend_store_bytes < VREND_STORE_MAX;
++   if (queue) {
++      if (vrend_store_tail)
++         vrend_store_tail->next = store;
++      else
++         vrend_store_head = store;
++      vrend_store_tail = store;
++      vrend_store_bytes += vrend_store_size(store);
++      pthread_cond_broadcast(&vrend_store_changed);
++   }
++   pthread_mutex_unlock(&vrend_store_lock);
++   if (queue)
++      return;
++
++   vrend_binary_write(store);
++   pthread_mutex_lock(&vrend_store_lock);
++   vrend_store_unref(store);
++   vrend_store_evict |= p_atomic_read(&vrend_binary_bytes) > VREND_BINARY_CAP;
++   pthread_cond_broadcast(&vrend_store_changed);
++   pthread_mutex_unlock(&vrend_store_lock);
+ }
+ 
+-/* The renderer stops: a directory walk that is under way may finish (2 s at most). */
+-static void vrend_binary_wait_maintenance(void)
++/* The binary of the program when it is not in its file yet; waits for it when a worker is linking it again.  The caller gives the reference back. */
++static struct vrend_binary_store *vrend_store_find(const uint64_t key[2])
+ {
+-   for (unsigned i = 0; i < 2000 && p_atomic_read(&vrend_binary_maint_running); i++)
+-      usleep(1000);
++   struct vrend_binary_store *found = NULL;
++   pthread_mutex_lock(&vrend_store_lock);
++   while (vrend_rebuild_on && !memcmp(vrend_rebuild_key, key, sizeof(vrend_rebuild_key)))
++      pthread_cond_wait(&vrend_store_changed, &vrend_store_lock);
++   for (struct vrend_binary_store *store = vrend_store_head; store; store = store->next) {
++      if (store->binary && !memcmp(store->key, key, sizeof(store->key)))
++         found = store;
++   }
++   if (found)
++      found->refs++;
++   pthread_mutex_unlock(&vrend_store_lock);
++   return found;
+ }
+ 
++/* The store thread writes what is waiting. */
++static void vrend_store_drain(void)
++{
++   pthread_mutex_lock(&vrend_store_lock);
++   while (vrend_store_head) {
++      struct vrend_binary_store *store = vrend_store_head;
++      pthread_mutex_unlock(&vrend_store_lock);
++      vrend_binary_write(store);
++      pthread_mutex_lock(&vrend_store_lock);
++      vrend_store_head = store->next;
++      if (!vrend_store_head)
++         vrend_store_tail = NULL;
++      vrend_store_bytes -= vrend_store_size(store);
++      vrend_store_unref(store);
++      vrend_store_evict |= p_atomic_read(&vrend_binary_bytes) > VREND_BINARY_CAP;
++   }
++   pthread_mutex_unlock(&vrend_store_lock);
++}
++
++/* The name of the driver whose binaries the programs of the last session are; its time is the start of that session. */
++#define VREND_BINARY_SESSION ".session"
++#define VREND_REFRESH_MIN 256                   /* after a short session: at least that many of the programs used last */
++
++/* One file: its program is linked again when the driver would not take its binary.  False: no worker is left, or the renderer stops. */
++static bool vrend_binary_refresh_one(const struct vrend_binary_entry *entry, const uint8_t driver[VREND_DRIVER_NAME_BYTES])
++{
++   char path[sizeof(vrend_binary_dir) + 48];
++   struct { struct vrend_binary_header hdr; uint8_t driver[VREND_DRIVER_NAME_BYTES]; } head;
++   snprintf(path, sizeof(path), "%s/%s", vrend_binary_dir, entry->name);
++   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (fd < 0)
++      return true;
++   const bool current = read(fd, &head, sizeof(head)) != sizeof(head) || !memcmp(head.driver, driver, sizeof(head.driver));
++   close(fd);
++   if (current)
++      return true;
++
++   struct stat st;
++   struct vrend_binary_header *file = vrend_binary_read(path, &st);
++   if (!file)
++      return true;
++   const size_t extra = st.st_size - sizeof(*file) - file->size;
++   struct vrend_gl_job *job = extra ? vrend_gl_job_new(VREND_JOB_REBUILD) : NULL;
++   bool more = true;
++   if (job && (job->recipe = malloc(extra))) {
++      memcpy(job->recipe, (const char *)(file + 1) + file->size, extra);
++      memcpy(job->key, file->key, sizeof(job->key));
++      job->mtime = st.st_mtime;
++      if (vrend_recipe_valid(job->recipe, extra))
++         more = vrend_async_run_background(job);
++   }
++   vrend_gl_job_unref(job);
++   free(file);
++   return more;
++}
++
++/* A driver that compiles differently: the programs of the last session are linked again in the order it used them (a hit sets a file's time, so the desktop's come first), then those used
++ * before it, the latest first.  One at a time, on a worker the guests' own jobs do not need. */
++static void vrend_binary_refresh(const struct vrend_binary_entry *entries, size_t n)
++{
++   char path[sizeof(vrend_binary_dir) + 16];
++   uint8_t last[VREND_DRIVER_NAME_BYTES] = { 0 };
++   const time_t now = time(NULL);
++   struct stat st = { 0 };
++
++   struct vrend_gl_job *job = vrend_gl_job_new(VREND_JOB_DRIVER);
++   if (!job)
++      return;
++   if (!vrend_async_run_background(job) || !job->ok)
++      goto out;
++
++   snprintf(path, sizeof(path), "%s/" VREND_BINARY_SESSION, vrend_binary_dir);
++   int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++   if (fd < 0)
++      goto out;
++   const bool known = !fstat(fd, &st) && read(fd, last, sizeof(last)) == sizeof(last);
++   bool complete = true;
++   if (!known || memcmp(last, job->driver, sizeof(last))) {
++      size_t first = n, done = 0;
++      while (known && first > 0 && entries[first - 1].mtime >= st.st_mtime)
++         first--;
++      for (size_t i = first; complete && i < n; i++, done++) {
++         complete = vrend_binary_refresh_one(&entries[i], job->driver);
++         vrend_store_drain();
++      }
++      for (size_t i = first; complete && i > 0 && done < VREND_REFRESH_MIN; i--, done++) {
++         complete = vrend_binary_refresh_one(&entries[i - 1], job->driver);
++         vrend_store_drain();
++      }
++      complete = complete && pwrite(fd, job->driver, sizeof(job->driver), 0) == sizeof(job->driver);
++   }
++   close(fd);
++   /* an interrupted refresh leaves the file as it was: the next start goes on with it */
++   if (complete) {
++      const struct timeval times[2] = { { .tv_sec = now }, { .tv_sec = now } };
++      utimes(path, times);
++   }
++out:
++   vrend_gl_job_unref(job);
++}
++
++static int vrend_store_main(UNUSED void *arg)
++{
++   size_t n = 0;
++   struct vrend_binary_entry *entries = vrend_binary_maintain(&n);
++   if (entries)
++      vrend_binary_refresh(entries, n);
++   free(entries);
++
++   pthread_mutex_lock(&vrend_store_lock);
++   for (;;) {
++      if (vrend_store_head) {
++         pthread_mutex_unlock(&vrend_store_lock);
++         vrend_store_drain();
++         pthread_mutex_lock(&vrend_store_lock);
++      } else if (vrend_store_evict) {
++         vrend_store_evict = false;
++         pthread_mutex_unlock(&vrend_store_lock);
++         free(vrend_binary_maintain(&n));
++         pthread_mutex_lock(&vrend_store_lock);
++      } else if (vrend_store_stopping) {
++         break;
++      } else {
++         pthread_cond_wait(&vrend_store_changed, &vrend_store_lock);
++      }
++   }
++   pthread_mutex_unlock(&vrend_store_lock);
++   return 0;
++}
++
++/* The workers are up. */
++static void vrend_binary_start(void)
++{
++   if (!vrend_binary_dir[0])
++      return;
++   pthread_mutex_lock(&vrend_store_lock);
++   vrend_store_stopping = vrend_store_evict = false;
++   vrend_store_thread = u_thread_create(vrend_store_main, NULL);
++   vrend_store_running = vrend_store_thread != 0;
++   pthread_mutex_unlock(&vrend_store_lock);
++}
++
++/* The renderer stops, its workers are gone: what they left is written. */
++static void vrend_binary_stop(void)
++{
++   pthread_mutex_lock(&vrend_store_lock);
++   const bool running = vrend_store_running;
++   vrend_store_running = false;
++   vrend_store_stopping = true;
++   pthread_cond_broadcast(&vrend_store_changed);
++   pthread_mutex_unlock(&vrend_store_lock);
++   if (running)
++      thrd_join(vrend_store_thread, NULL);
++}
++
+ /* A file the driver does not take (another Mesa build, a damaged file) is of no use to anyone: it goes, and the program's own save replaces it. */
+ static enum vrend_binary_outcome vrend_binary_reject(const char *path, uint64_t size)
+ {
+@@ -3135,8 +3490,30 @@
+    return VREND_BINARY_REJECTED;
+ }
+ 
+-static enum vrend_binary_outcome vrend_binary_load(GLuint id, const uint64_t key[2])
++static bool vrend_program_linked(GLuint id)
+ {
++   GLint linked = GL_FALSE;
++   glGetProgramiv(id, GL_LINK_STATUS, &linked);
++   return linked == GL_TRUE;
++}
++
++/* *complete: the file also has what it takes to link the program again. */
++static enum vrend_binary_outcome vrend_binary_load(GLuint id, const uint64_t key[2], bool *complete)
++{
++   struct vrend_binary_store *store = vrend_store_find(key);
++   if (store) {
++      glProgramBinary(id, store->format, store->binary, store->size);
++      const bool ok = vrend_program_linked(id);
++      pthread_mutex_lock(&vrend_store_lock);
++      vrend_store_unref(store);
++      pthread_mutex_unlock(&vrend_store_lock);
++      if (ok) {
++         *complete = true;
++         p_atomic_inc(&vrend_binary_stats.hit);
++         return VREND_BINARY_HIT;
++      }
++   }
++
+    char path[sizeof(vrend_binary_dir) + 48];
+    vrend_binary_path(path, sizeof(path), key);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+@@ -3147,7 +3524,7 @@
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size <= (off_t)sizeof(struct vrend_binary_header) ||
+-       st.st_size > (off_t)(sizeof(struct vrend_binary_header) + VREND_BINARY_MAX)) {
++       st.st_size > (off_t)(sizeof(struct vrend_binary_header) + VREND_BINARY_MAX + VREND_RECIPE_MAX)) {
+       close(fd);
+       return vrend_binary_reject(path, S_ISREG(st.st_mode) ? st.st_size : 0);
+    }
+@@ -3159,12 +3536,11 @@
+    }
+    const struct vrend_binary_header *hdr = mapping;
+    bool valid = !memcmp(hdr->key, key, sizeof(hdr->key)) &&
+-                hdr->size == st.st_size - sizeof(*hdr);
++                hdr->size <= st.st_size - sizeof(*hdr);
+    if (valid) {
++      *complete = hdr->size < st.st_size - sizeof(*hdr);
+       glProgramBinary(id, hdr->format, (const char *)mapping + sizeof(*hdr), hdr->size);
+-      GLint linked = GL_FALSE;
+-      glGetProgramiv(id, GL_LINK_STATUS, &linked);
+-      valid = linked == GL_TRUE;
++      valid = vrend_program_linked(id);
+    }
+    munmap(mapping, st.st_size);
+    if (!valid)
+@@ -3176,52 +3552,65 @@
+    return VREND_BINARY_HIT;
+ }
+ 
+-/* True when the program's binary was written. */
+-static bool vrend_binary_save(GLuint id, const uint64_t key[2])
++/* What it takes to link the job's program again, or NULL (too big, no memory). */
++static struct vrend_binary_recipe *vrend_recipe_make(const struct vrend_gl_job *job)
+ {
+-   bool saved = false;
++   const struct vrend_link_state *link = &job->link;
++   GLint bytes[PIPE_SHADER_TYPES], type;
++   uint64_t size = sizeof(struct vrend_binary_recipe) + link->xfb_bytes;
++   for (unsigned i = 0; i < job->nshaders; i++) {
++      bytes[i] = 0;
++      glGetShaderiv(job->shaders[i], GL_SHADER_SOURCE_LENGTH, &bytes[i]);
++      if (bytes[i] <= 1)
++         return NULL;
++      size += bytes[i];
++   }
++   struct vrend_binary_recipe *recipe = size <= VREND_RECIPE_MAX && (link->xfb_names || !link->xfb_count) ? calloc(1, size) : NULL;
++   if (!recipe)
++      return NULL;
++   recipe->magic = VREND_RECIPE_MAGIC;
++   recipe->size = size;
++   recipe->attrib_mask = link->attrib_mask;
++   recipe->num_outputs = link->num_outputs;
++   memcpy(recipe->fs_output_layout, link->fs_output_layout, sizeof(recipe->fs_output_layout));
++   recipe->dual_src = link->dual_src;
++   recipe->xfb_count = link->xfb_count;
++   recipe->xfb_bytes = link->xfb_bytes;
++   recipe->nstages = job->nshaders;
++   char *at = recipe->text;
++   if (link->xfb_bytes)
++      memcpy(at, link->xfb_names, link->xfb_bytes);
++   at += link->xfb_bytes;
++   for (unsigned i = 0; i < job->nshaders; i++) {
++      glGetShaderiv(job->shaders[i], GL_SHADER_TYPE, &type);
++      recipe->stage[i].type = type;
++      recipe->stage[i].bytes = bytes[i];
++      glGetShaderSource(job->shaders[i], bytes[i], NULL, at);
++      at += bytes[i];
++   }
++   recipe->hash = vrend_recipe_hash(recipe);
++   return recipe;
++}
++
++/* The program's binary goes to its file, with the recipe (taken).  mtime as vrend_store_add. */
++static bool vrend_binary_save(GLuint id, const uint64_t key[2], struct vrend_binary_recipe *recipe, int64_t mtime)
++{
+    GLint bytes = 0;
++   GLsizei written = 0;
++   GLenum format = 0;
+    glGetProgramiv(id, GL_PROGRAM_BINARY_LENGTH, &bytes);
+-   if (bytes <= 0)
+-      return false;
+-   if (bytes > VREND_BINARY_MAX) {
++   if (bytes > VREND_BINARY_MAX)
+       p_atomic_inc(&vrend_binary_stats.too_big);
++   void *binary = bytes > 0 && bytes <= VREND_BINARY_MAX ? malloc(bytes) : NULL;
++   if (binary)
++      glGetProgramBinary(id, bytes, &written, &format, binary);
++   if (written <= 0 || written > bytes) {
++      free(binary);
++      free(recipe);
+       return false;
+    }
+-   void *binary = malloc(bytes);
+-   if (!binary)
+-      return false;
+-   GLsizei written = 0;
+-   GLenum format = 0;
+-   glGetProgramBinary(id, bytes, &written, &format, binary);
+-   if (written > 0 && written <= bytes) {
+-      char path[sizeof(vrend_binary_dir) + 48];
+-      char tmp[sizeof(vrend_binary_dir) + 32];
+-      vrend_binary_path(path, sizeof(path), key);
+-      snprintf(tmp, sizeof(tmp), "%s/.binary-XXXXXX", vrend_binary_dir);
+-
+-      /* the directory is counted (and evicted from) on a thread of its own: never here, where the program's job has not ended */
+-
+-      char sub[sizeof(vrend_binary_dir) + 8];
+-      snprintf(sub, sizeof(sub), "%s/%02x", vrend_binary_dir, (unsigned)(key[0] >> 56));
+-      int fd = (!mkdir(sub, 0700) || errno == EEXIST) ? mkstemp(tmp) : -1;
+-      if (fd >= 0) {
+-         const struct vrend_binary_header hdr = { { key[0], key[1] }, format, written };
+-         bool ok = write(fd, &hdr, sizeof(hdr)) == sizeof(hdr) &&
+-                   write(fd, binary, written) == written;
+-         if (close(fd) == 0 && ok && rename(tmp, path) == 0) {
+-            saved = true;
+-            p_atomic_inc(&vrend_binary_stats.saved);
+-            p_atomic_add(&vrend_binary_bytes, sizeof(hdr) + written);
+-            if (p_atomic_read(&vrend_binary_bytes) > VREND_BINARY_CAP)
+-               vrend_binary_kick_maintenance();
+-         } else {
+-            unlink(tmp);
+-         }
+-      }
+-   }
+-   free(binary);
+-   return saved;
++   vrend_store_add(key, format, binary, written, recipe, mtime);
++   return true;
+ }
+ 
+ #endif
+@@ -3285,6 +3674,110 @@
+       pthread_mutex_unlock(&vrend_shader_locks[held[i - 1]]);
+ }
+ 
++/* The bindings of a program's fragment outputs and vertex inputs, which count at its link. */
++static void vrend_program_bind_interface(GLuint fs_id, GLuint vs_id, const struct vrend_link_state *link)
++{
++   char name[32];
++   if (link->num_outputs > 1 && has_feature(feat_dual_src_blend)) {
++      if (link->dual_src) {
++         if (!vrend_state.use_gles) {
++            glBindFragDataLocationIndexed(fs_id, 0, 0, "fsout_c0");
++            glBindFragDataLocationIndexed(fs_id, 0, 1, "fsout_c1");
++         } else {
++            glBindFragDataLocationIndexedEXT(fs_id, 0, 0, "fsout_c0");
++            glBindFragDataLocationIndexedEXT(fs_id, 0, 1, "fsout_c1");
++         }
++      } else if (!vrend_state.use_gles) {
++         /* On GLES without dual source blending we emit the layout directly in the shader
++          * so there is no need to define the binding here */
++         for (int i = 0; i < MIN2(link->num_outputs, (int)ARRAY_SIZE(link->fs_output_layout)); ++i) {
++            if (link->fs_output_layout[i] >= 0) {
++               snprintf(name, sizeof(name), "fsout_c%d", link->fs_output_layout[i]);
++               glBindFragDataLocationIndexed(fs_id, link->fs_output_layout[i], 0, name);
++            }
++         }
++      }
++   }
++   if (has_feature(feat_gles31_vertex_attrib_binding)) {
++      uint32_t mask = link->attrib_mask;
++      while (mask) {
++         int i = u_bit_scan(&mask);
++         snprintf(name, sizeof(name), "in_%d", i);
++         glBindAttribLocation(vs_id, i, name);
++      }
++   }
++}
++
++#ifdef VREND_BINARY_CACHE
++static void vrend_program_attach(GLuint program, GLenum type, const char *glsl)
++{
++   GLuint shader = glCreateShader(type);
++   glShaderSource(shader, 1, &glsl, NULL);
++   glCompileShader(shader);
++   glAttachShader(program, shader);
++   glDeleteShader(shader);              /* it goes with the program */
++}
++
++/* The first bytes of a binary name the driver: those of the smallest program there is. */
++static bool vrend_driver_name(uint8_t name[VREND_DRIVER_NAME_BYTES])
++{
++   const bool gles = vrend_state.use_gles;
++   GLuint program = glCreateProgram();
++   vrend_program_attach(program, GL_VERTEX_SHADER, gles ? "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n" : "#version 140\nvoid main() { gl_Position = vec4(0.0); }\n");
++   vrend_program_attach(program, GL_FRAGMENT_SHADER, gles ? "#version 300 es\nprecision highp float;\nout vec4 c;\nvoid main() { c = vec4(0.0); }\n" :
++                                                            "#version 140\nout vec4 c;\nvoid main() { c = vec4(0.0); }\n");
++   glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
++   GLint bytes = 0;
++   GLsizei written = 0;
++   GLenum format;
++   if (vrend_link_gl_program(program))
++      glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &bytes);
++   void *binary = bytes > 0 ? malloc(bytes) : NULL;
++   if (binary)
++      glGetProgramBinary(program, bytes, &written, &format, binary);
++   if (written >= VREND_DRIVER_NAME_BYTES)
++      memcpy(name, binary, VREND_DRIVER_NAME_BYTES);
++   free(binary);
++   glDeleteProgram(program);
++   return written >= VREND_DRIVER_NAME_BYTES;
++}
++
++static bool vrend_binary_rebuild(struct vrend_gl_job *job)
++{
++   struct vrend_binary_recipe *recipe = job->recipe;
++   struct vrend_link_state link = { .attrib_mask = recipe->attrib_mask, .num_outputs = recipe->num_outputs, .dual_src = recipe->dual_src };
++   memcpy(link.fs_output_layout, recipe->fs_output_layout, sizeof(link.fs_output_layout));
++
++   pthread_mutex_lock(&vrend_store_lock);
++   memcpy(vrend_rebuild_key, job->key, sizeof(vrend_rebuild_key));
++   vrend_rebuild_on = true;
++   pthread_mutex_unlock(&vrend_store_lock);
++
++   GLuint program = glCreateProgram();
++   const char *names[PIPE_MAX_SHADER_OUTPUTS * 2], *at = recipe->text;
++   for (uint32_t i = 0; i < recipe->xfb_count; i++, at += strlen(at) + 1)
++      names[i] = at;
++   for (uint32_t i = 0; i < recipe->nstages; i++, at += strlen(at) + 1)
++      vrend_program_attach(program, recipe->stage[i].type, at);
++   if (recipe->xfb_count)
++      glTransformFeedbackVaryings(program, recipe->xfb_count, names, GL_INTERLEAVED_ATTRIBS_EXT);
++   vrend_program_bind_interface(program, program, &link);
++   glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
++   bool ok = vrend_link_gl_program(program);
++   if (ok) {
++      job->recipe = NULL;
++      ok = vrend_binary_save(program, job->key, recipe, job->mtime);
++   }
++
++   pthread_mutex_lock(&vrend_store_lock);
++   vrend_rebuild_on = false;
++   pthread_cond_broadcast(&vrend_store_changed);
++   pthread_mutex_unlock(&vrend_store_lock);
++   glDeleteProgram(program);
++   return ok;
++}
++#endif
++
+ /* The GL calls of a job.  A worker runs them with its own share-group context current (the caller does when no worker could be made); the jobs this one
+  * lists as dependencies are over. */
+ static void vrend_async_run(struct vrend_gl_job *job)
+@@ -3315,15 +3808,19 @@
+ #ifdef VREND_BINARY_CACHE
+       linked = false;
+       if (job->use_binary) {
+-         job->binary = vrend_binary_load(job->id, job->key);
++         bool complete = false;
++         job->binary = vrend_binary_load(job->id, job->key, &complete);
+          linked = job->binary == VREND_BINARY_HIT;
++         struct vrend_binary_recipe *recipe = linked && !complete ? vrend_recipe_make(job) : NULL;
++         if (recipe)
++            vrend_store_add(job->key, 0, NULL, 0, recipe, 0);
+       }
+       if (!linked) {
+          if (job->use_binary)
+             glProgramParameteri(job->id, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+          linked = vrend_link_gl_program(job->id);
+          if (linked && job->use_binary)
+-            job->binary_saved = vrend_binary_save(job->id, job->key);
++            job->binary_saved = vrend_binary_save(job->id, job->key, vrend_recipe_make(job), 0);
+       }
+ #else
+       linked = vrend_link_gl_program(job->id);
+@@ -3342,6 +3839,16 @@
+       if (job->free_strings)
+          strarray_free(&job->strings, true);
+       break;
++   case VREND_JOB_DRIVER:
++#ifdef VREND_BINARY_CACHE
++      job->ok = vrend_driver_name(job->driver);
++#endif
++      break;
++   case VREND_JOB_REBUILD:
++#ifdef VREND_BINARY_CACHE
++      job->ok = vrend_binary_rebuild(job);
++#endif
++      break;
+    }
+ 
+    job->ns = vrend_clock_ns() - t0;
+@@ -3554,7 +4061,7 @@
+ 
+    if (type == PIPE_SHADER_VERTEX || type == PIPE_SHADER_GEOMETRY ||
+        type == PIPE_SHADER_TESS_EVAL)
+-       set_stream_out_varyings(sub_ctx, shader->program_id, &shader->sel->sinfo);
++       set_stream_out_varyings(sub_ctx, shader->program_id, &shader->sel->sinfo, NULL);
+ 
+    if (type == PIPE_SHADER_FRAGMENT && shader->sel->sinfo.num_outputs > 1) {
+       bool dual_src_linked = util_blend_state_is_dual(&sub_ctx->blend_state, 0);
+@@ -3636,7 +4143,6 @@
+                                                               bool separable)
+ {
+    struct vrend_linked_shader_program *sprog = CALLOC_STRUCT(vrend_linked_shader_program);
+-   char name[64];
+    GLuint prog_id = 0;
+    GLuint pipeline_id = 0;
+    GLuint vs_id, fs_id, gs_id, tes_id = 0;
+@@ -3644,6 +4150,12 @@
+    if (!sprog)
+       return NULL;
+ 
++   struct vrend_link_state link = {
++      .attrib_mask = vs->sel->sinfo.attrib_input_mask,
++      .num_outputs = fs->sel->sinfo.num_outputs,
++   };
++   memcpy(link.fs_output_layout, fs->sel->sinfo.fs_output_layout, sizeof(link.fs_output_layout));
++
+    if (separable) {
+        glGenProgramPipelines(1, &pipeline_id);
+ 
+@@ -3675,51 +4187,21 @@
+    }
+ 
+    if (gs) {
+-      set_stream_out_varyings(sub_ctx, gs_id, &gs->sel->sinfo);
++      set_stream_out_varyings(sub_ctx, gs_id, &gs->sel->sinfo, &link);
+    } else if (tes)
+-      set_stream_out_varyings(sub_ctx, tes_id, &tes->sel->sinfo);
++      set_stream_out_varyings(sub_ctx, tes_id, &tes->sel->sinfo, &link);
+    else
+-      set_stream_out_varyings(sub_ctx, vs_id, &vs->sel->sinfo);
++      set_stream_out_varyings(sub_ctx, vs_id, &vs->sel->sinfo, &link);
+ 
+-   if (fs->sel->sinfo.num_outputs > 1) {
+-      sprog->dual_src_linked = util_blend_state_is_dual(&sub_ctx->blend_state, 0);
+-      if (sprog->dual_src_linked) {
+-         if (has_feature(feat_dual_src_blend)) {
+-            if (!vrend_state.use_gles) {
+-               glBindFragDataLocationIndexed(fs_id, 0, 0, "fsout_c0");
+-               glBindFragDataLocationIndexed(fs_id, 0, 1, "fsout_c1");
+-            } else {
+-               glBindFragDataLocationIndexedEXT(fs_id, 0, 0, "fsout_c0");
+-               glBindFragDataLocationIndexedEXT(fs_id, 0, 1, "fsout_c1");
+-            }
+-         } else {
+-            vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
+-         }
+-      } else if (!vrend_state.use_gles && has_feature(feat_dual_src_blend)) {
+-         /* On GLES without dual source blending we emit the layout directly in the shader
+-          * so there is no need to define the binding here */
+-         for (int i = 0; i < fs->sel->sinfo.num_outputs; ++i) {
+-            if (fs->sel->sinfo.fs_output_layout[i] >= 0) {
+-               char buf[64];
+-               snprintf(buf, sizeof(buf), "fsout_c%d", fs->sel->sinfo.fs_output_layout[i]);
+-               glBindFragDataLocationIndexed(fs_id, fs->sel->sinfo.fs_output_layout[i], 0, buf);
+-            }
+-         }
+-      }
+-   } else
+-      sprog->dual_src_linked = false;
++   sprog->dual_src_linked = fs->sel->sinfo.num_outputs > 1 && util_blend_state_is_dual(&sub_ctx->blend_state, 0);
++   if (sprog->dual_src_linked && !has_feature(feat_dual_src_blend))
++      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
++   link.dual_src = sprog->dual_src_linked;
++   vrend_program_bind_interface(fs_id, vs_id, &link);
+ 
+-   if (has_feature(feat_gles31_vertex_attrib_binding)) {
+-      uint32_t mask = vs->sel->sinfo.attrib_input_mask;
+-      while (mask) {
+-         int i = u_bit_scan(&mask);
+-         snprintf(name, 32, "in_%d", i);
+-         glBindAttribLocation(vs_id, i, name);
+-      }
+-   }
+-
+    struct vrend_gl_job *link_job = NULL;
+    if (separable) {
++      free(link.xfb_names);
+       /* a separable program is a pipeline of its stages' programs: the stages link on their own */
+       vrend_stage_link_begin(vs);
+       vrend_stage_link_begin(fs);
+@@ -3729,11 +4211,13 @@
+    } else { /* non-separable programs */
+       link_job = vrend_gl_job_new(VREND_JOB_LINK);
+       if (!link_job) {
++         free(link.xfb_names);
+          glDeleteProgram(prog_id);
+          free(sprog);
+          return NULL;
+       }
+       link_job->id = prog_id;
++      link_job->link = link;
+       vrend_gl_job_add_dep(link_job, vs->compile_job);
+       vrend_gl_job_add_dep(link_job, fs->compile_job);
+       if (gs) vrend_gl_job_add_dep(link_job, gs->compile_job);
+@@ -3745,7 +4229,6 @@
+       if (tcs) link_job->shaders[link_job->nshaders++] = tcs->id;
+       if (tes) link_job->shaders[link_job->nshaders++] = tes->id;
+ #ifdef VREND_BINARY_CACHE
+-      vrend_binary_init();
+       if (vrend_binary_dir[0]) {
+          vrend_binary_key(link_job->key, vs, fs, gs, tcs, tes, sprog->dual_src_linked);
+          link_job->use_binary = true;
+@@ -10102,7 +10585,13 @@
+    vrend_state.d3d_share_texture = flags & VREND_D3D11_SHARE_TEXTURE;
+ 
+    /* the workers' GL contexts are made now, while no guest waits: the first job of a session used to make them on the draw that needed it, with the renderer lock held */
++#ifdef VREND_BINARY_CACHE
++   vrend_binary_init();
++#endif
+    vrend_async_prestart();
++#ifdef VREND_BINARY_CACHE
++   vrend_binary_start();
++#endif
+ 
+    return 0;
+ cleanup_and_fail:

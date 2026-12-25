@@ -44,7 +44,7 @@ endif
 if get_option('virgl_gl')
   conf.set('ENABLE_EGL', 1)
   conf.set('HAVE_EPOXY_EGL_H', 1)
-  add_project_arguments('-DPS5WL_GPUD=1', language: 'c')
+  add_project_arguments('-DPS5WL_GPUD=1', '-DPS5WL_VREND_BINARY_CACHE=1', language: 'c')
 endif
 if get_option('wire_replay')
   if not get_option('virgl_gl')
@@ -218,6 +218,8 @@ if not meson.is_cross_build()
     test('vtest-copy-transfer', find_program('python3'), args: [files('tests/vtest-copy-transfer.py'), gpud_host], timeout: 120)
     # An UNREF finds its resource whatever the connection holds (a game: thousands of allocations).
     test('vtest-unref-scale', find_program('python3'), args: [files('tests/vtest-unref-scale.py'), gpud_host, '8000'], timeout: 120)
+    # Stored programs over five runs and two drivers (vrend 0228).
+    test('vtest-program-binaries', find_program('python3'), args: [files('tests/vtest-program-binaries.py'), gpud_host], timeout: 300)
     # Programs linked by vrend's workers draw, with the host GL threaded (vrend 0205; Zink over lavapipe).
     test('vtest-gl-draw', find_program('python3'), args: [files('tests/vtest-gl-draw.py'), gpud_host], timeout: 120)
   endif
