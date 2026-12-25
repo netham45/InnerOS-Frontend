@@ -191,7 +191,8 @@ foreach symbol : ['ps5wl_arena_alloc', 'ps5wl_arena_free', 'ps5wl_arena_device',
                   'ps5wl_host_pointer_imported', 'ps5wl_host_pointer_retired', 'ps5wl_gpu_map_room', 'ps5wl_gl_trim_register']
   guest_link_args += '-Wl,--export-dynamic-symbol=' + symbol
 endforeach
-gpud_host = executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, link_args: pf_link_args + guest_link_args, install: true)
+gpud_host = executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, install: true,
+                       link_args: pf_link_args + guest_link_args + '-Wl,--export-dynamic-symbol=pthread_cond_timedwait')
 if get_option('wire_replay')
   executable('ps5-wire-replay', 'tests/ps5-wire-replay.c',
              dependencies: gpud_dep, link_args: pf_link_args, install: true)

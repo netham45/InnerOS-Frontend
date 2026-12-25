@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ps5wl_gpud.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -12,6 +13,14 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+/* As on FreeBSD 14, for Mesa too: with a deadline of 0 it sleeps for ever, where glibc returns at once. */
+int pthread_cond_timedwait(pthread_cond_t *restrict cond, pthread_mutex_t *restrict mutex, const struct timespec *restrict deadline)
+{
+    static int (*_Atomic next)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+    if (!deadline->tv_sec && !deadline->tv_nsec) return pthread_cond_wait(cond, mutex);
+    if (!next) next = (int (*)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *))dlsym(RTLD_NEXT, "pthread_cond_timedwait");
+    return next(cond, mutex, deadline);
+}
 static volatile sig_atomic_t stop;
 static void handler(int sig) { (void)sig; stop = 1; }
 /* GPUD_HOST_IDLE_PROBE=<path>: 'x' exercises the legacy blocking diagnostic;
