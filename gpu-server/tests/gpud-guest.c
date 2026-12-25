@@ -228,6 +228,46 @@ static void test_claims(void)
     assert(gpud_guest_map_create(bad, 1, true, &b) == 0 && gpud_guest_map_drop(b) == 0);
 }
 
+/* A promise holds: with the page tables down to exactly what was promised, others are refused and every map out of it is made, whatever the sizes
+ * and their order; what is given back is there for others again. */
+static void test_promise(void)
+{
+    static const struct { uint64_t addr, length; } maps[] = {
+        {340 * MIB + (64 << 10), 2 * MIB}, {350 * MIB, 64 << 10}, {360 * MIB + 31 * (64 << 10), 2 * MIB + (64 << 10)}, {370 * MIB, 192 << 10},
+        {380 * MIB + (128 << 10), 3 * MIB}, {390 * MIB, 64 << 10}, {400 * MIB + 7 * (64 << 10), 8 * MIB},
+    };
+    enum { N = sizeof(maps) / sizeof(maps[0]) };
+    struct gpud_guest_map *made[N], *fill[64], *m;
+    uint64_t want = 0, fills = 0;
+    for (unsigned i = 0; i < N; i++) want += maps[i].length;
+    /* no hole is left in what the address slab has grown to: every map below needs new addresses */
+    gpud_guest_test_room = 0;
+    for (uint64_t at = 420 * MIB; fills < 64; at += 2 * MIB) {
+        const struct gpud_guest_run run = {at, 2 * MIB};
+        if (gpud_guest_map_create(&run, 1, true, &fill[fills])) break;
+        fills++;
+    }
+    assert(fills < 64);
+    assert(gpud_guest_promise(0, want) == 0 && !ps5wl_gpu_map_room(1));
+    uint64_t room = want;
+    while (gpud_guest_test_room = room, gpud_guest_promise(0, want) == 0) room += 64 << 10;
+    uint64_t held = want;
+    const struct gpud_guest_run other = {600 * MIB, 4 * MIB};
+    assert(gpud_guest_map_create(&other, 1, true, &m) == ENOMEM && !ps5wl_gpu_map_room(1));
+    assert(gpud_guest_promise(held, held + MIB) == held);                    /* no room for more */
+    for (unsigned i = 0; i < N; i++) {
+        const struct gpud_guest_run run = {maps[i].addr, maps[i].length};
+        const uint64_t mapped = gpud_guest_mapped_bytes();
+        assert(gpud_guest_map_create_promised(&run, 1, held, &made[i]) == 0 && gpud_guest_mapped_bytes() == mapped + maps[i].length);
+        held = gpud_guest_promise(held, held - maps[i].length);
+    }
+    assert(held == 0 && ps5wl_gpu_map_room(room) && gpud_guest_map_create(&other, 1, true, &m) == 0);
+    gpud_guest_test_room = UINT64_MAX;
+    assert(gpud_guest_map_drop(m) == 0);
+    for (unsigned i = 0; i < N; i++) assert(gpud_guest_map_drop(made[i]) == 0);
+    while (fills) assert(gpud_guest_map_drop(fill[--fills]) == 0);
+}
+
 /* munmap does not wait for the GPU: every GPU import of a mapping holds it until the GPU's queue passed the free (RADV's retired call),
  * and a lost queue (no call) keeps it mapped for good. */
 static void test_gpu_imports(void)
@@ -416,6 +456,7 @@ int main(void)
     test_alignment();
     test_stray_reads();
     test_claims();
+    test_promise();
     test_gpu_imports();
     test_arena();
     test_host_memory();

@@ -64,8 +64,20 @@ static uint64_t va_fit(const uint64_t *used, uint64_t need, uint64_t step)
     return UINT64_MAX;
 }
 
-/* An address range for a mapping of `bytes`, the spare block behind it and around it.  align: VA_UNIT or VA_BLOCK.  0 or errno. */
-static int va_take(uint64_t bytes, uint64_t align, void **va)
+/* Addresses that maps no larger than GPUD_GUEST_PROMISE_MAX can still take beyond what the slabs have grown to.  Called with va_lock held. */
+static uint64_t va_left(void)
+{
+    uint64_t left = 0;
+    for (unsigned i = 0; i < VA_SLABS; i++) {
+        const uint64_t taken = va_slabs[i].grown * VA_UNIT + 2 * VA_BLOCK + GPUD_GUEST_PROMISE_MAX;
+        if (taken < VA_SLAB) left += VA_SLAB - taken;
+    }
+    return left;
+}
+
+/* An address range for a mapping of `bytes`, the spare block behind it and around it.  align: VA_UNIT or VA_BLOCK.  own_room: the part of the promised
+ * room this mapping may use.  0 or errno. */
+static int va_take(uint64_t bytes, uint64_t align, uint64_t own_room, void **va)
 {
     const uint64_t need = (bytes + VA_UNIT - 1) / VA_UNIT;
     int rc = ENOMEM;
@@ -85,7 +97,7 @@ static int va_take(uint64_t bytes, uint64_t align, void **va)
         const uint64_t end = (at + need + VA_BLOCK_UNITS - 1) / VA_BLOCK_UNITS * VA_BLOCK_UNITS + VA_BLOCK_UNITS;
         if (end > s->grown) {
             const uint64_t more = (end - s->grown) * VA_UNIT;
-            if (!ps5wl_gpu_map_room(more) || be_unmap(s->base + s->grown * VA_UNIT, more, true)) break;
+            if (!room_beside(more, own_room) || be_unmap(s->base + s->grown * VA_UNIT, more, true)) break;
             s->grown = end;
         }
         va_mark(s->used, at, at + need, true);

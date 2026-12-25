@@ -407,6 +407,7 @@ static void gpud_submit_pc_end(struct gpud_submit_pc_slot *slot,
 /* Live resources of one connection. NOT tied to LIMIT (sync slots, pending fences): g44's Superposition keeps ~4000 live backed
  * resources and more; a resource is a hash entry plus a struct, no array is sized by this. */
 #define RESOURCE_LIMIT 65536u
+#define BLOB_TICKETS 64u          /* blobs a connection may announce ahead of the server's answers (VCMD_RESOURCE_CREATE_BLOB_TICKET) */
 #define MAX_CLIENTS 64u /* Includes the guest's anchor socket and transient GL probes. */
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
@@ -568,6 +569,8 @@ struct client {
     bool created, version;
     struct gpud_guest_runs runs_rx;           /* the run chunks of the guest-page command in progress */
     uint32_t runs_cmd, runs_args[11];         /* that command and its leading words */
+    uint32_t tickets[BLOB_TICKETS], ntickets; /* BLOB_TICKETS: resource ids promised to blobs to come */
+    uint64_t ticket_bytes;                    /* what those blobs may take in all (gpud_guest_promise) */
     pthread_mutex_t mutex;
     struct sync syncs[LIMIT];
     struct pending *pending;
@@ -2126,6 +2129,13 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_POOL_SUBSCRIBE 0x126u
 #define VCMD_GUEST_PAGES_RELEASE 0x127u
 #define VCMD_CONTEXT_CLOSING 0x128u
+/* Tickets, offered by [1, BLOB_TICKETS]: RESOURCE_CREATE_BLOB_PAGES with a seventh leading word, a ticket or 0, whose last answer is [errno, resource
+ * id, n, first, units]: n new tickets, first .. first + n - 1, and units * 64 KiB more of blobs that tickets may pay for.  A ticket is the resource id
+ * of one blob to come on this connection.  Room for it is promised (gpud_guest_promise), so the guest's program goes on without the answer. */
+#define VCMD_PARAM_BLOB_TICKETS 0x10aau
+#define VCMD_RESOURCE_CREATE_BLOB_TICKET 0x12au
+#define BLOB_TICKET_UNIT (UINT64_C(64) << 10)
+#define BLOB_TICKET_BYTES GPUD_GUEST_PROMISE_MAX
 #if PS5WL_GPUD_PHASE_HIST
 static unsigned ph_cmd_slot(uint32_t cmd)
 {
@@ -7693,6 +7703,32 @@ static uint32_t guest_runs_chunk(struct client *c, uint32_t cmd, const uint32_t 
     return (uint32_t)gpud_guest_runs_add(&c->runs_rx, p + lead, n - lead);
 }
 
+/* A blob of `bytes` takes ticket `id` and its part of the promise. */
+static bool blob_ticket_take(struct client *c, uint32_t id, uint64_t bytes)
+{
+    if (bytes > c->ticket_bytes) return false;
+    for (uint32_t i = 0; i < c->ntickets; i++)
+        if (c->tickets[i] == id) {
+            c->tickets[i] = c->tickets[--c->ntickets];
+            return true;
+        }
+    return false;
+}
+
+/* Fill the connection's tickets up again: [n, first, units].  Without room for more blobs it gets none and the guest waits for each answer. */
+static void blob_tickets_grant(struct client *c, uint32_t out[3])
+{
+    const uint64_t bytes = gpud_guest_promise(c->ticket_bytes, BLOB_TICKET_BYTES);
+    out[2] = (uint32_t)((bytes - c->ticket_bytes) / BLOB_TICKET_UNIT);
+    c->ticket_bytes = bytes;
+    if (!bytes || c->ntickets == BLOB_TICKETS || c->resources + BLOB_TICKETS > RESOURCE_LIMIT) return;
+    const uint32_t n = BLOB_TICKETS - c->ntickets, first = gpud_core_new_resource_ids(n);
+    if (!first) return;
+    for (uint32_t i = 0; i < n; i++) c->tickets[c->ntickets++] = first + i;
+    out[0] = n;
+    out[1] = first;
+}
+
 /* The last chunk of a run set: start + n == total. */
 static bool guest_runs_last(const uint32_t *p, uint32_t n, unsigned lead)
 {
@@ -7700,12 +7736,22 @@ static bool guest_runs_last(const uint32_t *p, uint32_t n, unsigned lead)
 }
 
 /* RESOURCE_CREATE_BLOB_PAGES [type, flags, size_lo, size_hi, blob_id_lo, blob_id_hi, runs...] on a Venus connection: a HOST3D blob over the
- * guest's pages (blob_id != 0: device memory the guest's Venus imports; 0: ring and reply memory). */
-static uint32_t venus_blob_pages(struct client *c, const uint32_t *p, uint32_t n, uint32_t *id_out)
+ * guest's pages (blob_id != 0: device memory the guest's Venus imports; 0: ring and reply memory).  lead 7: with a ticket. */
+static uint32_t venus_blob_pages(struct client *c, uint32_t cmd, unsigned lead, const uint32_t *p, uint32_t n, uint32_t *id_out)
 {
-    uint32_t status = guest_runs_chunk(c, VCMD_RESOURCE_CREATE_BLOB_PAGES, p, n, 6);
+    uint32_t status = guest_runs_chunk(c, cmd, p, n, lead);
     if (status) return status;
     const uint64_t size = u64(c->runs_args + 2);
+    const uint32_t ticket = lead == 7 ? c->runs_args[6] : 0;
+    uint64_t taken = 0;
+    if (ticket) {
+        for (uint32_t i = 0; i < c->runs_rx.total; i++) taken += c->runs_rx.runs[i].length;
+        taken = (taken + BLOB_TICKET_UNIT - 1) / BLOB_TICKET_UNIT * BLOB_TICKET_UNIT;
+        if (!blob_ticket_take(c, ticket, taken)) {
+            gpud_guest_runs_reset(&c->runs_rx);
+            return EINVAL;
+        }
+    }
     struct gpud_guest_map *map = NULL;
     /* the index entry first: once the render server has the resource, nothing may fail and report the mapped pages as not mapped */
     struct owned *o = calloc(1, sizeof(*o));
@@ -7713,14 +7759,17 @@ static uint32_t venus_blob_pages(struct client *c, const uint32_t *p, uint32_t n
         status = ENOMEM;
     else if (!c->ctx || c->runs_args[0] != VCMD_BLOB_TYPE_HOST3D || (c->runs_args[1] & ~7u) || !size)
         status = EINVAL;
+    else if (ticket)
+        status = (uint32_t)gpud_guest_map_create_promised(c->runs_rx.runs, c->runs_rx.total, c->ticket_bytes, &map);
     else
         status = (uint32_t)gpud_guest_map_create(c->runs_rx.runs, c->runs_rx.total, true, &map);
+    c->ticket_bytes = gpud_guest_promise(c->ticket_bytes, c->ticket_bytes - taken);
     gpud_guest_runs_reset(&c->runs_rx);
     if (status) {
         free(o);
         return status;
     }
-    const uint32_t id = c->resources < RESOURCE_LIMIT ? gpud_core_new_resource_id() : 0;
+    const uint32_t id = c->resources >= RESOURCE_LIMIT ? 0 : ticket ? ticket : gpud_core_new_resource_id();
     status = id ? (uint32_t)gpud_core_blob_pages(c->ctx, id, size, map, true) : ENOMEM;
     /* our hold goes: from here the render server's resource and the VkDeviceMemory importing it hold the pages */
     if (!status) {
@@ -7842,7 +7891,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_GET_PARAM:
         if (n != 1 || !c->version) return false;
         r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
-        r[0] |= p[0] == VCMD_PARAM_GUEST_GPU && gpud_guest_backend_ready();
+        r[0] |= (p[0] == VCMD_PARAM_GUEST_GPU || p[0] == VCMD_PARAM_BLOB_TICKETS) && gpud_guest_backend_ready();
 #ifdef PS5WL_GPUD
         r[0] |= p[0] == VCMD_PARAM_SUBMIT_STATUS;
         if (p[0] == VCMD_PARAM_TRANSFER_STATUS)
@@ -7871,7 +7920,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             r[0] = gpud_guest_backend_ready() ? 2 : 0;
 #endif
 #endif
-        r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : r[0];
+        r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : p[0] == VCMD_PARAM_BLOB_TICKETS && r[0] ? BLOB_TICKETS : r[0];
 #ifdef PS5WL_GPUD
         if (p[0] == VCMD_PARAM_RETIRE_PROOF && r[0])
             r[1] = VCMD_RETIRE_PROOF_VERSION;      /* [1, 3]: proofs wait for the work started before their request (virgl_native_ready_snap); guest storage has its own (PAGES) */
@@ -8127,9 +8176,17 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     }
     case VCMD_RESOURCE_CREATE_BLOB_PAGES: {
         uint32_t out[2] = {0};
-        out[0] = venus_blob_pages(c, p, n, &out[1]);
+        out[0] = venus_blob_pages(c, cmd, 6, p, n, &out[1]);
         if (out[0] == EINPROGRESS) out[0] = 0;
         return reply(c, cmd, out, guest_runs_last(p, n, 6) ? 2 : 1);
+    }
+    case VCMD_RESOURCE_CREATE_BLOB_TICKET: {
+        uint32_t out[5] = {0};
+        out[0] = venus_blob_pages(c, cmd, 7, p, n, &out[1]);
+        if (out[0] == EINPROGRESS) out[0] = 0;
+        const bool last = guest_runs_last(p, n, 7);
+        if (last && !out[0]) blob_tickets_grant(c, out + 2);
+        return reply(c, cmd, out, last ? 5 : 1);
     }
     case VCMD_SIZE_3D: {
         if (n != 11) return false;
@@ -9210,6 +9267,7 @@ static void *client_main(void *opaque)
     pthread_mutex_destroy(&c->virgl_owner_lock);
 #endif
     gpud_guest_runs_reset(&c->runs_rx);
+    gpud_guest_promise(c->ticket_bytes, 0);
     pthread_mutex_destroy(&c->mutex); free(c); return NULL;
 }
 #ifdef PS5WL_GPUD

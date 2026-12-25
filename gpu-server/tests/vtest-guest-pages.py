@@ -20,6 +20,7 @@ CREATE_RENDERER, RES_UNREF, PING, PROTOCOL_VERSION, GET_PARAM, GET_CAPSET, CONTE
 IMPORT, RETIRE, RETIRE_LIST = 0x100, 0x110, 0x129
 PARAM_GUEST_GPU = 0x10A7
 SET_LIMITS, SIZE_3D, CREATE_STORAGE, BLOB_PAGES, POOL_GIVE, POOL_TAKE, POOL_SUBSCRIBE, PAGES_RELEASE = 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127
+PARAM_BLOB_TICKETS, BLOB_TICKET = 0x10AA, 0x12A
 BLOB_HOST3D = 2
 ENOENT, EBUSY, EINVAL = 2, 16, 22
 MIB = 1 << 20
@@ -207,6 +208,38 @@ def main():
             left = left[64:] + [ident for i, ident in enumerate(asked) if not (done | no) >> i & 1]
         check('lost_context_every_blob_proved_in_lists', not left and refused == [max(ids) + 1000], f'{len(left)} left, refused {refused}')
         check('lists_are_quick', time.monotonic() - started < 1, f'{time.monotonic() - started:.3f}s for {len(ids) - 99}')
+
+        # tickets: a blob's id is known before the blob is made; the answers fill the tickets up again, one is good for one blob of its own connection
+        anchor.send(GET_PARAM, [PARAM_BLOB_TICKETS])
+        check('tickets_offered', anchor.recv(GET_PARAM, 2) == (1, 64))
+        t = Conn(tmp / 'vtest', 'venus-tickets', capset=4)
+
+        def ticket_blob(conn, ticket, addr, length=64 * 1024, per=128):
+            half = length // 2
+            return run_chunks(conn, BLOB_TICKET, [BLOB_HOST3D, 1, length, 0, 0, 0, ticket], [(addr, half), (addr + length, half)], per)
+
+        first = ticket_blob(t, 0, 860 * MIB)[0]
+        check('ticket_first_answer', first[0] == 0 and first[1] >= 0x80000000 and first[2] == 64 and first[4] == 4096, first)
+        tickets, made, units = list(range(first[3], first[3] + first[2])), [first[1]], first[4]
+        for i in range(200):
+            ticket = tickets.pop(i % len(tickets))
+            answers = ticket_blob(t, ticket, 861 * MIB + i * 128 * 1024, per=1 if i % 2 else 128)
+            check_ok = answers[-1][:3] == (0, ticket, 1) and answers[-1][4] == 1 and (len(answers) == 1 or answers[0] == (0,))
+            if not check_ok:
+                check('ticket_blob_%d' % i, False, answers)
+                break
+            tickets.append(answers[-1][3])
+            made.append(ticket)
+        check('ticket_blobs_have_their_ids', len(made) == 201 and len(set(made + tickets)) == 201 + 64)
+        spent = ticket_blob(t, made[-1], 890 * MIB)[0]
+        check('ticket_spent_refused', spent[0] == EINVAL and spent[1] == 0, spent)
+        foreign = ticket_blob(b, tickets[0], 890 * MIB)[0]
+        check('ticket_of_another_connection_refused', foreign[0] == EINVAL, foreign)
+        for ident in made:
+            t.send(RES_UNREF, [ident])
+        outcomes = {proof(ident) for ident in made}
+        check('ticket_blobs_proved', outcomes == {0}, outcomes)
+        t.s.close()
 
         # CONTEXT_CLOSING: no reply bytes; the connection stays for its UNREFs
         closing = Conn(tmp / 'vtest', 'venus-closing', capset=4)

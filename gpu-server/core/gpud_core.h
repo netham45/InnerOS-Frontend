@@ -67,6 +67,7 @@ bool gpud_core_idle(void);
  * Resource ids are unique across ALL contexts of the server (one counter): a context that imports another context's blob registers it under the SAME id, which is the id
  * the exporter's Venus embeds in its command stream (VkImportMemoryResourceInfoMESA.resourceId). */
 uint32_t gpud_core_new_resource_id(void);          /* 0 = exhausted */
+uint32_t gpud_core_new_resource_ids(uint32_t n);   /* the first of n in a row; 0 = exhausted */
 /* Registers the shared-memory object `fd` (at least `size` bytes; the descriptor is CONSUMED, closed on every path) as resource `res` of `ctx`.  Returns 0 or an errno:
  * EINVAL (bad arguments or a mapping failure), EEXIST (the context has `res` already), ENOENT (unknown context), EBUSY (the server is stopping). */
 int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size);

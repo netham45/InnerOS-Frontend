@@ -18,6 +18,7 @@
 #define EXPORT __attribute__((visibility("default")))
 
 static atomic_uint_fast64_t mapped_bytes;   /* every guest page gpud has mapped: maps and pool chunks */
+static atomic_uint_fast64_t promised_room;  /* addresses kept for promises (gpud_guest_promise); changed under va_lock */
 
 /* ---- the mapping backend ---- */
 #ifdef PS5WL_PS5
@@ -60,7 +61,7 @@ static int be_unmap(void *va, uint64_t bytes, bool keep)
     return positive(backend.unmap(backend_opaque, va, bytes, keep));
 }
 
-EXPORT int ps5wl_gpu_map_room(uint64_t bytes)
+static bool be_room(uint64_t bytes)
 {
     return gpud_guest_backend_ready() && backend.room(backend_opaque, bytes) == 1;
 }
@@ -111,14 +112,35 @@ static int be_unmap(void *va, uint64_t bytes, bool keep)
     return at == va ? 0 : errno;
 }
 
-EXPORT int ps5wl_gpu_map_room(uint64_t bytes)
-{
-    (void)bytes;
-    return 1;
-}
+uint64_t gpud_guest_test_room = UINT64_MAX;
+static bool be_room(uint64_t bytes) { return bytes <= gpud_guest_test_room; }
 #endif
 
+/* Room for `bytes` more addresses beside what is promised to others (`own`: the asker's part of the promises). */
+static bool room_beside(uint64_t bytes, uint64_t own)
+{
+    return be_room(bytes + atomic_load_explicit(&promised_room, memory_order_relaxed) - own);
+}
+
+EXPORT int ps5wl_gpu_map_room(uint64_t bytes) { return room_beside(bytes, 0); }
+
 #include "gpud_guest_va.h"
+
+/* The most addresses maps of `bytes` in all can take: one of 2 MiB or more loses less than 2 MiB before it, to its first run's offset, and less than
+ * 2 MiB to alignment; smaller ones lie side by side.  And the spare block at each end. */
+static uint64_t promise_room(uint64_t bytes) { return bytes ? 3 * bytes + 2 * VA_BLOCK : 0; }
+
+uint64_t gpud_guest_promise(uint64_t held, uint64_t want)
+{
+    pthread_mutex_lock(&va_lock);
+    const uint64_t others = atomic_load_explicit(&promised_room, memory_order_relaxed) - promise_room(held);
+    if (want <= held || (gpud_guest_backend_ready() && va_left() >= others + promise_room(want) && be_room(others + promise_room(want)))) {
+        atomic_store_explicit(&promised_room, others + promise_room(want), memory_order_relaxed);
+        held = want;
+    }
+    pthread_mutex_unlock(&va_lock);
+    return held;
+}
 
 /* Runs back to back from va.  On failure everything placed is unmapped again, the failing run included (the backend may have placed part
  * of it: a run can cross donated extents), and the range stays the caller's; EIO = that failed too. */
@@ -392,7 +414,7 @@ EXPORT void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes)
 /* Maps of 2 MiB or more lie at a VA congruent to their first run's guest offset modulo 2 MiB: the guest's large blocks are 2 MiB aligned, so
  * VA and memory line up and the GPU and the console's page tables use 2 MiB leaves (one table page per 2 MiB otherwise, from the system's
  * fixed pool).  Smaller ones at 64 KiB, the alignment of every tiled image layout of this GPU. */
-int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, struct gpud_guest_map **out)
+static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, uint64_t own_room, struct gpud_guest_map **out)
 {
     *out = NULL;
     uint64_t bytes;
@@ -419,7 +441,7 @@ int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, boo
     const bool large = bytes >= VA_BLOCK;
     const uint64_t lead = large ? runs[0].addr & (VA_BLOCK - 1) : 0;
     map->reserved = bytes + lead;
-    rc = va_take(map->reserved, large ? VA_BLOCK : VA_UNIT, &map->base);
+    rc = va_take(map->reserved, large ? VA_BLOCK : VA_UNIT, own_room, &map->base);
     if (rc) {
         rc = rc == ENODEV ? ENODEV : ENOMEM;
     } else {
@@ -454,6 +476,16 @@ int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, boo
     atomic_init(&map->state, GPUD_GUEST_MAPPED);
     *out = map;
     return 0;
+}
+
+int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, struct gpud_guest_map **out)
+{
+    return map_create(runs, nruns, claim, 0, out);
+}
+
+int gpud_guest_map_create_promised(const struct gpud_guest_run *runs, uint32_t nruns, uint64_t held, struct gpud_guest_map **out)
+{
+    return map_create(runs, nruns, true, promise_room(held), out);
 }
 
 int gpud_guest_map_child(struct gpud_guest_map *parent, struct gpud_guest_map **out)

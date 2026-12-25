@@ -289,11 +289,12 @@ static void drop_resource(struct resource *res)
 }
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque);
 bool gpud_is_wedged(void) { return atomic_load(&wedged); }
-uint32_t gpud_core_new_resource_id(void)
+uint32_t gpud_core_new_resource_ids(uint32_t n)
 {
-    uint_fast32_t id = atomic_fetch_add(&next_resource, 1);
-    return id >= 0x80000000u && id <= UINT32_MAX ? (uint32_t)id : 0;
+    uint_fast32_t id = atomic_fetch_add(&next_resource, n);
+    return id >= 0x80000000u && id + n - 1 <= UINT32_MAX ? (uint32_t)id : 0;
 }
+uint32_t gpud_core_new_resource_id(void) { return gpud_core_new_resource_ids(1); }
 void gpud_note(const char *format, ...)
 {
     char message[256];

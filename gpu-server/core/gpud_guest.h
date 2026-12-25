@@ -46,6 +46,16 @@ void gpud_guest_runs_reset(struct gpud_guest_runs *rx);
 struct gpud_guest_map;
 enum gpud_guest_map_state { GPUD_GUEST_MAPPED, GPUD_GUEST_UNMAPPED, GPUD_GUEST_UNMAP_FAILED };
 int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, struct gpud_guest_map **out);
+/* Room promised ahead, so that a mapping whose answer nobody waits for finds it: address space and page tables for `want` bytes of maps no larger
+ * than GPUD_GUEST_PROMISE_MAX, whatever their number and order.  `held`: what this holder has now.  Returns what it holds afterwards: `want`, or
+ * `held` when there is no room for more; giving some back always works.  Nobody else is given promised room. */
+#define GPUD_GUEST_PROMISE_MAX (UINT64_C(256) << 20)
+uint64_t gpud_guest_promise(uint64_t held, uint64_t want);
+/* gpud_guest_map_create (claimed runs) out of a promise of `held` bytes; the caller then gives back what the map took. */
+int gpud_guest_map_create_promised(const struct gpud_guest_run *runs, uint32_t nruns, uint64_t held, struct gpud_guest_map **out);
+#ifndef PS5WL_PS5
+extern uint64_t gpud_guest_test_room;   /* tests: the bytes of addresses the page tables have room for */
+#endif
 void *gpud_guest_map_va(const struct gpud_guest_map *map);
 uint64_t gpud_guest_map_bytes(const struct gpud_guest_map *map);
 /* Another holder's view of `parent` (an import into another context): same pages and VA; its last drop releases one hold of the parent

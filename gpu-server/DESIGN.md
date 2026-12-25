@@ -1150,6 +1150,17 @@ Process-fatal signals cannot safely invoke C cleanup or logging;
 a blocked worker is observable through its last watchdog phase, but a
 process-wide fatal signal requires the external supervisor's process record.
 
+### Tickets: a Vulkan buffer nobody waits for
+
+`GET_PARAM(0x10AA)` = `[1, 64]` offers `RESOURCE_CREATE_BLOB_TICKET(0x12A)`: `RESOURCE_CREATE_BLOB_PAGES` with a seventh leading word, a ticket or 0.
+Its last answer is `[errno, id, n, first, units]`: `n` new tickets from `first` on, and `units` times 64 KiB more that blobs with tickets may take. A
+ticket is the resource id of one blob to come on that connection, so the guest's program can name the blob in its commands before the server made it.
+
+The server only gives a ticket for what it can keep: the address space and the page tables of the console's title are set aside for it
+(`gpud_guest_promise`), and `ps5wl_gpu_map_room` tells everyone else that they are taken. A connection holds at most 64 tickets and 256 MiB; both are
+filled up again whenever a blob was made. When there is no room left it gets none, and the guest sends the next blob without one, waits, and passes the refusal
+on. A blob with a ticket that fails all the same (the server is out of heap) is answered with its errno; the core then ends the context.
+
 ## R4s4Q2 native GPU allocation admission
 
 P's 2,560 MiB **RSS high-water** governor was unsafe: the PS5 charges the
