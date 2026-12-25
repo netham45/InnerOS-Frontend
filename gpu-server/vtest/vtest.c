@@ -3986,7 +3986,9 @@ static int virgl_venus_wait_producer(int fd, uint32_t guest_id)
         owners[count++] = o->client->ctx;
     }
     pthread_mutex_unlock(&idle_lock);
-    if (!count && !rc) rc = -ENOENT;
+    /* No owner of the guest's pages: the program has ended. The texture holds the pages, so the compositor still shows the last frame while
+     * the window closes; a program that ended in the middle of a frame may show part of that one. */
+    if (!count && !rc && fd >= 0) rc = -ENOENT;
     for (unsigned i = 0; i < count && !rc; i++) {
         unsigned j = 0;
         while (j < venus_read_producer_count &&
