@@ -156,6 +156,12 @@ is: the clients are Linux processes that assert an 8-byte array, and the PS5
 same patch set natively and runs it as the outer compositor.
 
 
+Patch 0014 keeps host-memory targets in one pass, also when a pass has no color
+transform (the empty buffer of a modeset): the two-pass default left an FP16
+blend image of 64 MiB at 4K behind for the whole session. Content without a
+description of its own is decoded with the sRGB curve the target is encoded
+with, so its values arrive unchanged. Test: `compositor/tests/vulkan-host.py`.
+
 Patch 0010 adds the PS5 zero-copy presentation importer. A
 `wlr_host_memory_attributes` with `sampled_image` set does not describe packed
 CPU pixels but the *same* optimal-tiled GPU image another RADV device already

@@ -11,7 +11,7 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
-#include "render/wlr_renderer.h"
+#include <wlr/render/wlr_renderer.h>
 #include <wlr/render/pass.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/vulkan.h>
@@ -23,10 +23,53 @@
 #include <ps5wl_vulkan.h>
 
 #include "ps5.h"
+/* wlroots: include/render/wlr_renderer.h, not installed */
+const struct wlr_drm_format_set *wlr_renderer_get_render_formats(struct wlr_renderer *renderer);
 static PFN_vkGetInstanceProcAddr icd_proc;
 static VkInstance instance;
+/* The renderer's only 2D FP16 images are the blend images of its two-pass pathway, each the size of the target (its 1x1x1 placeholder table is 3D). */
+static unsigned blend_images;
+static PFN_vkCreateImage create_image;
+static VKAPI_ATTR VkResult VKAPI_CALL count_image(VkDevice device, const VkImageCreateInfo *info,
+		const VkAllocationCallbacks *alloc, VkImage *image) {
+	if (info->format == VK_FORMAT_R16G16B16A16_SFLOAT && info->imageType == VK_IMAGE_TYPE_2D) blend_images++;
+	return create_image(device, info, alloc, image);
+}
+/* What RADV on the PS5 has no descriptors for: a driver of the host may offer them, the renderer must not see them. */
+static const char *const masked[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+	VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+	VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME };
+static PFN_vkEnumerateDeviceExtensionProperties device_extensions;
+static VKAPI_ATTR VkResult VKAPI_CALL masked_extensions(VkPhysicalDevice physical, const char *layer,
+		uint32_t *count, VkExtensionProperties *out) {
+	uint32_t n = 0, kept = 0;
+	VkResult rc = device_extensions(physical, layer, &n, NULL);
+	if (rc != VK_SUCCESS) return rc;
+	VkExtensionProperties *all = calloc(n, sizeof(*all));
+	assert(all);
+	rc = device_extensions(physical, layer, &n, all);
+	for (uint32_t i = 0; rc == VK_SUCCESS && i < n; i++) {
+		bool mask = false;
+		for (unsigned j = 0; j < sizeof(masked) / sizeof(masked[0]); j++) mask |= strcmp(all[i].extensionName, masked[j]) == 0;
+		if (mask) continue;
+		if (out && kept < *count) out[kept] = all[i];
+		else if (out) rc = VK_INCOMPLETE;
+		kept++;
+	}
+	free(all);
+	*count = out && kept > *count ? *count : kept;
+	return rc;
+}
 void *ps5wl_vulkan_symbol(const char *name) {
 	if (strcmp(name, "vkGetInstanceProcAddr") == 0) return (void *)icd_proc;
+	if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
+		device_extensions = (PFN_vkEnumerateDeviceExtensionProperties)icd_proc(instance, name);
+		return (void *)masked_extensions;
+	}
+	if (strcmp(name, "vkCreateImage") == 0) {
+		create_image = (PFN_vkCreateImage)icd_proc(instance, name);
+		return (void *)count_image;
+	}
 	return (void *)icd_proc(instance, name);
 }
 
@@ -143,11 +186,59 @@ static unsigned compare(struct wlr_renderer *gpu, struct wlr_buffer *gb,
 	free(images[0]); free(images[1]);
 	return worst;
 }
+/* Every value a client can send arrives unchanged, drawn as the compositor draws its frames (sRGB transform) and without a transform, as a texture without a
+ * description, as one described as gamma 2.2 (what wlr_scene sets for surfaces) and as a rectangle. */
+static void check_values(struct wlr_renderer *gpu) {
+	uint32_t ramp[256], back[256];
+	for (unsigned x = 0; x < 256; x++) ramp[x] = 0xFF000000u | x << 16 | (255 - x) << 8 | ((x * 7) & 255);
+	struct wlr_texture *texture = wlr_texture_from_pixels(gpu, DRM_FORMAT_XRGB8888, sizeof(ramp), 256, 1, ramp);
+	struct wlr_buffer *buffer = new_buffer(256, 1, DRM_FORMAT_XRGB8888, true);
+	struct wlr_color_transform *srgb =
+		wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
+	assert(texture && srgb);
+	for (unsigned mode = 0; mode < 6; mode++) {
+		struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(gpu, buffer,
+			&(struct wlr_buffer_pass_options){ .color_transform = mode % 2 ? NULL : srgb });
+		assert(pass);
+		if (mode < 4) {
+			wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){
+				.texture = texture, .dst_box = { 0, 0, 256, 1 }, .filter_mode = WLR_SCALE_FILTER_NEAREST, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+				.transfer_function = mode < 2 ? 0 : WLR_COLOR_TRANSFER_FUNCTION_GAMMA22,
+			});
+		} else for (unsigned x = 0; x < 256; x++) {
+			pixman_region32_t clip;   /* a rectangle that does not blend fills its clip */
+			pixman_region32_init_rect(&clip, x, 0, 1, 1);
+			wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
+				.box = { x, 0, 1, 1 }, .clip = &clip, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+				.color = { x / 255.0f, (255 - x) / 255.0f, ((x * 7) & 255) / 255.0f, 1 },
+			});
+			pixman_region32_fini(&clip);
+		}
+		assert(wlr_render_pass_submit(pass));
+		assert(wlr_vk_renderer_host_wait(gpu, wlr_vk_renderer_host_submit_point(gpu), 2000000000ull));
+		struct wlr_texture *target = wlr_texture_from_buffer(gpu, buffer);
+		assert(target && wlr_texture_read_pixels(target, &(struct wlr_texture_read_pixels_options){
+			.data = back, .format = DRM_FORMAT_XRGB8888, .stride = sizeof(back),
+		}));
+		wlr_texture_destroy(target);
+		for (unsigned x = 0; x < 256; x++) for (unsigned c = 0; c < 24; c += 8) {
+			const int sent = ramp[x] >> c & 255, got = back[x] >> c & 255;
+			/* one step: lavapipe's sRGB encoding is an approximation */
+			if (abs(sent - got) > 1) {
+				fprintf(stderr, "mode %u: value %d arrives as %d\n", mode, sent, got);
+				abort();
+			}
+		}
+	}
+	assert(ps5_renderer_drain(gpu));
+	wlr_color_transform_unref(srgb);
+	wlr_texture_destroy(texture);
+	wlr_buffer_drop(buffer);
+}
 int main(int argc, char **argv) {
 	bool serve = argc == 3 && strcmp(argv[1], "--serve") == 0;
 	bool serve_cpu = serve && strcmp(argv[2], "pixman") == 0;
 	wlr_log_init(WLR_INFO, NULL);
-	assert(strcmp(getenv("PS5WL_NO_EXTERNAL_FD"), "true") == 0);
 	void *library = dlopen(getenv("PS5WL_VULKAN_LIBRARY"), RTLD_NOW | RTLD_LOCAL);
 	assert(library);
 	icd_proc = (PFN_vkGetInstanceProcAddr)dlsym(library, "vk_icdGetInstanceProcAddr");
@@ -158,15 +249,6 @@ int main(int argc, char **argv) {
 	uint32_t count = 1;
 	VkPhysicalDevice physical;
 	assert(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && count == 1);
-	uint32_t n = 0;
-	assert(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, NULL) == VK_SUCCESS);
-	VkExtensionProperties *extensions = calloc(n, sizeof(*extensions));
-	assert(extensions && vkEnumerateDeviceExtensionProperties(physical, NULL, &n, extensions) == VK_SUCCESS);
-	const char *masked[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-		VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
-		VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME };
-	for (unsigned i = 0; i < n; i++) for (unsigned j = 0; j < 5; j++) assert(strcmp(extensions[i].extensionName, masked[j]) != 0);
-	free(extensions);
 	struct wlr_renderer *gpu = wlr_vk_renderer_create_with_instance(instance, physical);
 	struct wlr_renderer *cpu = wlr_pixman_renderer_create();
 	assert(gpu && cpu);
@@ -236,6 +318,12 @@ int main(int argc, char **argv) {
 		}
 		assert(ps5_renderer_drain(gpu));
 		wlr_buffer_drop(gb); wlr_buffer_drop(cb);
+		if (format) continue; /* alpha has no sRGB view (it would encode premultiplied values): two passes */
+		check_values(gpu);
+		if (blend_images) {
+			fprintf(stderr, "%u blend images: an opaque host-memory target was drawn in two passes\n", blend_images);
+			abort();
+		}
 	}
 finish:
 	assert(ps5_renderer_drain(cpu));
@@ -249,6 +337,6 @@ finish:
 	assert(vkEnumeratePhysicalDevices(instance, &count, NULL) == VK_SUCCESS && count == 1);
 	vkDestroyInstance(instance, NULL);
 	dlclose(library);
-	printf("PASS: 32 headless frames, XRGB/ARGB, 8 transforms, clipping, blending, readback; max RGB error=%u/255\n", worst);
+	printf("PASS: 32 headless frames, XRGB/ARGB, 8 transforms, clipping, blending, readback, no blend image, every value kept; max RGB error=%u/255\n", worst);
 	return 0;
 }

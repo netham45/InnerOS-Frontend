@@ -390,6 +390,18 @@ if not meson.is_cross_build()
     ['tests/kernel-copy-sync.c', 'src/kernel_copy_sync.c'],
     dependencies: [dependency('threads')])
   test('kernel-copy-sync', kernel_copy_test)
+  # The patched renderer on lavapipe as the console drives it: borrowed instance, host-memory targets, no descriptors. One pass for every target (no blend image of
+  # the size of the screen), and the values a client sends are the values on the screen. The executable's vk* come before the loader's for wlroots too.
+  lavapipe = '/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so'
+  if fs.exists(lavapipe)
+    vulkan_host_test = executable('vulkan-host-test', ['tests/vulkan-host.c', 'src/backend/ps5/renderer.c', '../common/ps5log/ps5log.c',
+      custom_target('host-vulkan-trampolines', input: '/usr/share/vulkan/registry/vk.xml', output: 'host-vulkan-trampolines.c', capture: true,
+        command: [find_program('python3'), files('tools/vulkan-trampolines.py'), '@INPUT@'])],
+      include_directories: include_directories('src/backend/ps5', '../common/ps5log', '../gpu-server/include'),
+      dependencies: [wlroots, wayland_server, dependency('pixman-1'), dependency('threads'), cc.find_library('dl')],
+      export_dynamic: true, override_options: ['b_ndebug=false'])
+    test('vulkan-host', vulkan_host_test, env: {'PS5WL_VULKAN_LIBRARY': lavapipe}, timeout: 120)
+  endif
   safety_phase_test = executable('safety-phase-test', 'tests/safety-phase.c')
   test('safety-session-phase', safety_phase_test)
   sysevent_test = executable('sysevent-test', ['tests/sysevent.c', 'src/backend/ps5/sysevent.c'],
