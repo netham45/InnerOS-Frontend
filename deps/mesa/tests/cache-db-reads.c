@@ -3,7 +3,7 @@
  *  1. A reader stuck in the file system does not hold the others up: one thread's read is made to take 300 ms (its fread of the old code, its pread of the new), and a
  *     lookup on another thread must finish in well under that. Before the patch the lock was held across the fread: the whole process waited for it.
  *  2. Readers racing a writer that forces compactions only ever get the entry they asked for (the blob carries its key), or a miss, and the database is not zapped.
- *  3. The access times of the hits are in the index file after the close (batches of 256 written without the lock, the rest at the close), and the entries that were
+ *  3. A hit writes nothing (0217); the access times of the hits reach the index file with the next write (256 or more of them) or at the close, and the entries that were
  *     not read keep the old time.
  *
  * Compiled with the real mesa_cache_db.c; clocks and the two calls are faked: -Dclock_gettime, -Dpread, -Dfread (cache-db-reads.sh). */
@@ -280,11 +280,27 @@ main(void)
       CHECK(data && blob_ok(data, size, 100 + i));
       free(data);
    }
-   mesa_cache_db_close(&db);
+   /* A hit writes nothing: its thread is creating a pipeline.  The next write of an entry brings the times along. */
    unsigned total, newer = index_times_since(dir, day2_ns, &total);
-   printf("index file after the close: %u entries, %u with the day-2 time (300 were hit)\n", total, newer);
    CHECK(total == 600);
-   CHECK(newer == 300);
+   CHECK(newer == 0);
+   key_of(key, 600);
+   fill(blob, 600);
+   CHECK(mesa_cache_db_entry_write(&db, key, blob, BLOB));
+   newer = index_times_since(dir, day2_ns, &total);
+   CHECK(total == 601);
+   CHECK(newer == 301);
+   for (unsigned i = 0; i < 10; i++) {
+      key_of(key, i);
+      data = mesa_cache_db_read_entry(&db, key, &size);
+      CHECK(data && blob_ok(data, size, i));
+      free(data);
+   }
+   mesa_cache_db_close(&db);
+   newer = index_times_since(dir, day2_ns, &total);
+   printf("index file after the close: %u entries, %u with the day-2 time (310 were hit, 1 written)\n", total, newer);
+   CHECK(total == 601);
+   CHECK(newer == 311);
    remove_dir(dir);
 
    /* 2: readers racing a writer whose puts force compactions (the limit holds about 900 entries). */

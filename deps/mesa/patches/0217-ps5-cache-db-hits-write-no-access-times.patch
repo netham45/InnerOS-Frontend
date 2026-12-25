@@ -1,0 +1,107 @@
+From: ps5wl contributors
+Subject: [PATCH] mesa_cache_db: a hit in an owned database writes no access times
+
+Every 256th hit wrote the 256 access times collected so far to the index file, one pwrite of 8 bytes each, on the thread that had the hit: the one creating a pipeline for a waiting
+game.  At 1 to 6 ms a write (the console's disk) that is 0.25 to 1.5 s.  Of the ring thread samples inside pipeline creation 88 % (pf282) and 94 % (pf286) were in that pwrite, and all 29
+slow creations of those two sessions, 13 s together, were this.
+
+The times now go along with an entry that is written, on the disk cache's queue thread and every ten seconds at most, or at the close.  They decide only what a full database drops, and only a write fills it;
+until then the newest times are in memory, which is what a compaction reads.
+
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -1060,7 +1060,7 @@
+    return sizeof(struct mesa_cache_db_file_entry);
+ }
+ 
+-/* An owned database's access times are in memory and go to the index file in batches. The batch is taken under the lock (the entries' times copied, no I/O)
++/* An owned database's access times are in memory and go to the index file in batches, on the thread that writes entries. The batch is taken under the lock (the entries' times copied, no I/O)
+  * and written with pwrite after it is let go: a batch written under it, one seek, read, seek and write per entry, was 256 entries at every 256th hit, with every
+  * other reader of the process waiting behind it. */
+ struct mesa_db_time_update {
+@@ -1469,12 +1469,11 @@
+    uint64_t hash = to_mesa_cache_db_hash(cache_key_160bit);
+    struct mesa_cache_db_file_entry cache_entry;
+    struct mesa_index_db_hash_entry *hash_entry;
+-   struct mesa_db_time_update *updates = NULL;
+-   unsigned update_count = 0, slot, time_slot = 0;
+-   uint32_t generation, time_generation = 0;
++   unsigned slot;
++   uint32_t generation;
+    uint64_t offset;
+    uint32_t blob_size;
+-   int fd = -1, read_fd;
++   int read_fd;
+    bool fatal = false, read_ok;
+    char *buffer;
+ 
+@@ -1524,18 +1523,15 @@
+ 
+    memmove(buffer, buffer + sizeof(cache_entry), blob_size);
+ 
+-   /* The access time goes to memory under the lock; the index file's copy in batches, without it. */
++   /* The access time goes to memory; a write or the close brings it to the index file (mesa_db_write_due_times). */
+    if (mesa_db_lock(db)) {
+       if (db->alive && generation == p_atomic_read(&db->generation)) {
+          hash_entry = mesa_db_index_find(db, hash);
+          if (hash_entry)
+             mesa_db_note_hit(db, hash_entry);
+-         update_count = mesa_db_take_times(db, &updates, &fd, &time_generation, &time_slot);
+       }
+       mesa_db_unlock(db);
+    }
+-   if (update_count)
+-      mesa_db_put_times(db, updates, update_count, fd, time_generation, time_slot);
+ 
+    *size = blob_size;
+ 
+@@ -1642,6 +1638,31 @@
+    return db->max_cache_size / 2 - sizeof(struct mesa_db_file_header);
+ }
+ 
++/* The hits' access times that are due, before an entry is written: a write is the disk cache queue's, while a hit is the thread's that creates a pipeline, and it
++ * waited for 256 writes of 8 bytes each, a quarter of a second on the console, at every 256th hit.  Only a full database needs the times, and it is the writes that
++ * fill it, out of memory.  The file's copy is for the next start, so a write brings it up to date every ten seconds at most: with many hits a batch is hundreds of
++ * entries, and the writes behind it would wait each time.  With write_mtx held. */
++static void
++mesa_db_write_due_times(struct mesa_cache_db *db)
++{
++   struct mesa_db_time_update *updates = NULL;
++   unsigned count = 0, slot = 0;
++   uint32_t generation = 0;
++   int fd = -1;
++   const uint64_t now = mesa_cache_db_now_ns();
++
++   if (now - db->times_written_ns < UINT64_C(10000000000))
++      return;
++   simple_mtx_lock(&db->flock_mtx);
++   if (db->alive)
++      count = mesa_db_take_times(db, &updates, &fd, &generation, &slot);
++   simple_mtx_unlock(&db->flock_mtx);
++   if (!count)
++      return;
++   db->times_written_ns = now;
++   mesa_db_put_times(db, updates, count, fd, generation, slot);
++}
++
+ /* An owned database's write (patch 0131): one writer at a time (write_mtx, which a compaction holds as well), and the database lock only to look, to take the place at
+  * the end of the files and to publish the entry: the two writes to the files (the data file's entry, the index file's) go without it, so a write that waits for the
+  * file system no longer holds every lookup of the process up behind it.  A reader never sees the entry before it is complete (it is in the hash table last). */
+@@ -1659,6 +1680,7 @@
+    bool ok = false, failed;
+ 
+    simple_mtx_lock(&db->write_mtx);
++   mesa_db_write_due_times(db);
+ 
+    for (unsigned attempt = 0;; attempt++) {
+       bool space;
+--- a/src/util/mesa_cache_db.h
++++ b/src/util/mesa_cache_db.h
+@@ -52,6 +52,7 @@
+    uint64_t *dirty_list;
+    unsigned dirty_times;
+    unsigned dirty_cap;
++   uint64_t times_written_ns; /* when a write last brought them to the file; under write_mtx */
+    /* An owned database's hits read the data file without the lock (pread on
+     * lock_fds[0]): generation is bumped whenever the files are replaced or
+     * emptied under them (a compaction's swap, zap), and times_busy is set

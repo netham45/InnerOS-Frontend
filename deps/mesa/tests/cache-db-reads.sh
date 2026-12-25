@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host tests of patches 0129 and 0133: builds the real src/util/mesa_cache_db.c (patches 0124, 0129 and 0133 applied to a scratch copy unless the tree carries them).
+# Host tests of patches 0129, 0133 and 0217: builds the real src/util/mesa_cache_db.c (patches 0124, 0129, 0133 and 0217 applied to a scratch copy unless the tree carries them).
 # cache-db-reads.c (0129, with a slow file system): an owned database's hits do not hold the lock across the read, readers racing compactions get their own entry or a
 # miss, the access times reach the index file; the tree without 0129 must fail it.  cache-db-compact.c (0133): lookups and writes run beside a compaction of a database
 # at its size limit, on real files; the reads test must pass with 0133 as well.
@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 san=()                                 # SAN=address,undefined or SAN=thread: the same test under a sanitizer
 [ -z "${SAN:-}" ] || san=(-fsanitize="$SAN")
 
-prepare() { # $1 = directory, $2 = 1 to apply 0129 and 0133 as well
+prepare() { # $1 = directory, $2 = 1 to apply 0129, 0133 and 0217 as well
     mkdir -p "$1/src/util"
     cp "$src/src/util/mesa_cache_db.c" "$src/src/util/mesa_cache_db.h" "$1/src/util/"
     if ! grep -q mesa_cache_db_now_ns "$1/src/util/mesa_cache_db.c"; then
@@ -23,6 +23,9 @@ prepare() { # $1 = directory, $2 = 1 to apply 0129 and 0133 as well
     fi
     if [ "$2" = 1 ] && ! grep -q mesa_db_compact_owned "$1/src/util/mesa_cache_db.c"; then
         (cd "$1" && patch -p1 < "$root/deps/mesa/patches/0133-ps5-cache-db-owned-writes-and-compaction-beside-the-readers.patch" >/dev/null)
+    fi
+    if [ "$2" = 1 ] && ! grep -q mesa_db_write_due_times "$1/src/util/mesa_cache_db.c"; then
+        (cd "$1" && patch -p1 < "$root/deps/mesa/patches/0217-ps5-cache-db-hits-write-no-access-times.patch" >/dev/null)
     fi
 }
 
