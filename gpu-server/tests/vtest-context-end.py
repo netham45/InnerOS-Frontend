@@ -4,6 +4,9 @@ queue with the queue's lock held).
 
 usage: vtest-context-end.py path/to/gpud-host
 
+Then a context that ends is the one that deletes a buffer another context's queued draws still read: its memory must stay until those are done
+(gpud-host dies otherwise).
+
 One connection queues seconds of copies, another one that has drawn closes, and a third goes on submitting: each of its submits must be answered
 long before the copies are done.  The host GL is Zink over lavapipe (VK_DRIVER_FILES); LD_LIBRARY_PATH selects the patched Mesa.
 """
@@ -22,7 +25,12 @@ wire = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wire)
 CREATE, GET_STATUS, SYNC_CREATE, SYNC_WAIT, SUBMIT2 = 0x102, 0x109, 19, 23, 24
 RESOURCE_COPY_REGION = 17
+ATTACH_GLOBAL = 0x101
+spec2 = importlib.util.spec_from_file_location('vtest_gl_draw', Path(__file__).with_name('vtest-gl-draw.py'))
+gl = importlib.util.module_from_spec(spec2)
+spec2.loader.exec_module(gl)
 W, H = 3840, 2160
+VERTICES = 8 << 20    # bytes: a buffer this big has memory of its own
 
 
 def main():
@@ -91,8 +99,64 @@ def main():
         assert not idle, 'the GPU work never ended'
         total = time.monotonic() - start
         os.close(busy)
-        if total < 1:
-            print('SKIP: the GPU was busy for %.2f s only' % total)
+
+        # A buffer another program draws from and no longer has bound, deleted by the context that ends: it has the last hold on it, in Zink too.
+        def drawer(name, ident, size, buffer=None):
+            """A connection set up to draw a size x size quad from a big vertex buffer of its own, or the one with this id.  Returns it, and the draw."""
+            conn = wire.Conn(tmp / 'vtest', name, capset=2)
+            rt, own, spare = range(ident, ident + 3)
+            for res, args in ((rt, [2, gl.FORMAT_B8G8R8A8, 0xa, size, size]), (own, [0, gl.FORMAT_R8, 1 << 4, VERTICES, 1]),
+                              (spare, [0, gl.FORMAT_R8, 1 << 4, 64, 1])):
+                conn.send(CREATE, [res] + args + [1, 1, 0, 0, 0])
+                assert conn.recv(CREATE, 1) == (0,)
+            if buffer:
+                conn.send(ATTACH_GLOBAL, [buffer])
+                assert conn.recv(ATTACH_GLOBAL, 1) == (0,)
+                return conn, None
+            quad = [gl.f(v) for v in (-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1)]
+            half = gl.f(size / 2)
+            words = (gl.cmd(gl.CREATE_OBJECT, gl.OBJ_SURFACE, [1, rt, gl.FORMAT_B8G8R8A8, 0, 0]) +
+                     gl.cmd(gl.CREATE_OBJECT, gl.OBJ_BLEND, [2, 0, 0, 0xf << 27] + [0] * 7) +
+                     gl.cmd(gl.CREATE_OBJECT, gl.OBJ_DSA, [3, 0, 0, 0, 0]) +
+                     gl.cmd(gl.CREATE_OBJECT, gl.OBJ_RASTERIZER, [4, 1 << 1 | 1 << 29, gl.f(1), 0, 0, gl.f(1), 0, 0, 0]) +
+                     gl.cmd(gl.CREATE_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [5, 0, 0, 0, gl.FORMAT_R32G32B32A32_FLOAT]) +
+                     gl.cmd(gl.BIND_OBJECT, gl.OBJ_BLEND, [2]) + gl.cmd(gl.BIND_OBJECT, gl.OBJ_DSA, [3]) +
+                     gl.cmd(gl.BIND_OBJECT, gl.OBJ_RASTERIZER, [4]) + gl.cmd(gl.BIND_OBJECT, gl.OBJ_VERTEX_ELEMENTS, [5]) +
+                     gl.cmd(gl.SET_FRAMEBUFFER, 0, [1, 0, 1]) + gl.cmd(gl.SET_VIEWPORT, 0, [0, half, half, gl.f(0.5), half, half, gl.f(0.5)]) +
+                     gl.cmd(gl.INLINE_WRITE, 0, [own, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1] + quad) +
+                     gl.cmd(gl.INLINE_WRITE, 0, [spare, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1] + quad) +
+                     gl.cmd(gl.SET_VERTEX_BUFFERS, 0, [16, 0, own]) + gl.shader(20, 0, gl.VS) + gl.cmd(gl.BIND_SHADER, 0, [20, 0]) +
+                     gl.shader(21, 1, gl.fs((1.0, 0.0, 0.0, 1.0))) + gl.cmd(gl.BIND_SHADER, 0, [21, 1]))
+            draw = gl.cmd(gl.DRAW_VBO, 0, [0, 4, 5, 0, 1, 0, 0, 0, 0, 0, 3, 0])
+            finish(conn, submit(conn, words + draw))
+            return conn, draw
+
+        reads, draw = drawer('reads', 400, 2048)
+        holds, _ = drawer('holds', 500, 16, buffer=401)
+        finish(holds, submit(holds, gl.cmd(gl.SET_VERTEX_BUFFERS, 0, [16, 0, 401])))    # bound for the guest, never drawn from
+        finish(reads, submit(reads, draw * 16))    # warm up: the run below is timed
+        start = time.monotonic()
+        finish(reads, submit(reads, draw * 16))
+        runs = int(8 / max(time.monotonic() - start, 0.001) * 16 / 4)
+        for _ in range(min(max(runs, 8), 2000)):
+            submit(reads, draw * 4)
+        last = submit(reads, gl.cmd(gl.SET_VERTEX_BUFFERS, 0, [16, 0, 402]) + draw)
+        busy = fence(reads, last)
+        reads.send(wire.RES_UNREF, [401])
+        holds.send(wire.RES_UNREF, [401])
+        submit(holds, [])
+        time.sleep(0.2)
+        start = time.monotonic()
+        holds.s.close()
+        assert select.select([busy], [], [], 60)[0], 'the GPU work never ended'
+        read_for = time.monotonic() - start
+        os.close(busy)
+        finish(other, submit(other, tiny))
+        assert server.poll() is None, 'gpud-host died'
+        print('ok   a buffer that a context that ends had the last hold on stays until others have read it: %.0f ms' % (read_for * 1e3))
+
+        if total < 1 or read_for < 0.2:
+            print('SKIP: the GPU was busy for %.2f and %.2f s only' % (total, read_for))
             return 77
         passed = slowest < total / 4
         print('%s nobody waits for a context that ends: slowest submit %.0f ms, the GPU was busy for %.0f ms' %
