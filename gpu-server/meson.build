@@ -300,7 +300,7 @@ if not meson.is_cross_build()
         foreach pages : ['venus-alias-pages', 'zink-export-pages']
           test(pages, executable(pages + '-test', 'tests' / pages + '.c', link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args,
             include_directories: ps5_host_inc, dependencies: deps, export_dynamic: true, override_options: ['b_ndebug=false']),
-            env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
+            env: ['PS5WL_NO_EXTERNAL_FD=true', 'mesa_glthread=false', 'GALLIUM_THREAD=0'], timeout: 120)   # as the compositor runs Mesa
         endforeach
         # Zink alone with the server's part played by the test: storage, probe, export, a guest's linear image (Mesa 0198, 0205, 0215).
         test('zink-guest-storage', executable('zink-guest-storage-test', '../deps/mesa/tests/zink-guest-storage.c',
