@@ -119,7 +119,7 @@ static void *ring(void *arg)
     atomic_store(&storm_on, true);
 
     const uint64_t end = now_ns() + UINT64_C(1200000000);
-    while (now_ns() < end) {
+    while (now_ns() < end || res.read_runs <= 20) { /* a crowded machine does its rounds slower */
         /* control: a bare nanosleep is interrupted by the storm */
         {
             const struct timespec delay = { .tv_nsec = 3000000 };

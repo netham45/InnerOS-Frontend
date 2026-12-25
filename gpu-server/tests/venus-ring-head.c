@@ -48,6 +48,12 @@ static atomic_uint resets, violations;
 static atomic_uint *watch_head;
 static uint32_t first_start;      /* ring position of the first reset of the scenario */
 static unsigned reset_spin_ns, long_reset_at, long_reset_ms;
+/* the driver hands the ring its next command while it runs one: every batch is one command and the ring never idles, however busy the machine is */
+struct rig;
+static struct rig *feed;
+static unsigned feed_left, heads_seen;
+static uint32_t last_head;
+static void put_reset(struct rig *r);
 static VKAPI_ATTR VkResult VKAPI_CALL fake_reset(VkDevice dev, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
 {
     const unsigned i = atomic_fetch_add(&resets, 1);
@@ -56,6 +62,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL fake_reset(VkDevice dev, VkDescriptorPool 
     const uint32_t head = atomic_load_explicit(watch_head, memory_order_acquire);
     if ((int32_t)(head - (first_start + i * RESET_BYTES)) > 0)
         atomic_fetch_add(&violations, 1);
+    if (feed) {
+        heads_seen += head != last_head;
+        last_head = head;
+        if (feed_left) { feed_left--; put_reset(feed); }
+    }
     if (reset_spin_ns) spin_ns(reset_spin_ns);
     if (long_reset_ms && i == long_reset_at) {
         const struct timespec nap = { .tv_nsec = long_reset_ms * 1000000L };
@@ -182,25 +193,10 @@ static void wait_head(struct rig *r, uint32_t target, double ms, const char *wha
     }
 }
 
-struct watcher { atomic_uint *head; atomic_bool stop; unsigned changes; };
-static void *watch(void *arg)
-{
-    struct watcher *w = arg;
-    uint32_t last = atomic_load(w->head);
-    while (!atomic_load_explicit(&w->stop, memory_order_relaxed)) {
-        const uint32_t h = atomic_load_explicit(w->head, memory_order_acquire);
-        if (h != last) { w->changes++; last = h; }
-    }
-    return NULL;
-}
-
-/* 1. a paced guest (about 1.5 us a command: batches of one or two): safety, idle publication, and how many head values show */
-static unsigned paced(unsigned streams, unsigned opts, unsigned commands)
+/* 1. a paced guest (about 1.5 us a command: batches of one or two): safety and idle publication */
+static void paced(unsigned streams, unsigned opts, unsigned commands)
 {
     struct rig *r = rig_start(128 * 1024, streams, opts);
-    struct watcher w = { .head = (atomic_uint *)(r->mem + 0) };
-    pthread_t t;
-    pthread_create(&t, NULL, watch, &w);
     for (unsigned i = 0; i < commands; i++) {
         spin_ns(1500);
         put_reset(r);
@@ -208,13 +204,25 @@ static unsigned paced(unsigned streams, unsigned opts, unsigned commands)
     const double t0 = now_ms();
     wait_head(r, r->cur, 50, "paced: idle publication");
     const double idle_ms = now_ms() - t0;
-    atomic_store(&w.stop, true);
-    pthread_join(t, NULL);
     assert(atomic_load(&resets) == commands && !atomic_load(&violations));
-    printf("  paced   streams=%u lazy=%d: %u commands, %u head values seen, head reached the tail %.2f ms after the last command\n", streams,
-           !(opts & VENUS_RING_NO_LAZY_HEAD), commands, w.changes, idle_ms);
+    printf("  paced   streams=%u lazy=%d: %u commands, head reached the tail %.2f ms after the last command\n", streams, !(opts & VENUS_RING_NO_LAZY_HEAD), commands,
+           idle_ms);
     rig_stop(r, true);
-    return w.changes;
+}
+
+/* how many head values the guest is shown over batches of one command each */
+static unsigned heads_shown(unsigned streams, unsigned opts, unsigned commands)
+{
+    struct rig *r = rig_start(128 * 1024, streams, opts);
+    feed_left = commands - 1;
+    heads_seen = last_head = 0;
+    feed = r;
+    put_reset(r);
+    wait_head(r, commands * RESET_BYTES, 20000, "one command a batch");
+    assert(atomic_load(&resets) == commands && !atomic_load(&violations));
+    feed = NULL;
+    rig_stop(r, true);
+    return heads_seen;
 }
 
 /* 2. a reply shows its head at once: a long command after it in the same batch does not hold it back */
@@ -284,8 +292,10 @@ int main(void)
 {
     calibrate();
     for (unsigned streams = 0; streams <= 3; streams += 3) {
-        const unsigned off = paced(streams, VENUS_RING_NO_LAZY_HEAD, 20000), on = paced(streams, 0, 20000);
-        printf("  head values seen with lazy publication: %u, without: %u\n", on, off);
+        paced(streams, VENUS_RING_NO_LAZY_HEAD, 20000);
+        paced(streams, 0, 20000);
+        const unsigned off = heads_shown(streams, VENUS_RING_NO_LAZY_HEAD, 20000), on = heads_shown(streams, 0, 20000);
+        printf("  head values shown with lazy publication: %u, without: %u\n", on, off);
         assert(on * 4 < off); /* the point of it */
         reply_is_immediate(streams, 0);
         reply_is_immediate(streams, VENUS_RING_NO_LAZY_HEAD);
