@@ -485,7 +485,8 @@ E
 	has "memclass: dma-bufs summed by exporter" "$O/memclass.out" "guest-memclass dmabuf exporter=virtio_gpu n=2 total=64800k"
 	has "memclass: another exporter is its own line" "$O/memclass.out" "guest-memclass dmabuf exporter=udmabuf n=1 total=4k"
 	has "memclass: the biggest tmpfs file" "$O/memclass.out" "guest-memclass tmpfs-top 2048k $T/shm/big pool"
-	has "memclass: its directory total" "$O/memclass.out" "guest-memclass tmpfs-top 2052k $T/shm"
+	# 2052k, and on a disk file system the directory's own block
+	has "memclass: its directory total" "$O/memclass.out" "guest-memclass tmpfs-top $((2052 + $(du -Sk --exclude='*pool' --exclude=small "$T/shm" | cut -f1)))k $T/shm"
 	hasnt "memclass: a host without fincore prints no assets line" "$O/memclass.out" "assets-cache"
 	has "memclass: the RHI memory line of the game's log" "$O/memclass.out" "guest-memclass uelog LogRHI: Dedicated video memory: 6144 MB"
 	has "memclass: the streaming pool setting" "$O/memclass.out" "guest-memclass uelog LogConfig: Set CVar [[r.Streaming.PoolSize:3072]]"
