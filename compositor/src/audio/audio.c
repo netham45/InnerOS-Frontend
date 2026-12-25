@@ -8,6 +8,7 @@
 #include <time.h>
 #ifdef PS5WL_PS5
 #include "ps5log.h"
+#include "../backend/ps5/thread_priority.h"
 #define audio_log(...) ps5log(__VA_ARGS__)
 #else
 #define audio_log(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
@@ -28,6 +29,11 @@ static void *audio_thread(void *unused) {
     sigemptyset(&mask);
     sigaddset(&mask, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+#ifdef PS5WL_PS5
+    /* A grain of sound is due every 5.3 ms. At the 700 of gpud and Mesa these
+     * threads wait behind a loading game's. The sink takes over this one's. */
+    ps5_rt_thread_priority("sound");
+#endif
     int rc = ps5wl_pulse_run(&audio.stop);
     audio_log("audio: embedded PulseAudio exited rc=%d", rc);
     atomic_store_explicit(&audio.done, true, memory_order_release);

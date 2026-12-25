@@ -2,6 +2,8 @@
  * PA IO-thread pattern follows module-null-sink.c @ PulseAudio 17.0.
  * Open, Output and Close run exclusively on the sink IO thread, inside ps5wl. */
 #include <config.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <pulse/rtclock.h>
 #include <pulse/timeval.h>
@@ -38,6 +40,8 @@ struct userdata {
     pa_thread *thread;
     pa_thread_mq mq;
     pa_rtpoll *rtpoll;
+    int policy;                         /* of the thread that loads the module */
+    struct sched_param priority;
     bool mq_ready, initialized;
     int port;
     pa_usec_t retry_at;
@@ -92,6 +96,7 @@ static int process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa
 
 static void thread_func(void *data) {
     struct userdata *u = data;
+    pthread_setschedparam(pthread_self(), u->policy, &u->priority);
     pa_thread_mq_install(&u->mq);
     for (;;) {
         if (u->sink->thread_info.rewind_requested) pa_sink_process_rewind(u->sink, 0);
@@ -164,6 +169,7 @@ int pa__init(pa_module *m) {
     u->module = m;
     u->port = -1;
     u->rtpoll = pa_rtpoll_new();
+    if (pthread_getschedparam(pthread_self(), &u->policy, &u->priority)) goto fail;
     if (pa_thread_mq_init(&u->mq, m->core->mainloop, u->rtpoll) < 0) goto fail;
     u->mq_ready = true;
     pa_channel_map_init_stereo(&map);
