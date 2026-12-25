@@ -1,0 +1,20 @@
+Subject: [PATCH] vkr: a context lies at its own alignment
+
+The object tables in it keep what different threads write on cache lines of
+their own (0192, 0193). calloc aligns to 16 bytes only, so the lines were
+shared after all, and the compiler may rely on the 64.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -871,9 +871,10 @@
+                    size_t debug_len,
+                    const char *debug_name)
+ {
+-   struct vkr_context *ctx = calloc(1, sizeof(*ctx));
++   struct vkr_context *ctx = aligned_alloc(_Alignof(struct vkr_context), sizeof(*ctx));
+    if (!ctx)
+       return NULL;
++   memset(ctx, 0, sizeof(*ctx));
+ 
+    bool ret = vkr_library_load(&ctx->vulkan_library);
+    if (!ret) {

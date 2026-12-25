@@ -212,13 +212,14 @@ def main():
         check('size_3d_answers', status[0] in (0, 19), status)   # 19 = ENODEV: no virgl renderer in this server
         gl = None
         if status[0] == 0:
-            # a GL driver that does not take guest storage (no ps5wl_storage_take): the create is refused and the pages are unmapped again
+            # our Zink takes the pages (Mesa 0198) and they stay mapped; a GL driver that does not (no ps5wl_storage_take) is refused and they are unmapped again
             gl = Conn(tmp / 'vtest', 'virgl', capset=2)
             args = [7, 2, 1, 0x2, 256, 256, 1, 1, 0, 0, 0]
             replies = run_chunks(gl, CREATE_STORAGE, args, [(800 * MIB, 256 * 1024)])
             anchor.send(PAGES_RELEASE)
             status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
-            check('storage_not_taken_refused_and_unmapped', replies == [(EINVAL,)] and lo | hi << 32 == 4 * CHUNK, (replies, lo | hi << 32))
+            mapped = (lo | hi << 32) - 4 * CHUNK
+            check('storage_taken_or_refused_and_unmapped', (replies, mapped) in (([(0,)], 256 * 1024), ([(EINVAL,)], 0)), (replies, mapped))
             gl.send(PING)
             check('alive_virgl', gl.recv(PING, 0) == ())
 
