@@ -422,6 +422,8 @@ struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline, c
 #endif
     bool any; unsigned count; struct point points[]; };
 /* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
+/* A game holds thousands of Venus blobs on one connection, and every UNREF looks one up.  Their ids come in sequence. */
+#define OWNED_BUCKETS 256u
 struct owned {
     struct owned *next, *indexed_next, **indexed_link;
     struct client *client;
@@ -571,7 +573,7 @@ struct client {
     struct idle_dep *idle_watches;            /* only watchers of this producer */
     bool idle_lost;                         /* reject new watches on unresolved loss */
     struct waiting *waiting;
-    struct owned *owned;                       /* guarded by c->mutex */
+    struct owned *owned[OWNED_BUCKETS];                       /* guarded by c->mutex */
 #ifdef PS5WL_GPUD
     _Atomic uint32_t virgl_ctx;
     void *virgl_gl;               /* vrend's handle of this connection's GL context (virgl_renderer_context_gl_handle); set at CONTEXT_INIT under virgl_lock, bound by the owner thread off the lock (virgl_owner_enter) */
@@ -6964,7 +6966,8 @@ static void owned_link(struct client *c, struct owned *o, uint32_t id, const str
     if (*bucket) (*bucket)->indexed_link = &o->indexed_next;
     *bucket = o;
     GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
-    o->next = c->owned; c->owned = o;
+    struct owned **mine = &c->owned[id % OWNED_BUCKETS];
+    o->next = *mine; *mine = o;
     CLIENT_UNLOCK(c);
 }
 
@@ -6985,7 +6988,7 @@ static void owned_unindex(struct owned *o)
 static void owned_remove(struct client *c, uint32_t id)
 {
     CLIENT_LOCK(c);
-    struct owned **p = &c->owned;
+    struct owned **p = &c->owned[id % OWNED_BUCKETS];
     while (*p && (*p)->id != id) p = &(*p)->next;
     if (*p) {
         struct owned *o = *p;
@@ -8976,11 +8979,12 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     if (c->virgl_capset) atomic_fetch_sub(&virgl_pending_fences, c->pending_count);
 #endif
-    while (c->owned) {
-        struct owned *o = c->owned;
-        c->owned = o->next;
-        owned_unindex(o);
-    }
+    for (unsigned i = 0; i < OWNED_BUCKETS; i++)
+        while (c->owned[i]) {
+            struct owned *o = c->owned[i];
+            c->owned[i] = o->next;
+            owned_unindex(o);
+        }
     struct idle_notice idle_notices[MAX_CLIENTS];
     unsigned idle_count = idle_update(c, true, idle_notices);
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
@@ -9435,11 +9439,11 @@ static int wait_resource_idle_key(const struct stat *key, unsigned timeout_ms, b
             pthread_mutex_unlock(&clients_lock);
             return rc;
         }
-        for (struct owned *o = c->owned; o; o = o->next)
-            if (o->dev == st.st_dev && o->ino == st.st_ino) {
-                marks[count++] = (struct idle_mark){c->ctx, c->fence};
-                break;
-            }
+        bool holds = false;
+        for (unsigned i = 0; i < OWNED_BUCKETS && !holds; i++)
+            for (struct owned *o = c->owned[i]; o && !holds; o = o->next)
+                holds = o->dev == st.st_dev && o->ino == st.st_ino;
+        if (holds) marks[count++] = (struct idle_mark){c->ctx, c->fence};
         pthread_mutex_unlock(&c->mutex);
     }
     pthread_mutex_unlock(&clients_lock);

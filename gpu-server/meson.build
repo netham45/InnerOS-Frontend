@@ -216,6 +216,8 @@ if not meson.is_cross_build()
   if get_option('virgl_gl')
     # COPY_TRANSFER3D through the transfer buffer's pages in both directions (vrend 0200); a failed command inside a stream is skipped (0202).
     test('vtest-copy-transfer', find_program('python3'), args: [files('tests/vtest-copy-transfer.py'), gpud_host], timeout: 120)
+    # An UNREF finds its resource whatever the connection holds (a game: thousands of allocations).
+    test('vtest-unref-scale', find_program('python3'), args: [files('tests/vtest-unref-scale.py'), gpud_host, '8000'], timeout: 120)
     # Programs linked by vrend's workers draw, with the host GL threaded (vrend 0205; Zink over lavapipe).
     test('vtest-gl-draw', find_program('python3'), args: [files('tests/vtest-gl-draw.py'), gpud_host], timeout: 120)
   endif

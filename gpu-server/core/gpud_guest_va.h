@@ -13,7 +13,7 @@
 #define VA_BLOCK_UNITS (VA_BLOCK / VA_UNIT)
 #define VA_SLAB (UINT64_C(8) << 30)                 /* a mapping never crosses slabs; the largest allocation a game is offered is 4 GiB */
 #define VA_UNITS (VA_SLAB / VA_UNIT)
-#define VA_SLABS 16u                                /* 128 GiB of addresses for at most 12 GiB of pages: room for holes */
+#define VA_SLABS 4u                                 /* 32 GiB of addresses for at most 12 GiB of pages: the console's kernel backs no more than that for one title */
 
 static pthread_mutex_t va_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct va_slab {
@@ -85,8 +85,7 @@ static int va_take(uint64_t bytes, uint64_t align, void **va)
         const uint64_t end = (at + need + VA_BLOCK_UNITS - 1) / VA_BLOCK_UNITS * VA_BLOCK_UNITS + VA_BLOCK_UNITS;
         if (end > s->grown) {
             const uint64_t more = (end - s->grown) * VA_UNIT;
-            /* whole blocks: one large leaf each, no table page but one per GiB above them */
-            if (!ps5wl_gpu_map_room((more >> 30) * VA_BLOCK) || be_unmap(s->base + s->grown * VA_UNIT, more, true)) break;
+            if (!ps5wl_gpu_map_room(more) || be_unmap(s->base + s->grown * VA_UNIT, more, true)) break;
             s->grown = end;
         }
         va_mark(s->used, at, at + need, true);

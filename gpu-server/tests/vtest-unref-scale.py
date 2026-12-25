@@ -22,7 +22,7 @@ CREATE = 0x102
 
 
 def main():
-    exe = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'build/gpud/host-virgl/gpud-host')
+    exe = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'build/gpud/host-virgl/gpud-host').resolve()
     n = int(sys.argv[2]) if len(sys.argv) > 2 else 20000
     with tempfile.TemporaryDirectory(prefix='winevenus-unref-', dir=ROOT / 'build/gpud') as scratch:
         path = Path(scratch)
