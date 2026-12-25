@@ -8960,6 +8960,11 @@ static void *client_main(void *opaque)
         virgl_owner_leave(c);
         virgl_renderer_thread_gl_release();
     }
+#ifdef PS5WL_GPUD_SCANOUT_REG
+    else {
+        scanout_disown(c);   /* a Vulkan program that was on the display: the core does not release its images once this connection closes */
+    }
+#endif
 #endif
     pthread_mutex_lock(&c->mutex);
 #ifdef PS5WL_GPUD
