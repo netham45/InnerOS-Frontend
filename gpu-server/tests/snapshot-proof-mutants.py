@@ -24,6 +24,12 @@ MUTANTS = {
                         'a proof that chases the newest work of a stream that keeps submitting (check continuous)'),
     'marker_not_credited': ([("        if (c->virgl_proof_fence_seq > c->virgl_covered_seq)\n            c->virgl_covered_seq = c->virgl_proof_fence_seq;\n", "")],
                             'a retired marker that covers nothing (check early/idle)'),
+    'list_snapshot_zero': ([(".snap = virgl_rlist_position(c, p[5 + 3 * i]) };", ".snap = 0 };")],
+                           'a proof list that forgets the work started before it (check list)'),
+    'list_snapshot_shared': ([(".snap = virgl_rlist_position(c, p[5 + 3 * i]) };", ".snap = virgl_rlist_position(c, 1) };")],
+                             'a later entry of a proof list that takes the snapshot of an earlier one (check list)'),
+    'list_after_ignored': ([(".snap = virgl_rlist_position(c, p[5 + 3 * i]) };", ".snap = c->virgl_work_seq };")],
+                           'an entry that found no room earlier and waits for the work started since (check list)'),
 }
 
 

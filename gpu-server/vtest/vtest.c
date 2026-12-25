@@ -548,6 +548,8 @@ struct gpud_worker_watch {
 #endif
 };
 #endif
+#define VIRGL_RETIRE_LIST_MAX 64u    /* entries of a RETIRE_LIST */
+#define VIRGL_RLIST_SEQS 64u
 struct client {
     struct client *next;
     int fd;
@@ -618,6 +620,15 @@ struct client {
         uint64_t nonce, serial, snap;      /* snap: virgl_work_seq when the request arrived (stream order: every earlier span has run) */
         uint32_t kind, id, status;
     } virgl_retire;                    /* one active proof per ordered client stream */
+    /* RETIRE_LIST: the REF or OWNER proofs the core asks for together, each with its own snapshot and answer.  Under virgl_proof_lock, like virgl_retire. */
+    struct virgl_rlist_entry {
+        uint32_t kind, id, number, status;
+        uint64_t snap;                 /* virgl_work_seq when the entry first arrived */
+    } virgl_rlist[VIRGL_RETIRE_LIST_MAX];
+    unsigned virgl_rlist_n;
+    /* virgl_work_seq when a RETIRE_LIST frame arrived, one entry per change of it: entry i % VIRGL_RLIST_SEQS, the newest virgl_rlist_seqs - 1 */
+    struct { uint32_t frame; uint64_t seq; } virgl_rlist_seq[VIRGL_RLIST_SEQS];
+    unsigned virgl_rlist_seqs;
     struct client *virgl_proof_next;
     bool virgl_proof_queued, virgl_proof_running;
 #endif
@@ -2095,6 +2106,10 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_BLOB_EXPORT 0x111u
 #endif
 #define VCMD_RESOURCE_RETIRE 0x110u
+/* Up to VIRGL_RETIRE_LIST_MAX proofs of one kind (REF, OWNER, GUEST_BLOB, PAGES) in one exchange, [n, frame, kind, (id, number, after) * n] -> [n, frame, done lo/hi, refused lo/hi]: bit i answers entry i,
+ * neither bit = pending.  Offered by GET_PARAM(VCMD_PARAM_RETIRE_LIST) = [1, VIRGL_RETIRE_LIST_MAX]. */
+#define VCMD_PARAM_RETIRE_LIST 0x10a8u
+#define VCMD_RETIRE_LIST 0x129u
 /* Guest pages for the GPU (gpud_guest.h). */
 #define VCMD_PARAM_GUEST_GPU 0x10a7u
 #define VCMD_SET_LIMITS 0x120u
@@ -7234,6 +7249,50 @@ static bool virgl_released_tick(void)
     return pending;
 }
 
+/* One importer's reference goes, its work before the proof request having retired. */
+static uint32_t virgl_retire_import(struct client *c, uint32_t id)
+{
+    struct virgl_ref *ref = virgl_owned_ref(c, id);
+    return ref && ref->resource->references > 1 ? virgl_retire_ref(c, ref, false) : VR_PROOF_REFUSED;
+}
+
+/* The final owner's release of a resource, its work before the proof request having retired. */
+static uint32_t virgl_retire_owner(struct client *c, struct virgl_ref *ref)
+{
+    struct gpud_virgl_resource *r = ref->resource;
+    /* the guest's pages imported by several virgl contexts: each one's last reference goes on its own OWNER proof, the pages with the last */
+    if (r->venus_guest && r->references > 1)
+        return virgl_retire_ref(c, ref, false);
+    if (r->unproved_writer)
+        return VR_PROOF_REFUSED;
+    r->retiring = true;
+    return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;
+}
+
+/* The pending entries of a RETIRE_LIST.  One marker on the GPU covers every entry whose snapshot it postdates, and an entry that must wait holds up no other.
+ * True: the turn ended before the list did. */
+static bool virgl_rlist_step(struct client *c, struct virgl_rlist_entry *list, unsigned n)
+{
+    unsigned left = 16;                  /* references dropped in one hold of the lock */
+    uint32_t ready = VR_PROOF_DONE;      /* the newest answer for a snapshot no retired marker covers yet: asked for once */
+    for (unsigned i = 0; i < n; i++) {
+        struct virgl_rlist_entry *d = &list[i];
+        if (d->status != VR_PROOF_PENDING) continue;
+        if (!left) return true;
+        if (c->virgl_submitting || c->virgl_covered_seq < d->snap) {
+            if (ready == VR_PROOF_DONE) ready = virgl_native_ready_snap(c, d->snap);
+            if (ready != VR_PROOF_DONE) {
+                d->status = ready;
+                continue;
+            }
+        }
+        struct virgl_ref *ref = d->kind == VR_PROOF_OWNER ? virgl_owned_ref(c, d->id) : NULL;
+        d->status = d->kind != VR_PROOF_OWNER ? virgl_retire_import(c, d->id) : ref ? virgl_retire_owner(c, ref) : VR_PROOF_REFUSED;
+        left--;
+    }
+    return false;
+}
+
 static uint32_t virgl_retire_step(struct client *c)
 {
     const uint32_t kind = c->virgl_retire.kind;
@@ -7277,17 +7336,14 @@ static uint32_t virgl_retire_step(struct client *c)
     struct gpud_virgl_resource *r = ref->resource;
     c->virgl_retire.serial = r->serial;
     if (kind == VR_PROOF_REF)
-        return r->references > 1 ? virgl_retire_ref(c, ref, false) : VR_PROOF_REFUSED;
-    /* the guest's pages imported by several virgl contexts: each one's last reference goes on its own OWNER proof, the pages with the last */
-    if (kind == VR_PROOF_OWNER && r->venus_guest && r->references > 1)
-        return virgl_retire_ref(c, ref, false);
+        return virgl_retire_import(c, r->id);
+    if (kind == VR_PROOF_OWNER)
+        return virgl_retire_owner(c, ref);
     if (r->unproved_writer)
         return VR_PROOF_REFUSED;
     r->retiring = true;
     if (virgl_resource_in_native_use(r) || r->backing_busy || r->scanout_exports_inflight)
         return VR_PROOF_PENDING;
-    if (kind == VR_PROOF_OWNER)
-        return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;
     if (r->references > 1 || r->binding_refs) {
         const uint32_t status = virgl_backing_ready(c, r);
         if (status != VR_PROOF_DONE)
@@ -7305,6 +7361,17 @@ static uint32_t virgl_retire_step(struct client *c)
 #endif
     r->retiring = false;
     return VR_PROOF_DONE;
+}
+
+/* Under virgl_proof_lock: a proof worker looks at the connection's pending proofs. */
+static void virgl_proof_queue(struct client *c)
+{
+    if (c->virgl_proof_queued || c->virgl_proof_running) return;
+    c->virgl_proof_next = NULL;
+    *virgl_proof_tail = c;
+    virgl_proof_tail = &c->virgl_proof_next;
+    c->virgl_proof_queued = true;
+    pthread_cond_broadcast(&virgl_proof_cond);
 }
 
 /* Native destruction or UNMAP may sleep. Allow independent connections
@@ -7355,9 +7422,14 @@ static void *virgl_proof_main(void *unused)
         if (!virgl_proof_head) virgl_proof_tail = &virgl_proof_head;
         c->virgl_proof_queued = false;
         c->virgl_proof_running = true;
+        uint32_t status = c->virgl_retire.status;
+        const bool single = c->virgl_retire.nonce && status == VR_PROOF_PENDING;
+        struct virgl_rlist_entry list[VIRGL_RETIRE_LIST_MAX];
+        const unsigned listed = c->virgl_rlist_n;
+        memcpy(list, c->virgl_rlist, listed * sizeof(list[0]));
+        bool more = false;
         pthread_mutex_unlock(&virgl_proof_lock);
 
-        uint32_t status = VR_PROOF_PENDING;
         if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
             (void)virgl_renderer_thread_gl_prepare();     /* a host context from the pool, taken off the lock: a context's destroy binds one (vrend), and with one it can let the lock go for that */
             /* The retire step runs on the connection's own context, bound before the lock and released after it (the owner is idle: it holds nothing while we hold its lock); with none,
@@ -7365,7 +7437,8 @@ static void *virgl_proof_main(void *unused)
             const bool own = c->virgl_gl && virgl_renderer_bind_gl_handle(c->virgl_gl);
             if (own) virgl_prebound_gl = c->virgl_gl;
             if (virgl_enter(true, !own)) {
-                status = virgl_retire_step(c);
+                more = virgl_rlist_step(c, list, listed);
+                if (single) status = virgl_retire_step(c);
                 virgl_end();
             }
             if (own) {
@@ -7381,8 +7454,15 @@ static void *virgl_proof_main(void *unused)
         pthread_mutex_unlock(&virgl_released_lock);
         pthread_mutex_lock(&virgl_proof_lock);
         virgl_released_watch |= released;
-        c->virgl_retire.status = status;
+        if (single) c->virgl_retire.status = status;
+        /* the list may have been replaced meanwhile: an entry is known by its number */
+        for (unsigned i = 0, at = 0; i < listed; i++) {
+            while (at < c->virgl_rlist_n && c->virgl_rlist[at].number < list[i].number) at++;
+            if (at < c->virgl_rlist_n && c->virgl_rlist[at].number == list[i].number)
+                c->virgl_rlist[at].status = list[i].status;
+        }
         c->virgl_proof_running = false;
+        if (more && !virgl_proof_stop) virgl_proof_queue(c);
         pthread_cond_broadcast(&virgl_proof_cond);
     }
     virgl_proof_done++;
@@ -7446,6 +7526,64 @@ static bool virgl_proof_shutdown(const struct timespec *until)
     return true;
 }
 
+/* The stream's position when a RETIRE_LIST frame arrived.  One too old to be remembered counts as the oldest that is: later, never earlier. */
+static uint64_t virgl_rlist_position(const struct client *c, uint32_t frame)
+{
+    const unsigned newest = c->virgl_rlist_seqs - 1, oldest = c->virgl_rlist_seqs > VIRGL_RLIST_SEQS ? c->virgl_rlist_seqs - VIRGL_RLIST_SEQS : 0;
+    unsigned at = newest;
+    while (at > oldest && c->virgl_rlist_seq[at % VIRGL_RLIST_SEQS].frame > frame) at--;
+    return c->virgl_rlist_seq[at % VIRGL_RLIST_SEQS].seq;
+}
+
+/* The list as the core has it now: entries it had before keep their snapshot and their answer, new ones take theirs from the frame they name (the stream is ordered:
+ * the work before that frame has run), those it no longer names are forgotten.  Numbers rise within a list and from one list's new entries to the next's.  Answered at once, like RESOURCE_RETIRE.
+ * GUEST_BLOB and PAGES ask about pages, not about this stream: any connection, nothing is kept. */
+static bool virgl_rlist_command(struct client *c, const uint32_t *p, uint32_t n)
+{
+    if (n < 6 || !p[0] || p[0] > VIRGL_RETIRE_LIST_MAX || n != 3 + 3 * p[0])
+        return false;
+    const uint32_t kind = p[2];
+    const bool pages = kind == VR_PROOF_GUEST_BLOB || kind == VR_PROOF_PAGES;
+    if (!pages && ((kind != VR_PROOF_REF && kind != VR_PROOF_OWNER) || !c->virgl_retire_enabled || !c->virgl_ctx))
+        return false;
+    struct virgl_rlist_entry list[VIRGL_RETIRE_LIST_MAX];
+    uint64_t done = 0, refused = 0;
+    bool pending = false;
+    for (unsigned i = 0; i < p[0]; i++)
+        if (!p[3 + 3 * i] || !p[4 + 3 * i] || (i && p[4 + 3 * i] <= p[1 + 3 * i])) return false;
+    if (pages) {
+        for (unsigned i = 0; i < p[0]; i++) {
+            const uint32_t id = p[3 + 3 * i], status = kind == VR_PROOF_PAGES ? virgl_pages_status(id) : gpud_core_retire_blob(id);
+            done |= (uint64_t)(status == VR_PROOF_DONE) << i;
+            refused |= (uint64_t)(status == VR_PROOF_REFUSED) << i;
+        }
+        goto answer;
+    }
+
+    pthread_mutex_lock(&virgl_proof_lock);
+    if (!c->virgl_rlist_seqs || c->virgl_rlist_seq[(c->virgl_rlist_seqs - 1) % VIRGL_RLIST_SEQS].seq != c->virgl_work_seq) {
+        c->virgl_rlist_seq[c->virgl_rlist_seqs % VIRGL_RLIST_SEQS].frame = p[1];
+        c->virgl_rlist_seq[c->virgl_rlist_seqs++ % VIRGL_RLIST_SEQS].seq = c->virgl_work_seq;
+    }
+    for (unsigned i = 0, at = 0; i < p[0]; i++) {
+        const uint32_t id = p[3 + 3 * i], number = p[4 + 3 * i];
+        while (at < c->virgl_rlist_n && c->virgl_rlist[at].number < number) at++;
+        if (at < c->virgl_rlist_n && c->virgl_rlist[at].number == number && c->virgl_rlist[at].id == id)
+            list[i] = c->virgl_rlist[at];
+        else
+            list[i] = (struct virgl_rlist_entry){ .kind = kind, .id = id, .number = number, .status = VR_PROOF_PENDING, .snap = virgl_rlist_position(c, p[5 + 3 * i]) };
+        done |= (uint64_t)(list[i].status == VR_PROOF_DONE) << i;
+        refused |= (uint64_t)(list[i].status == VR_PROOF_REFUSED) << i;
+        pending |= list[i].status == VR_PROOF_PENDING;
+    }
+    memcpy(c->virgl_rlist, list, p[0] * sizeof(list[0]));
+    c->virgl_rlist_n = p[0];
+    if (pending) virgl_proof_queue(c);
+    pthread_mutex_unlock(&virgl_proof_lock);
+answer:
+    return reply(c, VCMD_RETIRE_LIST, (const uint32_t[]){p[0], p[1], (uint32_t)done, (uint32_t)(done >> 32), (uint32_t)refused, (uint32_t)(refused >> 32)}, 6);
+}
+
 /* Idempotent while the stream retains the nonce, including after CLOSE
  * dropped the renderer context. A busy lock, GPU point or scanout owner
  * returns PENDING; do not wait for those dependencies in the dispatcher. */
@@ -7476,13 +7614,7 @@ static bool virgl_retire_command(struct client *c, const uint32_t *p, uint32_t n
         c->virgl_retire.snap = c->virgl_work_seq;
         c->virgl_retire.status = VR_PROOF_PENDING;
     }
-    if (c->virgl_retire.status == VR_PROOF_PENDING && !c->virgl_proof_queued && !c->virgl_proof_running) {
-        c->virgl_proof_next = NULL;
-        *virgl_proof_tail = c;
-        virgl_proof_tail = &c->virgl_proof_next;
-        c->virgl_proof_queued = true;
-        pthread_cond_broadcast(&virgl_proof_cond);
-    }
+    if (c->virgl_retire.status == VR_PROOF_PENDING) virgl_proof_queue(c);
     result = c->virgl_retire.status;
 reply_result:
     pthread_mutex_unlock(&virgl_proof_lock);
@@ -7670,6 +7802,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             r[0] = c->transfer_status_enabled = true;
         if (p[0] == VCMD_PARAM_RETIRE_PROOF)
             r[0] = c->virgl_retire_enabled = virgl_proof_enable();
+        r[0] |= p[0] == VCMD_PARAM_RETIRE_LIST;
 #ifdef PS5WL_GPUD_INPLACE
         if (p[0] == VCMD_PARAM_ATTACH_RUNS)
             r[0] = atomic_load_explicit(&virgl_rammap_ready, memory_order_acquire) &&
@@ -7695,6 +7828,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (p[0] == VCMD_PARAM_RETIRE_PROOF && r[0])
             r[1] = VCMD_RETIRE_PROOF_VERSION;      /* [1, 3]: proofs wait for the work started before their request (virgl_native_ready_snap); guest storage has its own (PAGES) */
+        if (p[0] == VCMD_PARAM_RETIRE_LIST)
+            r[1] = VIRGL_RETIRE_LIST_MAX;
 #endif
 #ifdef PS5WL_GPUD_SCANOUT_REG
         /* GET_PARAM(0x10A4) -> [valid, value]: value 2 = 3D images and dumb windows. */
@@ -8128,6 +8263,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #endif
         return false;
+#ifdef PS5WL_GPUD
+    case VCMD_RETIRE_LIST: return virgl_rlist_command(c, p, n);
+#endif
     case VCMD_RESOURCE_RETIRE:
         if (n == 4 && p[0] == VR_PROOF_GUEST_BLOB) {
             /* [6, id, nonce]: a guest-page Venus blob's pages, by id, on any connection (the core asks on its memory connection) */
@@ -8745,7 +8883,7 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
         /* The proof request only exchanges a nonce/status with the worker;
          * never wait for native work to complete before returning PENDING. */
-        const bool virgl_request = c->virgl_ctx && h[1] != VCMD_RESOURCE_RETIRE;
+        const bool virgl_request = c->virgl_ctx && h[1] != VCMD_RESOURCE_RETIRE && h[1] != VCMD_RETIRE_LIST;
         if (virgl_request) virgl_owner_enter(c);
 #endif
         GPUD_PF_START(pf_dispatch_start);

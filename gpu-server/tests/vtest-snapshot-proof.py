@@ -11,6 +11,9 @@ newest work and never finished while the stream kept submitting); the owner's re
   early       one NOP submit, then the REF proof: PENDING for the whole 2 s fence, DONE after it (a proof that does not wait for the GPU returns DONE at once)
   continuous  the stream keeps submitting while the proof is polled: DONE after about one fence, long before the stream stops
   importers   the owner's release stays PENDING while an importer still holds its reference, DONE after the importer's proof
+  list        RETIRE_LIST: several importer detaches are PENDING together for one fence and DONE together after it, also one that comes later but names the first
+              frame; an entry that comes later waits for the work before it and keeps back no other; a detach of the same resource under a new number is not answered with the old one's DONE; the owner's
+              releases are DONE together too, but one whose importer still holds it
   idle        a proof on a stream with nothing started since the last retired marker is DONE at once (one marker covers every proof it postdates)
 """
 import os
@@ -27,6 +30,7 @@ ATTACH_GLOBAL, CREATE_GLOBAL, RETIRE, GET_PARAM, CAP = 0x101, 0x102, 0x110, 15, 
 SUBMIT_CMD = 6
 REF, BACKING, OWNER = 1, 2, 3
 DONE, PENDING, REFUSED = 0, 1, 2
+RETIRE_LIST, CAP_LIST, LIST_MAX = 0x129, 0x10A8, 64
 FENCE_S = 2.0
 
 
@@ -153,6 +157,58 @@ def check_importers(path):
     print('PASS importers: OWNER stayed PENDING until the importer proof dropped its reference')
 
 
+def retire_list(sock, frame, entries, kind=REF):
+    """[(resource id, number, frame its work counts from)] -> the status of each."""
+    send(sock, RETIRE_LIST, [len(entries), frame, kind] + [word for entry in entries for word in entry])
+    n, echo, *bits = receive(sock, RETIRE_LIST, 6)
+    assert (n, echo) == (len(entries), frame)
+    done, refused = bits[0] | bits[1] << 32, bits[2] | bits[3] << 32
+    assert not done & refused and not (done | refused) >> n
+    return [DONE if done >> i & 1 else REFUSED if refused >> i & 1 else PENDING for i in range(n)]
+
+
+def check_list(path):
+    with context(path, 'owner') as a, context(path, 'slow-fence') as d:
+        send(d, GET_PARAM, [CAP_LIST])
+        assert receive(d, GET_PARAM, 2) == (1, LIST_MAX)
+        idents = range(501, 501 + LIST_MAX)
+        for ident in idents:
+            create(a, ident)
+            attach(d, ident)
+        nop(d)
+        early = [(ident, 1 + n, 1) for n, ident in enumerate(idents[:-2])]
+        t0 = time.monotonic()
+        assert set(retire_list(d, 1, early)) == {PENDING}, 'a detach was proved before the work it follows'
+        time.sleep(0.2)                  # the marker for those is on its way: it does not cover what comes now
+        nop(d)
+        full, late = (idents[-2], LIST_MAX - 1, 1), (idents[-1], LIST_MAX, 2)    # full: wanted with the first, but there was no room in that list
+        frame, after, asked = 2, {}, early + [full, late]
+        while len(after) < LIST_MAX and time.monotonic() - t0 < 15:
+            for (ident, *_), status in zip(asked, retire_list(d, frame, asked)):
+                assert status != REFUSED, ident
+                if status == DONE:
+                    after.setdefault(ident, time.monotonic() - t0)
+            frame += 1
+            time.sleep(0.02)
+        assert len(after) == LIST_MAX, f'{len(after)} of {LIST_MAX} detaches proved'
+        first, last = min(after[i] for i, *_ in early), max(after[i] for i, *_ in early + [full])
+        assert first > 0.8 * FENCE_S, f'a detach was DONE after {first:.2f}s: it did not wait for the work before it'
+        assert last < 2 * FENCE_S, f'the last of {len(early)} detaches took {last:.2f}s: they waited one after the other'
+        assert after[late[0]] > last, 'the later detach did not wait for the work before it'
+        attach(d, 501)
+        nop(d)
+        assert retire_list(d, frame, [(501, LIST_MAX + 1, frame)]) == [PENDING], 'a new detach got the answer of an earlier one'
+        owners = [(ident, 1 + n, 1) for n, ident in enumerate(idents)]
+        until = time.monotonic() + 1.0
+        statuses, owner_frame = [PENDING], 0
+        while statuses.count(PENDING) > (1 if owner_frame else 0) and time.monotonic() < until:
+            owner_frame += 1
+            statuses = retire_list(a, owner_frame, owners, OWNER)
+            time.sleep(0.01)
+        assert statuses == [PENDING] + [DONE] * (LIST_MAX - 1), f'owner releases {statuses}: the first still has its importer, no other'
+    print(f'PASS list: {len(early)} detaches DONE after {first:.2f} to {last:.2f}s, a later one after {after[late[0]]:.2f}s')
+
+
 def check_idle(path):
     with context(path, 'owner') as a, context(path, 'slow-fence') as d:
         create(a, 401)
@@ -179,7 +235,7 @@ def main(exe):
                 if (path / 'vtest').exists():
                     break
                 time.sleep(0.05)
-            for check in (check_early, check_continuous, check_importers, check_idle):
+            for check in (check_early, check_continuous, check_importers, check_list, check_idle):
                 check(path / 'vtest')
         except BaseException:
             log.seek(0)

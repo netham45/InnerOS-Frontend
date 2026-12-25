@@ -17,7 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CREATE_RENDERER, RES_UNREF, PING, PROTOCOL_VERSION, GET_PARAM, GET_CAPSET, CONTEXT_INIT = 8, 3, 10, 11, 15, 16, 17
-IMPORT, RETIRE = 0x100, 0x110
+IMPORT, RETIRE, RETIRE_LIST = 0x100, 0x110, 0x129
 PARAM_GUEST_GPU = 0x10A7
 SET_LIMITS, SIZE_3D, CREATE_STORAGE, BLOB_PAGES, POOL_GIVE, POOL_TAKE, POOL_SUBSCRIBE, PAGES_RELEASE = 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127
 BLOB_HOST3D = 2
@@ -193,8 +193,20 @@ def main():
             ids.append(replies[0][1] if replies[0][0] == 0 else 0)
         check('lost_context_blobs_created', all(ids), sum(1 for i in ids if not i))
         lost.s.close()
-        outcomes = [proof(i, 5.0) for i in ids]
-        check('lost_context_every_blob_proved', outcomes == [0] * len(ids), sorted(set(outcomes)))
+        outcomes = [proof(i, 5.0) for i in ids[:100]]
+        check('lost_context_blobs_proved', outcomes == [0] * 100, sorted(set(outcomes)))
+        # the rest 64 at a time (RETIRE_LIST), with one id nobody knows
+        started, left, refused, frame = time.monotonic(), ids[100:] + [max(ids) + 1000], [], 0
+        while left and time.monotonic() - started < 5:
+            asked, frame = left[:64], frame + 1
+            anchor.send(RETIRE_LIST, [len(asked), frame, 6] + [w for n, ident in enumerate(asked) for w in (ident, n + 1, 0)])
+            n, echo, done_lo, done_hi, refused_lo, refused_hi = anchor.recv(RETIRE_LIST, 6)
+            done, no = done_lo | done_hi << 32, refused_lo | refused_hi << 32
+            assert (n, echo, done & no) == (len(asked), frame, 0)
+            refused += [ident for i, ident in enumerate(asked) if no >> i & 1]
+            left = left[64:] + [ident for i, ident in enumerate(asked) if not (done | no) >> i & 1]
+        check('lost_context_every_blob_proved_in_lists', not left and refused == [max(ids) + 1000], f'{len(left)} left, refused {refused}')
+        check('lists_are_quick', time.monotonic() - started < 1, f'{time.monotonic() - started:.3f}s for {len(ids) - 99}')
 
         # CONTEXT_CLOSING: no reply bytes; the connection stays for its UNREFs
         closing = Conn(tmp / 'vtest', 'venus-closing', capset=4)
