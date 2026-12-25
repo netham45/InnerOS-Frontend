@@ -2776,7 +2776,7 @@ static int ps5_attach(void *ctx) {
 	}
 	uint64_t fw_table = ml_fw_table_kernel();
 	if (!fw_table) {
-		wlr_log(WLR_ERROR, "session: no verified firmware table in the kernel; reboot the PS5");
+		wlr_log(WLR_ERROR, "session: the loader left no firmware table in the kernel");
 		(void)ml_detach();
 		return -EIO;
 	}
@@ -2942,12 +2942,12 @@ static int ps5_donate_dmap(void) {
 
 	if (mib < PS5WL_GUEST_RAM_MIN_GIB * 1024)
 		return refuse_boot(ENOMEM, "Not enough free console memory for Linux: %llu MiB free (largest free run %llu MiB), Linux needs %u GiB beside the %u MiB the host keeps. "
-				"Close other apps or restart the console.", (unsigned long long)(free_bytes >> 20), (unsigned long long)(run_bytes >> 20),
+				"Close other apps and try again.", (unsigned long long)(free_bytes >> 20), (unsigned long long)(run_bytes >> 20),
 				PS5WL_GUEST_RAM_MIN_GIB, PS5WL_HOST_FIXED_MIB + heap_direct_mib);
 	donation_search_start = run_at;
 	rc = ps5wl_donation_alloc(&donate_ops, &donation, mib, 1024); /* one contiguous run of GiB extents and the rest; nothing donated yet */
 	if (rc)
-		return refuse_boot(-rc, "Could not reserve %u MiB of console memory for Linux (%llu MiB free, rc=%d). Close other apps or restart the console.",
+		return refuse_boot(-rc, "Could not reserve %u MiB of console memory for Linux (%llu MiB free, rc=%d). Close other apps and try again.",
 				mib, (unsigned long long)(free_bytes >> 20), rc);
 	/* The boot recipe says how much of the donation BOOT hands the guest (the rest holds the core's page tables, task stacks and disk buffers), and refuses one too small for them. */
 	uint64_t guest_bytes = 0;
@@ -3089,13 +3089,13 @@ static int ps5_boot(void *ctx) {
 	 * what the whole-GiB donation left beyond the host's other parts.  The guest does not start without them. */
 	rc = ps5wl_gpud_reserve_stacks();
 	if (rc)
-		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %u MiB of console memory for the GPU server's threads (rc=%d). Close other apps or restart the console.",
+		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %u MiB of console memory for the GPU server's threads (rc=%d). Close other apps and try again.",
 				PS5WL_HOST_STACKS_MIB, rc);
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	const uint64_t heap_bytes = ps5wl_host_heap_bytes(pool > 0 ? direct_free_bytes(0, pool, 0) : 0, heap_direct_mib);
 	rc = ps5wl_host_heap_hold(heap_bytes);
 	if (rc)
-		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %llu MiB of console memory for the GPU server's heap (rc=%d). Close other apps or restart the console.",
+		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %llu MiB of console memory for the GPU server's heap (rc=%d). Close other apps and try again.",
 				(unsigned long long)(heap_bytes >> 20), rc);
 	/* gpud's guest-page mapping backend (session_ps5_dumb.c): every GPU buffer, the arena and 2D scanouts are SDK views of the donated pages,
 	 * so the guest does not start without it.  A later session only refreshes the extents. */
