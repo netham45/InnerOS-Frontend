@@ -1,0 +1,19 @@
+Subject: [PATCH] vrend: an ending context waits for its work before it is destroyed
+
+eglDestroyContext waits for the context's GPU work (Mesa patch 0212), under
+the mutex that lets one context be created or destroyed at a time (Mesa patch
+0109): a program that ended with much work left kept every other one from
+creating a context. The wait comes first now, with the embedder's lock let go
+and no EGL call around it.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -10253,6 +10253,8 @@
+          thrd_sleep(&delay, NULL);
+       }
+ #endif
++      /* ps5wl: here nobody waits for us; in destroy_gl_context every other context's creation would */
++      glFinish();
+       vrend_clicbs->make_current(NULL);
+    }
+    vrend_clicbs->destroy_gl_context(sub->gl_context);

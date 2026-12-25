@@ -1,0 +1,53 @@
+A context that ends waits for its own work only, and not with the queue's lock.
+
+zink_context_destroy called vkQueueWaitIdle with queue_lock held: it waited for the work of every context, and none could submit until the GPU had
+nothing left to do.  In the GPU server the contexts belong to different programs: a window that closed while the GPU was busy stopped all of them, the
+desktop's compositor too.
+
+Every submitted batch has a number on the screen's timeline (0207), so the context waits for its last one.  What it destroys afterwards (its batch
+states with their command pools and descriptors, query pools, pipelines, and the references of its programs) only its own batches use.  A sparse bind
+is waited for by the batch that follows it; one that no batch will follow still waits for the sparse queue.
+
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -882,6 +882,8 @@
+       (void)util_dynarray_pop(&bs->acquires, VkSemaphore);
+ 
+    bs->usage.submit_count++;
++   if (!bs->is_device_lost)
++      ctx->last_batch_id = batch_id;
+ end:
+    cnd_broadcast(&bs->usage.flush);
+ 
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -174,14 +174,12 @@
+    if (util_queue_is_initialized(&screen->flush_queue))
+       util_queue_finish(&screen->flush_queue);
+    if (ctx->bs && !screen->device_lost) {
+-      simple_mtx_lock(screen->queue_lock);
+-      VkResult result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue));
+-      simple_mtx_unlock(screen->queue_lock);
++      /* only this context's work: vkQueueWaitIdle would wait for everybody's with queue_lock held, and no other context could submit until then */
++      if (ctx->last_batch_id)
++         zink_screen_timeline_wait(screen, ctx->last_batch_id, OS_TIMEOUT_INFINITE);
+ 
+-      if (result != VK_SUCCESS)
+-         mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));
+-
+-      if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
++      /* a sparse bind that no batch waits for: the current one, which is never submitted, frees the memory it unbinds */
++      if (ctx->bs->sparse_semaphore) {
+          simple_mtx_lock(screen->queue_lock);
+          VkResult result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue_sparse));
+          simple_mtx_unlock(screen->queue_lock);
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1802,6 +1802,7 @@
+ 
+    struct zink_fence *deferred_fence;
+    struct zink_batch_state *last_batch_state; //the last command buffer submitted
++   uint32_t last_batch_id; //its number, kept when the state is reset; submit_queue
+    struct zink_batch_state *batch_states; //list of submitted batch states: ordered by increasing timeline id
+    unsigned batch_states_count; //number of states in `batch_states`
+    struct zink_batch_state *free_batch_states; //unused batch states
