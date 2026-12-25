@@ -11,7 +11,8 @@ quarters of a device-local heap that has an uncached type the CPU can write to, 
 
 The guest now sees what RADV reports on a PC: two thirds of the limit device local, one third system memory, the cached types in the system
 heap and its first uncached type in both.  The limit is still SET_LIMITS' one number, read at every query; the heaps add up to it, and the
-kernel charges both against it.  The guest's type indices are its own: vkAllocateMemory's index and every memoryTypeBits are translated.
+kernel charges both against it.  The guest's type indices are its own: vkAllocateMemory's index and every memoryTypeBits are translated.  RADV's
+32-bit types are left out: guest pages cannot be imported as them, so an allocation of such a type was always refused.
 
 The memory budget counts each heap's live memory here.  Before, an allocation was added before its size was known (0) and its size taken
 off when it was freed, and the driver's count, which has the imports too, was added on top.
@@ -207,7 +208,7 @@ diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
 diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
 --- a/src/venus/vkr_physical_device.c
 +++ b/src/venus/vkr_physical_device.c
-@@ -365,6 +365,48 @@
+@@ -365,6 +365,55 @@
     pdev->linear_memory_types = types;
  }
  
@@ -245,6 +246,13 @@ diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
 +   /* In the host's order, a system type before the device-local one it is a subset of, as Vulkan orders types.  A driver whose types are all
 +    * cached (lavapipe, on a test bed) has each of them in both heaps. */
 +   for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
++      /* RADV repeats a type for its 32-bit addresses, which the guest's pages (an import) cannot have: a program that picked it by its flags
++       * would have its allocation refused. */
++      bool repeated = false;
++      for (uint32_t n = 0; n < i; n++)
++         repeated |= host->memoryTypes[n].propertyFlags == host->memoryTypes[i].propertyFlags;
++      if (repeated)
++         continue;
 +      const bool cached = host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 +      if (cached || i == uncached)
 +         vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_SYSTEM);
@@ -256,7 +264,7 @@ diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
  static void
  vkr_physical_device_init_properties(struct vkr_physical_device *physical_dev)
  {
-@@ -469,6 +511,7 @@
+@@ -469,6 +518,7 @@
           MIN2(physical_dev->properties.apiVersion, instance->api_version);
        vkr_physical_device_init_extensions(physical_dev);
        vkr_physical_device_init_memory_properties(physical_dev);
@@ -264,7 +272,7 @@ diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
        vkr_physical_device_init_linear(physical_dev);
        vkr_physical_device_init_id_properties(physical_dev);
        vkr_physical_device_init_queue_family_properties(physical_dev);
-@@ -637,31 +680,32 @@
+@@ -637,31 +687,32 @@
                                                args->pQueueFamilyProperties);
  }
  
@@ -317,7 +325,7 @@ diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
  }
  
  static void
-@@ -766,27 +810,25 @@
+@@ -766,27 +817,25 @@
  {
     struct vkr_physical_device *physical_dev =
        vkr_physical_device_from_handle(args->physicalDevice);
