@@ -1,0 +1,337 @@
+A context's list of resources that need a barrier references them.
+
+The list (need_barriers, for the next draw and the next dispatch) held bare pointers.  A resource leaves it when bind_count reaches 0, but
+bind_count counts the binds of every context: a context can list a resource only another one has bound, and that other context's last unbind
+takes it off its own list.  The resource was freed and the next draw of the first context read it (zink_update_barriers).  In the GPU server, where
+all contexts share their textures, the KHR-GLES test list with eight programs crashed it within two minutes.
+
+The list now references what is on it.  A deleted texture's memory is guest RAM that must go back at once, also when the context that lists it draws
+nothing more (0206): every flush of any context takes what is bound nowhere off the lists of all contexts.  Each list has a lock for that, and the
+screen a list of its contexts.
+
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -970,7 +970,7 @@
+        */
+       for (unsigned i = 0; i < ARRAY_SIZE(ctx->need_barriers); i++) {
+          if (res->bind_count[i])
+-            _mesa_set_add(ctx->need_barriers[i], res);
++            zink_need_barriers_add(ctx, i, res);
+       }
+ 
+       for (; res; res = zink_resource(res->base.b.next)) {
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -97,6 +97,49 @@
+       zink_batch_reference_resource(ctx, res);
+ }
+ 
++/* Takes the resources off ctx's lists that are not bound in any context any more (all: every one) and need no barrier; `gone` gets the references. */
++static void
++need_barriers_take(struct zink_context *ctx, bool all, struct util_dynarray *gone)
++{
++   simple_mtx_lock(&ctx->need_barriers_lock);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->need_barriers); i++) {
++      if (!ctx->need_barriers[i]->entries)
++         continue;
++      set_foreach(ctx->need_barriers[i], he) {
++         struct zink_resource *res = (struct zink_resource *)he->key;
++         if (all || !p_atomic_read_relaxed(&res->bind_count[i])) {
++            _mesa_set_remove(ctx->need_barriers[i], he);
++            util_dynarray_append(gone, res);
++         }
++      }
++   }
++   simple_mtx_unlock(&ctx->need_barriers_lock);
++}
++
++static void
++need_barriers_unref(struct util_dynarray *gone)
++{
++   util_dynarray_foreach(gone, struct zink_resource *, res)
++      zink_resource_reference(res, NULL);
++   util_dynarray_fini(gone);
++}
++
++/* On every flush, for every context: a deleted texture's memory does not wait for the next draw of a context that has it on its list, which may be
++ * idle.  The references go once no lock is held. */
++static void
++need_barriers_release_unbound(struct zink_screen *screen)
++{
++   struct util_dynarray gone = UTIL_DYNARRAY_INIT;
++
++   simple_mtx_lock(&screen->need_barriers_ctxs_lock);
++   list_for_each_entry(struct zink_context, ctx, &screen->need_barriers_ctxs, need_barriers_link) {
++      if (p_atomic_read_relaxed(&ctx->need_barriers[0]->entries) || p_atomic_read_relaxed(&ctx->need_barriers[1]->entries))
++         need_barriers_take(ctx, false, &gone);
++   }
++   simple_mtx_unlock(&screen->need_barriers_ctxs_lock);
++   need_barriers_unref(&gone);
++}
++
+ static void
+ zink_context_destroy(struct pipe_context *pctx)
+ {
+@@ -157,6 +200,14 @@
+       util_blitter_destroy(ctx->blitter);
+ 
+    pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
++   if (list_is_linked(&ctx->need_barriers_link)) {
++      struct util_dynarray gone = UTIL_DYNARRAY_INIT;
++      simple_mtx_lock(&screen->need_barriers_ctxs_lock);
++      list_del(&ctx->need_barriers_link);
++      simple_mtx_unlock(&screen->need_barriers_ctxs_lock);
++      need_barriers_take(ctx, true, &gone);
++      need_barriers_unref(&gone);
++   }
+ 
+    zink_descriptors_deinit_bindless(ctx);
+ 
+@@ -1355,8 +1406,8 @@
+ {
+    if (zink_resource_has_usage(res) && !zink_resource_usage_check_completion_fast(zink_screen(ctx->base.screen), res, ZINK_RESOURCE_ACCESS_RW))
+       zink_batch_reference_resource(ctx, res);
+-   _mesa_set_remove_key(ctx->need_barriers[0], res);
+-   _mesa_set_remove_key(ctx->need_barriers[1], res);
++   zink_need_barriers_remove(ctx, 0, res);
++   zink_need_barriers_remove(ctx, 1, res);
+    zink_resource_reference(&res, NULL);
+ }
+ 
+@@ -1367,7 +1418,7 @@
+    if (decrement) {
+       assert(res->bind_count[is_compute]);
+       if (p_atomic_dec_zero(&res->bind_count[is_compute]))
+-         _mesa_set_remove_key(ctx->need_barriers[is_compute], res);
++         zink_need_barriers_remove(ctx, is_compute, res);
+       check_resource_for_batch_ref(ctx, res);
+    } else
+       p_atomic_inc(&res->bind_count[is_compute]);
+@@ -2008,9 +2059,9 @@
+       }
+     }
+     if (gfx_rebind)
+-      _mesa_set_add(ctx->need_barriers[0], res);
++      zink_need_barriers_add(ctx, 0, res);
+     if (compute_rebind)
+-      _mesa_set_add(ctx->need_barriers[1], res);
++      zink_need_barriers_add(ctx, 1, res);
+ }
+ 
+ static void
+@@ -2041,14 +2092,19 @@
+    bool ret = false;
+    if (!is_compute && res->fb_binds && !(ctx->feedback_loops & res->fb_binds)) {
+       /* always double check feedback loops */
+-      ret = !!_mesa_set_add(ctx->need_barriers[0], res);
++      zink_need_barriers_add(ctx, 0, res);
++      ret = true;
+    } else {
+       if (res->bind_count[is_compute] && ((layout && res->layout != layout) ||
+                                           /* Check if we need a queue family transfer */
+-                                          (res->queue != zink_screen(ctx->base.screen)->gfx_queue && res->queue != VK_QUEUE_FAMILY_IGNORED)))
+-         ret = !!_mesa_set_add(ctx->need_barriers[is_compute], res);
+-      if (res->bind_count[!is_compute] && other_layout && (layout != other_layout || res->layout != other_layout))
+-         ret = !!_mesa_set_add(ctx->need_barriers[!is_compute], res);
++                                          (res->queue != zink_screen(ctx->base.screen)->gfx_queue && res->queue != VK_QUEUE_FAMILY_IGNORED))) {
++         zink_need_barriers_add(ctx, is_compute, res);
++         ret = true;
++      }
++      if (res->bind_count[!is_compute] && other_layout && (layout != other_layout || res->layout != other_layout)) {
++         zink_need_barriers_add(ctx, !is_compute, res);
++         ret = true;
++      }
+    }
+    return ret;
+ }
+@@ -2070,7 +2126,7 @@
+    if (image_view->import2d) {
+       unbind_buffer_descriptor_stage(res, stage);
+       unbind_buffer_descriptor_reads(res, stage == MESA_SHADER_COMPUTE);
+-      _mesa_set_remove_key(ctx->need_barriers[is_compute], image_view->import2d);
++      zink_need_barriers_remove(ctx, is_compute, image_view->import2d);
+    } else if (image_view->base.resource->target == PIPE_BUFFER) {
+       unbind_buffer_descriptor_stage(res, stage);
+       unbind_buffer_descriptor_reads(res, stage == MESA_SHADER_COMPUTE);
+@@ -4134,7 +4190,7 @@
+    }
+    res->fb_bind_count--;
+    if (!res->fb_bind_count && !res->bind_count[0])
+-      _mesa_set_remove_key(ctx->need_barriers[0], res);
++      zink_need_barriers_remove(ctx, 0, res);
+    unsigned feedback_loops = ctx->feedback_loops;
+    if (!general_layout && ctx->feedback_loops & BITFIELD_BIT(idx)) {
+       ctx->dynamic_fb.attachments[idx].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+@@ -4162,7 +4218,7 @@
+       if (!general_layout && res->sampler_bind_count[0]) {
+          update_res_sampler_layouts(ctx, res);
+          if (res->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !ctx->blitting)
+-            _mesa_set_add(ctx->need_barriers[0], res);
++            zink_need_barriers_add(ctx, 0, res);
+       }
+    }
+ }
+@@ -4514,6 +4570,9 @@
+       }
+    }
+ 
++   if (!deferred)
++      need_barriers_release_unbound(screen);
++
+    bool has_work = ctx->bs->has_work | ctx->bs->has_reordered_work | ctx->bs->has_unsync;
+    if (!has_work) {
+       if (pfence) {
+@@ -5628,7 +5687,7 @@
+             ctx->invalidate_descriptor_state(ctx, i, ZINK_DESCRIPTOR_TYPE_IMAGE, j, 1);
+             update_descriptor_state_image(ctx, i, j, res);
+             if (!general_layout)
+-               _mesa_set_add(ctx->need_barriers[i == MESA_SHADER_COMPUTE], res);
++               zink_need_barriers_add(ctx, i == MESA_SHADER_COMPUTE, res);
+          }
+       }
+    }
+@@ -5739,7 +5798,7 @@
+             ctx->invalidate_descriptor_state(ctx, i, ZINK_DESCRIPTOR_TYPE_IMAGE, j, 1);
+             update_descriptor_state_image(ctx, i, j, res);
+             if (!general_layout)
+-               _mesa_set_add(ctx->need_barriers[i == MESA_SHADER_COMPUTE], res);
++               zink_need_barriers_add(ctx, i == MESA_SHADER_COMPUTE, res);
+          }
+       }
+    }
+@@ -5976,6 +6035,10 @@
+    _mesa_set_init(&ctx->update_barriers[1][1], ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
+    ctx->need_barriers[0] = &ctx->update_barriers[0][0];
+    ctx->need_barriers[1] = &ctx->update_barriers[1][0];
++   simple_mtx_init(&ctx->need_barriers_lock, mtx_plain);
++   simple_mtx_lock(&screen->need_barriers_ctxs_lock);
++   list_addtail(&ctx->need_barriers_link, &screen->need_barriers_ctxs);
++   simple_mtx_unlock(&screen->need_barriers_ctxs_lock);
+ 
+    slab_create_child(&ctx->transfer_pool, &screen->transfer_pool);
+    slab_create_child(&ctx->transfer_pool_unsync, &screen->transfer_pool);
+@@ -6355,9 +6418,12 @@
+    assert(!ctx->blitting);
+    if (!ctx->need_barriers[is_compute]->entries)
+       return;
++   /* from here on this list is this draw's alone */
++   simple_mtx_lock(&ctx->need_barriers_lock);
+    struct set *need_barriers = ctx->need_barriers[is_compute];
+    ctx->barrier_set_idx[is_compute] = !ctx->barrier_set_idx[is_compute];
+    ctx->need_barriers[is_compute] = &ctx->update_barriers[is_compute][ctx->barrier_set_idx[is_compute]];
++   simple_mtx_unlock(&ctx->need_barriers_lock);
+    bool general_layout = zink_screen(ctx->base.screen)->driver_workarounds.general_layout;
+    ASSERTED bool check_rp = ctx->in_rp && ctx->dynamic_fb.tc_info.zsbuf_invalidate;
+    set_foreach(need_barriers, he) {
+@@ -6388,9 +6454,10 @@
+           * image write binds and image read binds
+           */
+          if (res->write_bind_count[is_compute] && res->bind_count[is_compute] > 1)
+-            _mesa_set_add_pre_hashed(ctx->need_barriers[is_compute], he->hash, res);
++            zink_need_barriers_add(ctx, is_compute, res);
+       }
+       _mesa_set_remove(need_barriers, he);
++      zink_resource_reference(&res, NULL);
+       if (!need_barriers->entries)
+          break;
+    }
+--- a/src/gallium/drivers/zink/zink_context.h
++++ b/src/gallium/drivers/zink/zink_context.h
+@@ -128,6 +128,33 @@
+    ctx->dirty_mesh_stages |= (pstages & (BITFIELD_BIT(MESA_SHADER_FRAGMENT) | BITFIELD_BIT(MESA_SHADER_MESH) | BITFIELD_BIT(MESA_SHADER_TASK)));
+ }
+ 
++/* The resources that need a barrier before the next draw (0) or dispatch (1) are referenced by the list: bind_count counts the binds of every
++ * context, so the last unbind can be in a context whose list the resource is not on. */
++static inline void
++zink_need_barriers_add(struct zink_context *ctx, unsigned idx, struct zink_resource *res)
++{
++   bool found;
++   simple_mtx_lock(&ctx->need_barriers_lock);
++   _mesa_set_search_or_add(ctx->need_barriers[idx], res, &found);
++   if (!found)
++      pipe_reference(NULL, &res->base.b.reference);
++   simple_mtx_unlock(&ctx->need_barriers_lock);
++}
++
++static inline void
++zink_need_barriers_remove(struct zink_context *ctx, unsigned idx, struct zink_resource *res)
++{
++   simple_mtx_lock(&ctx->need_barriers_lock);
++   struct set_entry *he = _mesa_set_search(ctx->need_barriers[idx], res);
++   if (he)
++      _mesa_set_remove(ctx->need_barriers[idx], he);
++   simple_mtx_unlock(&ctx->need_barriers_lock);
++   if (he) {
++      struct pipe_resource *pres = &res->base.b;
++      pipe_resource_reference(&pres, NULL);
++   }
++}
++
+ void
+ zink_wait_on_batch(struct zink_context *ctx, uint64_t batch_id);
+ void
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3859,6 +3859,8 @@
+    }
+ 
+    simple_mtx_init(&screen->free_batch_states_lock, mtx_plain);
++   simple_mtx_init(&screen->need_barriers_ctxs_lock, mtx_plain);
++   list_inithead(&screen->need_barriers_ctxs);
+    simple_mtx_init(&screen->active_batch_states_lock, mtx_plain);
+    simple_mtx_init(&screen->dt_lock, mtx_plain);
+ 
+--- a/src/gallium/drivers/zink/zink_synchronization.cpp
++++ b/src/gallium/drivers/zink/zink_synchronization.cpp
+@@ -104,11 +104,11 @@
+          /* or if has more than just vbo binds and is not a gfx stage */
+           (res->vbo_bind_count != bind_count0 && !is_shader_pipline_stage(pipeline)))
+          /* sync on next draw */
+-         _mesa_set_add(ctx->need_barriers[0], res);
++         zink_need_barriers_add(ctx, 0, res);
+    }
+    if (res->bind_count[1] && !(pipeline & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT))
+       /* if writing from non-compute and has compute binds, sync on next dispatch */
+-      _mesa_set_add(ctx->need_barriers[1], res);
++      zink_need_barriers_add(ctx, 1, res);
+ }
+ 
+ static inline bool
+@@ -173,10 +173,10 @@
+ 
+    /* queue a layout change if a layout change will be needed */
+    if (res->bind_count[!is_compute])
+-      _mesa_set_add(ctx->need_barriers[!is_compute], res);
++      zink_need_barriers_add(ctx, !is_compute, res);
+    /* also queue a layout change if this is a non-shader layout */
+    if (res->bind_count[is_compute] && !is_shader && !is_compute)
+-      _mesa_set_add(ctx->need_barriers[is_compute], res);
++      zink_need_barriers_add(ctx, is_compute, res);
+ 
+ }
+ 
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1442,6 +1442,8 @@
+    struct zink_batch_state *free_batch_states; //unused batch states
+    struct zink_batch_state *last_free_batch_state; //for appending
+    simple_mtx_t free_batch_states_lock;
++   simple_mtx_t need_barriers_ctxs_lock;
++   struct list_head need_barriers_ctxs; //every zink_context
+ 
+    struct zink_batch_state *active_batch_states; //active batch states
+    struct zink_batch_state *last_active_batch_state; //for appending
+@@ -2018,9 +2020,11 @@
+    } di;
+    void (*invalidate_descriptor_state)(struct zink_context *ctx, mesa_shader_stage shader, enum zink_descriptor_type type, unsigned, unsigned);
+    /* "gfx" includes mesh */
+-   struct set *need_barriers[2]; //gfx, compute
++   struct set *need_barriers[2]; //gfx, compute; references its resources
+    struct set update_barriers[2][2]; //[gfx, compute][current, next]
+    uint8_t barrier_set_idx[2];
++   simple_mtx_t need_barriers_lock; //need_barriers: the context's own thread, and any context's flush
++   struct list_head need_barriers_link; //zink_screen::need_barriers_ctxs
+    unsigned memory_barrier;
+ 
+    uint32_t ds3_states;
