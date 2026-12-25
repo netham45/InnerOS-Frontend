@@ -39,15 +39,21 @@ void wire_guest_free(struct wire *w, const struct wire_ids *ids);
  * and their destruction */
 void wire_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count, size_t bytes);
 void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count);
-/* vkGetPhysicalDeviceMemoryProperties2 with VK_EXT_memory_budget, its reply written to the first `size` bytes of resource `res_id` */
-void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+/* Queries whose replies go to the first `size` bytes of resource `res_id`, and the decoders of those replies.
+ * vkGetPhysicalDeviceMemoryProperties2 with VK_EXT_memory_budget: the heap count, 0 when the reply is malformed */
 struct wire_heap {
     uint64_t size, budget, usage;
-    unsigned types;       /* memory types that allocate from it */
+    uint32_t types;       /* the memory types that allocate from it, as bits */
     int device_local;
 };
-/* decodes that reply: the heap count, 0 when it is malformed */
+void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
 unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heaps[16]);
+/* vkGetBufferMemoryRequirements of the buffer of wire_objects: its memoryTypeBits */
+void wire_buffer_types_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+uint32_t wire_buffer_types_reply(const void *reply, size_t size);
+/* vkAllocateMemory of `size` bytes, type `type`, imported from nowhere, as object `id`; vkFreeMemory of it */
+void wire_allocate(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t size, uint32_t type);
+void wire_free_memory(struct wire *w, const struct wire_ids *ids, uint64_t id);
 /* destroy the objects of wire_objects, then the device and the instance */
 void wire_teardown(struct wire *w, const struct wire_ids *ids);
 

@@ -68,21 +68,27 @@ static uint32_t guest_word(uint64_t addr)
     return value;
 }
 
-/* what the guest is told about memory, read through a reply stream in guest pages as its driver does */
-static unsigned query_heaps(struct vkr_context *ctx, struct wire *w, const struct wire_ids *ids, struct wire_heap heaps[16])
+/* A query's reply, through a reply stream in guest pages as the guest's driver reads it. */
+typedef void query_fn(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+static uint8_t reply[64 * 1024];
+static void query(struct vkr_context *ctx, struct wire *w, const struct wire_ids *ids, query_fn *encode)
 {
-    const struct gpud_guest_run run = {64 * MIB, 64 * 1024};
+    const struct gpud_guest_run run = {64 * MIB, sizeof(reply)};
     const uint32_t res = 0x80000002u;
     struct gpud_guest_map *map;
     assert(gpud_guest_map_create(&run, 1, true, &map) == 0);
     assert(vkr_context_create_guest_resource(ctx, res, run.length, map));
     assert(gpud_guest_map_drop(map) == 0);
-    wire_memory_query(w, ids, res, run.length);
+    encode(w, ids, res, run.length);
     assert(submit(ctx, w));
-    static uint8_t reply[64 * 1024];
     assert(pread(guest_fd, reply, sizeof(reply), (off_t)run.addr) == (ssize_t)sizeof(reply));
     vkr_context_destroy_resource(ctx, res);
-    return wire_memory_reply(reply, sizeof(reply), heaps);
+}
+
+static void query_heaps(struct vkr_context *ctx, struct wire *w, const struct wire_ids *ids, struct wire_heap heaps[16])
+{
+    query(ctx, w, ids, wire_memory_query);
+    assert(wire_memory_reply(reply, sizeof(reply), heaps) == 2);
 }
 
 static int test_room(void *opaque, uint64_t bytes)
@@ -159,15 +165,27 @@ int main(void)
     wire_destroy_shader_modules(&w, &ids, 0x9000, 64);
     assert(submit(ctx, &w));
 
-    /* Programs rank devices by their heaps.  Shadow of the Tomb Raider's sort: a device with a heap that is not device local first, then the one
-     * with more device-local memory.  Lavapipe's one heap is all of the guest's RAM, more than any game's limit, so Venus must have both kinds.
-     * The device-local heap and its budget are the game's limit; no type names the other heap, so it promises nothing a program could allocate. */
+    /* Programs rank devices and size their pools by the two kinds of heap a GPU has.  Shadow of the Tomb Raider takes a device with a heap that is
+     * not device local first, then the one with more device-local memory; lavapipe's one heap is all of the guest's RAM, more than any limit.
+     * The two heaps add up to the limit, each has a type (lavapipe here has one type: two for the guest), and a buffer can use both. */
     struct wire_heap heaps[16];
-    const unsigned nheaps = query_heaps(ctx, &w, &ids, heaps);
-    assert(nheaps == 2);
-    assert(heaps[0].device_local && heaps[0].size == UINT64_C(1) << 30 && heaps[0].budget == heaps[0].size && heaps[0].types > 0);
-    assert(!heaps[1].device_local && heaps[1].size > 0 && heaps[1].budget == heaps[1].size && !heaps[1].usage && heaps[1].types == 0);
-    printf("venus-guest-memory: heaps: %llu MiB device local, %llu MiB system\n",
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].device_local && !heaps[1].device_local && heaps[0].types == 2 && heaps[1].types == 1);
+    assert(heaps[0].size + heaps[1].size == UINT64_C(1) << 30 && heaps[1].size == 340 * MIB);
+    assert(heaps[0].budget == heaps[0].size && heaps[1].budget == heaps[1].size);
+    assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10);            /* the memory of wire_objects, type 0 */
+    query(ctx, &w, &ids, wire_buffer_types_query);
+    assert(wire_buffer_types_reply(reply, sizeof(reply)) == 3);
+    /* both draw on the one limit: what one heap took beyond its size is gone from the other's budget, and comes back */
+    wire_allocate(&w, &ids, 0x9100, 800 * MIB, 1);
+    assert(submit(ctx, &w) && vkr_context_get_object(ctx, 0x9100));
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].usage == 800 * MIB && heaps[0].budget == heaps[0].size && heaps[1].budget == 224 * MIB);
+    wire_free_memory(&w, &ids, 0x9100);
+    assert(submit(ctx, &w));
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10 && heaps[1].budget == heaps[1].size);
+    printf("venus-guest-memory: heaps: %llu MiB device local, %llu MiB system, one limit\n",
            (unsigned long long)(heaps[0].size / MIB), (unsigned long long)(heaps[1].size / MIB));
     fflush(stdout);
 
@@ -180,7 +198,7 @@ int main(void)
     assert(vkr_context_create_guest_resource(ctx, res, 64 * 1024, map));
     assert(gpud_guest_map_drop(map) == 0);                   /* the resource holds the pages now */
 
-    wire_guest_fill(&w, &ids, res, 64 * 1024, 0, 0x5a5aa5a5u);
+    wire_guest_fill(&w, &ids, res, 64 * 1024, 1, 0x5a5aa5a5u);        /* type 1: the device-local heap */
     assert(submit(ctx, &w));
     assert(vkr_context_get_object(ctx, ids.guest_memory));
     for (uint64_t at = 0; at < 48 * 1024; at += 4096)
@@ -188,11 +206,15 @@ int main(void)
     assert(guest_word(8 * MIB + 16 * 1024) == 0x5a5aa5a5u && guest_word(8 * MIB + 32 * 1024 - 4) == 0x5a5aa5a5u);
     assert(guest_word(8 * MIB + 16 * 1024 - 4) == 0 && guest_word(40 * MIB + 48 * 1024) == 0);   /* nothing outside the runs */
 
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].usage == 64 << 10);
     vkr_context_destroy_resource(ctx, res);
     assert(gpud_guest_map_state(map) == GPUD_GUEST_MAPPED);  /* the VkDeviceMemory still uses the pages */
     wire_guest_free(&w, &ids);
     assert(submit(ctx, &w));
     assert(gpud_guest_map_state(map) == GPUD_GUEST_UNMAPPED);
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].usage == 0);
     assert(gpud_guest_mapped_bytes() == 4 * GPUD_GUEST_CHUNK);
     gpud_guest_map_unobserve(map);
 

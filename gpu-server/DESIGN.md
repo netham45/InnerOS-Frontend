@@ -858,9 +858,10 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   gpud's own contexts (the pool's helpers, ctx0, the blitter's) are asked when nobody uses them.  None of it waits for the GPU.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
-  capset and in the memory-info query (patch 0203).  Games see a second heap, the rest of the host's pool, that is not device local and
-  that no memory type names (patch 0213): it cannot be allocated from.  It must stay: some games take a device with such a heap before one
-  without, and then the one with more device-local memory, and lavapipe's one heap is all of the guest's RAM.
+  capset and in the memory-info query (patch 0203).  Games see the Vulkan limit as two heaps, as RADV reports a PC's memory (patch 0213):
+  two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.
+  Some games take a device with a system heap before one without, and then the one with more device-local memory, and lavapipe's one heap is
+  all of the guest's RAM: with one heap here they draw on the CPU.  Guest memory type indices differ from the host's; vkr translates them.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
   `tests/vtest-storage-proof.py` (by hand: it needs the patched Zink and a Vulkan layer that reports imports as RADV does, the test bed's
   `testbed/layer` in lkl-freebsd).
