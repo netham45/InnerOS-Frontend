@@ -242,10 +242,10 @@ static void test_promise(void)
     for (unsigned i = 0; i < N; i++) want += maps[i].length;
     /* no hole is left in what the address slab has grown to: every map below needs new addresses */
     gpud_guest_test_room = 0;
-    for (uint64_t at = 420 * MIB; fills < 64; at += 2 * MIB) {
-        const struct gpud_guest_run run = {at, 2 * MIB};
-        if (gpud_guest_map_create(&run, 1, true, &fill[fills])) break;
-        fills++;
+    for (uint64_t bytes = 256 * MIB; bytes >= 2 * MIB && fills < 64; ) {
+        const struct gpud_guest_run run = {512 * MIB, bytes};
+        if (gpud_guest_map_create(&run, 1, false, &fill[fills])) bytes /= 2;
+        else fills++;
     }
     assert(fills < 64);
     assert(gpud_guest_promise(0, want) == 0 && !ps5wl_gpu_map_room(1));
