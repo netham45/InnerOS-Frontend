@@ -36,10 +36,10 @@ PS5WL_BUILD_ENV=1 JOBS=$(nproc) python3 gpu-server/build.py host --virgl-gl $san
 build=build/gpud/host${san:+-sanitize}
 meson configure "$build" -Dvenus_driver_dir="$m/src"
 if [ -n "$san" ]; then
-    # not alignment: list_for_each_entry computes the "container" of a list's head, which is no such struct
+    # not alignment: list_for_each_entry computes the "container" of a list's head, which is no such struct; not shift-base: Venus' generated masks set bit 31 with 1 << 31
     args=$(meson introspect "$build" --buildoptions | python3 -c "
 import json, shlex, sys
-print(shlex.join(next(o['value'] for o in json.load(sys.stdin) if o['name'] == 'c_args') + ['-fno-sanitize=alignment']))")
+print(shlex.join(next(o['value'] for o in json.load(sys.stdin) if o['name'] == 'c_args') + ['-fno-sanitize=alignment,shift-base']))")
     meson configure "$build" -Dc_args="$args"
     # not leaks: the tests' own stand-ins for a guest live until the process ends
     export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1:print_summary=1
