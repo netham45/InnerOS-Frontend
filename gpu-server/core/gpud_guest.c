@@ -100,6 +100,9 @@ static int be_map(void *va, uint64_t addr, uint64_t bytes)
     return at == va ? 0 : errno ? errno : EPROTO;
 }
 
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0     /* FreeBSD: no page is reserved before it is touched anyway */
+#endif
 static int be_unmap(void *va, uint64_t bytes, bool keep)
 {
     if (!keep) return munmap(va, (size_t)bytes) ? errno : 0;
