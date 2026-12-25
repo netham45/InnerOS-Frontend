@@ -75,6 +75,15 @@ void gpud_guest_arena_wait_scope(bool enter);
 uint64_t gpud_guest_mapped_bytes(void);
 /* A mapping is being placed right now. */
 bool gpud_guest_changing(void);
+/* What the pages of a guest program's shared image hold when that is not the rows the guest was told (vkr_linear.h, vkr_linear_tiled): one
+ * image of the display's tiled layout, 4 bytes a pixel, over the whole mapping.  Set once, on the mapping a child views too, before the guest
+ * can share the pages; false: linear rows. */
+struct gpud_guest_image {
+    uint32_t width, height;
+    uint64_t physical, extent;   /* the one extent of direct memory behind it; extent 0: in several pieces */
+};
+void gpud_guest_map_set_image(struct gpud_guest_map *map, const struct gpud_guest_image *image);
+bool gpud_guest_map_image(const struct gpud_guest_map *map, struct gpud_guest_image *image);
 /* The map is OpenGL texture or buffer storage: its bytes count in gpud_guest_gl_bytes until it is unmapped (the video memory OpenGL is
  * told is in use). */
 void gpud_guest_map_set_gl(struct gpud_guest_map *map);
@@ -91,6 +100,11 @@ void gpud_guest_storage_begin(void *va, uint64_t bytes);
 bool gpud_guest_storage_end(void);
 void gpud_guest_probe_begin(void);
 bool gpud_guest_probe_end(uint64_t *bytes, uint64_t *alignment);
+#ifdef PS5WL_PS5
+/* Textures made on this thread inside this scope are screen buffers: in the display's layout, exportable to the compositor (Mesa 0014 asks
+ * ps5wl_scanout_wanted). */
+void gpud_guest_scanout_scope(bool enter);
+#endif
 /* Devices created on a thread inside this scope allocate from the arena (ps5wl_arena_device). */
 void gpud_guest_device_scope(bool enter);
 /* The host memory of a Venus device (its VkAllocationCallbacks): blocks of 64 KiB or more from the arena, smaller ones from the heap; NULL when

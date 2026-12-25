@@ -1,0 +1,605 @@
+vkr, vrend: the images of Vulkan windows are in the display's tiled layout
+
+VideoOut shows only its own tiled layout, so a fullscreen Vulkan program's frame was composited: once in the compositor, and by KWin when it did not
+put the window on its plane. The guest cannot ask for another layout: its virgl driver takes any modifier but announces none, so KWin offers LINEAR
+alone, and Venus' window system code makes LINEAR images.
+
+ - vkr makes a shared 8-bit RGBA or BGRA image of a DRM format modifier list in the driver's display layout (Mesa's scanout hint, no compression) and
+   goes on calling it LINEAR, with rows that fit its memory. The guest's shared OpenGL images are like this already: only the host reads them.
+ - Its size is whole 2 MiB, so the guest kernel can tell a buffer of the display's size and give it one piece of memory.
+ - The pages carry the note what they hold (gpud_guest_map_image), set at the allocation, which the guest waits for before it shares them. vrend makes
+   its texture as a screen buffer then and has Zink prove it (the export of Mesa 0014); gpud exports the image to the compositor the same way.
+ - Another Vulkan program (gamescope, a capture tool) describes the image as LINEAR rows when it imports it: vkr finds the note at its allocation or
+   bind and gives it the tiled image.
+
+Other formats (10 bit, 16 bit) and images the guest gives a layout for stay linear. Host test: tests/venus-guest-memory.c.
+
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index 797a61a..f64c6b6 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -14,6 +14,7 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_image.h"
+ #include "vkr_physical_device.h"
+ #if defined(__FreeBSD__) && !defined(PS5WL_PS5)
+ #endif
+@@ -360,6 +361,7 @@ vkr_device_object_destroy(struct vkr_context *ctx,
+          vk->DestroyBuffer(device, obj->handle.buffer, NULL);
+          break;
+       case VK_OBJECT_TYPE_IMAGE:
++         vk->DestroyImage(device, ((struct vkr_image *)obj)->alias_tiled, NULL);
+          vk->DestroyImage(device, obj->handle.image, NULL);
+          break;
+       case VK_OBJECT_TYPE_EVENT:
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index c3d1022..5e7014d 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <dlfcn.h>
+ #include <inttypes.h>
+ 
+ #include "vkr_device_memory.h"
+@@ -289,6 +290,28 @@ vkr_device_memory_guest_import(struct vkr_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++/* The one physical extent behind a VkDeviceMemory, asked of the PS5's RADV as Zink's scanout export asks it (Mesa 0029, 0194). */
++static int (*vkr_memory_direct)(VkDeviceMemory memory, uint64_t *physical, uint64_t *size);
++static void
++vkr_memory_direct_resolve(void)
++{
++   vkr_memory_direct = (int (*)(VkDeviceMemory, uint64_t *, uint64_t *))dlsym(RTLD_DEFAULT, "ps5wl_radv_memory_direct");
++}
++
++/* The guest's driver names the image of a shared allocation (vkr reports such images as dedicated only).  The note is there before the
++ * guest can share the pages: it waits for this image's layout first. */
++static void
++vkr_device_memory_note_tiled(const struct vkr_device_memory *mem, const struct vkr_image *image)
++{
++   static once_flag once = ONCE_FLAG_INIT;
++   struct gpud_guest_image note = { .width = image->width, .height = image->height };
++   call_once(&once, vkr_memory_direct_resolve);
++   if (vkr_memory_direct &&
++       vkr_memory_direct(mem->base.handle.device_memory, &note.physical, &note.extent))
++      note.physical = note.extent = 0;
++   gpud_guest_map_set_image(mem->guest, &note);
++}
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -337,6 +360,19 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       }
+    }
+ 
++   const VkMemoryDedicatedAllocateInfo *dedicated =
++      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++   struct vkr_image *dedicated_image =
++      dedicated && dedicated->image ? vkr_image_from_handle(dedicated->image) : NULL;
++   struct gpud_guest_image tiles;
++   if (guest && gpud_guest_map_image(guest, &tiles)) {
++      /* another program's tiled image: it needs more than the rows the guest counts with */
++      alloc_info->allocationSize = gpud_guest_map_bytes(guest);
++      args->ret = dedicated_image ? vkr_image_take_tiles(dev, dedicated_image, guest) : VK_SUCCESS;
++      if (args->ret != VK_SUCCESS)
++         return;
++   }
++
+    VkExportMemoryAllocateInfo *export_info =
+       vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+ 
+@@ -462,8 +498,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    mem->device = dev;
+    mem->guest = guest;
+-   if (guest)
++   if (guest) {
+       gpud_guest_map_hold(guest);
++      if (dedicated_image && dedicated_image->tiled)
++         vkr_device_memory_note_tiled(mem, dedicated_image);
++   }
+    mem->might_export = might_export;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index 1e95f52..55115a3 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -6,12 +6,41 @@
+ #include "vkr_image.h"
+ 
+ #include "vkr_image_gen.h"
++#include "gpud_guest.h"
++#include "vkr_device_memory.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_linear.h"
+ 
++/* How a guest image with a DRM format modifier is made here; the create info points into it. */
++struct vkr_linear_image {
++   bool shareable, tiled;
++   const VkSubresourceLayout *layout;
++   VkExternalMemoryImageCreateInfo host;
++   struct vkr_wsi_image_create_info scanout;
++};
++
++/* `info`, a linear image, in the display's tiled layout: as Zink makes the screen buffers of OpenGL programs, so every alias of the pages has
++ * the same tiles.  Memory by host pointer (no compression, no address swizzle) and the scanout hint. */
++static void
++vkr_image_info_tiled(VkImageCreateInfo *info, struct vkr_linear_image *out)
++{
++   out->host = (VkExternalMemoryImageCreateInfo){
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = info->pNext,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++   };
++   out->scanout = (struct vkr_wsi_image_create_info){
++      .sType = VKR_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA, .pNext = &out->host, .scanout = true,
++   };
++   info->pNext = &out->scanout;
++   info->tiling = VK_IMAGE_TILING_OPTIMAL;
++   info->usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
++}
++
+ static VkResult
+-vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresourceLayout **layout)
++vkr_linear_image_info(VkImageCreateInfo *info, struct vkr_linear_image *out)
+ {
++   *out = (struct vkr_linear_image){0};
+    VkImageDrmFormatModifierListCreateInfoEXT *list = vkr_find_struct(
+       info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+    VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = vkr_find_struct(
+@@ -28,7 +57,7 @@ vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresou
+       if (explicit->drmFormatModifier != VKR_LINEAR_MODIFIER ||
+           explicit->drmFormatModifierPlaneCount != 1 || !explicit->pPlaneLayouts)
+          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+-      *layout = explicit->pPlaneLayouts;
++      out->layout = explicit->pPlaneLayouts;
+    } else {
+       bool linear = false;
+       for (uint32_t i = 0; i < list->drmFormatModifierCount; i++)
+@@ -40,7 +69,7 @@ vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresou
+       info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+    if (external && external->handleTypes && external->handleTypes != VKR_LINEAR_HANDLE)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-   *shareable = external && external->handleTypes;
++   out->shareable = external && external->handleTypes;
+    /* the guest shares it as a dma-buf of its own pages; the host driver binds those pages by host pointer: not external to it */
+    if (external)
+       vkr_linear_remove_struct((VkBaseInStructure *)info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+@@ -48,6 +77,27 @@ vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresou
+                             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT :
+                             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+    info->tiling = VK_IMAGE_TILING_LINEAR;
++   /* the compositor's texture is a second image over the same pages, and both see the same data only when both say so */
++   if (out->shareable)
++      info->flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++   out->tiled = vkr_linear_tiled(info->format, out->shareable, explicit != NULL);
++   if (out->tiled)
++      vkr_image_info_tiled(info, out);
++   return VK_SUCCESS;
++}
++
++VkResult
++vkr_image_take_tiles(struct vkr_device *dev, struct vkr_image *image, const struct gpud_guest_map *map)
++{
++   struct gpud_guest_image pages;
++   if (!image->alias_tiled || !map || !gpud_guest_map_image(map, &pages))
++      return VK_SUCCESS;
++   if (pages.width != image->width || pages.height != image->height)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   dev->proc_table.DestroyImage(dev->base.handle.device, image->base.handle.image, NULL);
++   image->base.handle.image = image->alias_tiled;
++   image->alias_tiled = VK_NULL_HANDLE;
++   image->tiled = true;
+    return VK_SUCCESS;
+ }
+ 
+@@ -112,29 +162,40 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+    }
+ 
+    VkImageCreateInfo info = *original;
+-   bool shareable = false;
+-   const VkSubresourceLayout *layout = NULL;
+-   args->ret = vkr_linear_image_info(&info, &shareable, &layout);
++   struct vkr_linear_image linear;
++   args->ret = vkr_linear_image_info(&info, &linear);
+    if (args->ret != VK_SUCCESS)
+       return;
+    args->pCreateInfo = &info;
+    struct vkr_image *image = vkr_image_create(ctx, args);
+    if (!image)
+       return;
+-   if (layout) {
++   if (linear.layout) {
+       const VkImageSubresource subresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+       VkSubresourceLayout native;
+       dev->proc_table.GetImageSubresourceLayout(args->device, image->base.handle.image,
+                                                 &subresource, &native);
+-      if (native.rowPitch != layout->rowPitch || native.offset != layout->offset) {
++      if (native.rowPitch != linear.layout->rowPitch || native.offset != linear.layout->offset) {
+          dev->proc_table.DestroyImage(args->device, image->base.handle.image, NULL);
+          free(image);
+          args->ret = VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+          return;
+       }
++      if (vkr_linear_tiled(info.format, linear.shareable, false)) {
++         vkr_image_info_tiled(&info, &linear);
++         args->ret = dev->proc_table.CreateImage(args->device, &info, NULL, &image->alias_tiled);
++         if (args->ret != VK_SUCCESS) {
++            dev->proc_table.DestroyImage(args->device, image->base.handle.image, NULL);
++            free(image);
++            return;
++         }
++      }
+    }
+    image->virtual_linear = true;
+-   image->shareable_linear = shareable;
++   image->shareable_linear = linear.shareable;
++   image->tiled = linear.tiled;
++   image->width = info.extent.width;
++   image->height = info.extent.height;
+    vkr_ps5_image_note_create(ctx, image, original);
+    vkr_device_add_object(ctx, dev, &image->base);
+ }
+@@ -148,6 +209,10 @@ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+ 
+    if (img && img->ps5_created)
+       vkr_ps5_image_destroyed(ctx->ctx_id, &img->ps5_key, img->ps5_required, img->ps5_sized);
++   if (img && img->alias_tiled) {
++      struct vkr_device *dev = vkr_device_from_handle(args->device);
++      dev->proc_table.DestroyImage(dev->base.handle.device, img->alias_tiled, NULL);
++   }
+    vkr_image_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -158,12 +223,14 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+-   const bool shareable = vkr_image_from_handle(args->image)->shareable_linear;
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+-   if (shareable)
++   if (image->shareable_linear)
+       args->pMemoryRequirements->memoryTypeBits &= dev->physical_device->linear_memory_types;
++   if (image->tiled)
++      args->pMemoryRequirements->size = vkr_tiled_bytes(args->pMemoryRequirements->size, image->width, image->height);
+    args->pMemoryRequirements->memoryTypeBits =
+       vkr_physical_device_guest_type_bits(dev->physical_device, args->pMemoryRequirements->memoryTypeBits);
+ }
+@@ -175,13 +242,16 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+-   const bool shareable = vkr_image_from_handle(args->pInfo->image)->shareable_linear;
++   const struct vkr_image *image = vkr_image_from_handle(args->pInfo->image);
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
+-   if (shareable)
++   if (image->shareable_linear)
+       args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
+          dev->physical_device->linear_memory_types;
++   if (image->tiled)
++      args->pMemoryRequirements->memoryRequirements.size =
++         vkr_tiled_bytes(args->pMemoryRequirements->memoryRequirements.size, image->width, image->height);
+    args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
+       dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+@@ -214,6 +284,15 @@ vkr_dispatch_vkGetImageSparseMemoryRequirements2(
+                                          args->pSparseMemoryRequirements);
+ }
+ 
++/* An importer that did not name the image at its allocation. */
++static VkResult
++vkr_image_bind_tiles(struct vkr_device *dev, VkImage image, VkDeviceMemory memory)
++{
++   struct vkr_image *img = vkr_image_from_handle(image);
++   const struct vkr_device_memory *mem = vkr_device_memory_from_handle(memory);
++   return img && mem ? vkr_image_take_tiles(dev, img, mem->guest) : VK_SUCCESS;
++}
++
+ static void
+ vkr_dispatch_vkBindImageMemory(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkBindImageMemory *args)
+@@ -221,6 +300,9 @@ vkr_dispatch_vkBindImageMemory(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   args->ret = vkr_image_bind_tiles(dev, args->image, args->memory);
++   if (args->ret != VK_SUCCESS)
++      return;
+    vkr_ps5_image_size(dispatch->data, dev, vkr_image_from_handle(args->image));
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+@@ -234,8 +316,12 @@ vkr_dispatch_vkBindImageMemory2(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+-   for (uint32_t i = 0; args->pBindInfos && i < args->bindInfoCount; i++)
++   for (uint32_t i = 0; args->pBindInfos && i < args->bindInfoCount; i++) {
++      args->ret = vkr_image_bind_tiles(dev, args->pBindInfos[i].image, args->pBindInfos[i].memory);
++      if (args->ret != VK_SUCCESS)
++         return;
+       vkr_ps5_image_size(dispatch->data, dev, vkr_image_from_handle(args->pBindInfos[i].image));
++   }
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+@@ -248,6 +334,11 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image->tiled) {
++      *args->pLayout = vkr_tiled_layout(image->width, image->height);
++      return;
++   }
+    VkImageSubresource subresource = *args->pSubresource;
+    if (vkr_image_from_handle(args->image)->virtual_linear &&
+        subresource.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
+@@ -264,6 +355,11 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const struct vkr_image *image = vkr_image_from_handle(args->image);
++   if (image->tiled) {
++      args->pLayout->subresourceLayout = vkr_tiled_layout(image->width, image->height);
++      return;
++   }
+    VkImageSubresource2 subresource = *args->pSubresource;
+    if (vkr_image_from_handle(args->image)->virtual_linear &&
+        subresource.imageSubresource.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
+@@ -289,20 +385,23 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+    }
+    VkImageCreateInfo create = *original->pCreateInfo;
+    VkImageSubresource2 subresource = *original->pSubresource;
+-   bool shareable = false;
+-   const VkSubresourceLayout *layout = NULL;
+-   if (vkr_linear_image_info(&create, &shareable, &layout) != VK_SUCCESS ||
++   struct vkr_linear_image linear;
++   if (vkr_linear_image_info(&create, &linear) != VK_SUCCESS ||
+        subresource.imageSubresource.aspectMask != VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT) {
+       args->pLayout->subresourceLayout = (VkSubresourceLayout){0};
+       return;
+    }
++   if (linear.tiled) {
++      args->pLayout->subresourceLayout = vkr_tiled_layout(create.extent.width, create.extent.height);
++      return;
++   }
+    subresource.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkDeviceImageSubresourceInfo info = *original;
+    info.pCreateInfo = &create;
+    info.pSubresource = &subresource;
+    vk->GetDeviceImageSubresourceLayout(args->device, &info, args->pLayout);
+-   if (layout && (layout->rowPitch != args->pLayout->subresourceLayout.rowPitch ||
+-                  layout->offset != args->pLayout->subresourceLayout.offset))
++   if (linear.layout && (linear.layout->rowPitch != args->pLayout->subresourceLayout.rowPitch ||
++                         linear.layout->offset != args->pLayout->subresourceLayout.offset))
+       args->pLayout->subresourceLayout = (VkSubresourceLayout){0};
+ }
+ 
+@@ -389,9 +488,8 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+       return;
+    }
+    VkImageCreateInfo create = *original->pCreateInfo;
+-   bool shareable = false;
+-   const VkSubresourceLayout *layout = NULL;
+-   if (vkr_linear_image_info(&create, &shareable, &layout) != VK_SUCCESS) {
++   struct vkr_linear_image linear;
++   if (vkr_linear_image_info(&create, &linear) != VK_SUCCESS) {
+       args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
+       return;
+    }
+@@ -400,9 +498,12 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    if (info.planeAspect == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
+       info.planeAspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    vk->GetDeviceImageMemoryRequirements(args->device, &info, args->pMemoryRequirements);
+-   if (shareable)
++   if (linear.shareable)
+       args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
+          dev->physical_device->linear_memory_types;
++   if (linear.tiled)
++      args->pMemoryRequirements->memoryRequirements.size = vkr_tiled_bytes(
++         args->pMemoryRequirements->memoryRequirements.size, create.extent.width, create.extent.height);
+    args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
+       dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 69c4ca2..7578952 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -8,10 +8,15 @@
+ 
+ #include "vkr_common.h"
+ 
++struct gpud_guest_map;
++
+ struct vkr_image {
+    struct vkr_object base;
+    bool virtual_linear;
+    bool shareable_linear;
++   bool tiled;   /* virtual_linear, but in the display's tiled layout (vkr_linear_tiled) */
++   uint32_t width, height;
++   VkImage alias_tiled;   /* not null: described by its layout, so it may be another program's tiled image (vkr_image_take_tiles) */
+    /* the desktop-memory audit (patch 0174): the guest's create info, the driver's required size, whether it has been counted */
+    struct vkr_ps5_image_key ps5_key;
+    uint64_t ps5_required;
+@@ -19,6 +24,11 @@ struct vkr_image {
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
++/* An image the guest describes as a dma-buf of LINEAR rows, about to be bound to the pages `map`: if they hold a tiled image, it is that image
++ * from here on (nothing has used it before its memory is known). */
++VkResult
++vkr_image_take_tiles(struct vkr_device *dev, struct vkr_image *image, const struct gpud_guest_map *map);
++
+ struct vkr_image_view {
+    struct vkr_object base;
+ };
+diff --git a/src/venus/vkr_linear.h b/src/venus/vkr_linear.h
+index 977dd49..963fda0 100644
+--- a/src/venus/vkr_linear.h
++++ b/src/venus/vkr_linear.h
+@@ -43,6 +43,53 @@ vkr_linear_flags(VkImageCreateFlags flags)
+                       VK_IMAGE_CREATE_EXTENDED_USAGE_BIT));
+ }
+ 
++/* The guest's virgl and Venus drivers can name one layout for a shared image, LINEAR.  VideoOut shows only its own tiled layout, and
++ * nothing in the guest reads a shared image but through this host.  So the shared images a window or the display can take are made in the
++ * display's layout and only called LINEAR, as the guest's shared OpenGL images are: the guest is told rows that fit the memory, and who
++ * uses the image here finds what it is with its pages (gpud_guest_map_image).  An explicit layout, a dma-buf the guest describes, is
++ * linear until its memory turns out to be such an image (vkr_image_take_tiles); every other format stays linear.  The answer depends on the image alone: the guest's driver caches an image's requirements. */
++static inline bool
++vkr_linear_tiled(VkFormat format, bool shareable, bool explicit)
++{
++#ifdef PS5WL_PS5
++   return shareable && !explicit &&
++          (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB ||
++           format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB);
++#else
++   (void)format;
++   (void)shareable;
++   (void)explicit;
++   return false;
++#endif
++}
++
++/* What the guest is told of a tiled image's layout: rows of 256-byte pitch, as the driver lays out a linear image. */
++static inline VkSubresourceLayout
++vkr_tiled_layout(uint32_t width, uint32_t height)
++{
++   const VkDeviceSize pitch = ((VkDeviceSize)width * 4 + 255) & ~(VkDeviceSize)255;
++   return (VkSubresourceLayout){ .size = pitch * height, .rowPitch = pitch };
++}
++
++/* A tiled image's memory holds the rows the guest is told, and is whole 2 MiB from there up: VideoOut takes such buffers, and the guest
++ * kernel knows one of the display's size by its bytes (virtgpu_contig.h, vgtt_screen_bytes) and gives it one piece. */
++static inline VkDeviceSize
++vkr_tiled_bytes(VkDeviceSize needed, uint32_t width, uint32_t height)
++{
++   const VkDeviceSize large = 2u << 20, rows = vkr_tiled_layout(width, height).size;
++   const VkDeviceSize bytes = needed > rows ? needed : rows;
++   return bytes >= large ? (bytes + large - 1) & ~(large - 1) : bytes;
++}
++
++/* Mesa's private hint (src/vulkan/util/vk_internal_exts.h): lay the image out for the display, without compression. */
++struct vkr_wsi_image_create_info {
++   VkStructureType sType;
++   const void *pNext;
++   bool scanout;
++   bool blit_src;
++};
++#define VKR_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA ((VkStructureType)1000001002)
++
+ static inline void
+ vkr_linear_remove_struct(VkBaseInStructure *chain, VkStructureType type)
+ {
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 8223931..dfec2b5 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -16648,6 +16648,38 @@ vrend_venus_alias_refuse(struct vrend_context *ctx,
+    return error;
+ }
+ 
++/* Zink's export of a screen buffer (Mesa 0014): only an image in the display's layout has one. */
++struct vrend_scanout_export {
++   uint32_t words[23];
++   void *ticket;
++};
++
++/* The texture over a guest program's image that is in the display's tiled layout: Zink must have made the same image over the pages. */
++static const char *
++vrend_venus_tiled_proof(const struct vrend_resource *gr, const struct vkr_alias_format *format,
++                        const struct vrend_renderer_resource_set_type_args *args)
++{
++   typedef int (*query_fn)(EGLDisplay, EGLContext, struct mesa_glinterop_export_in *, struct mesa_glinterop_export_out *);
++   const query_fn query = (query_fn)dlsym(RTLD_DEFAULT, "MesaGLInteropEGLExportObject");
++   void (*const release)(void *) = (void (*)(void *))dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
++   struct vrend_scanout_export proof = {0};
++   struct mesa_glinterop_export_in in = {
++      .version = 2, .target = GL_TEXTURE_2D, .obj = gr->gl_id, .access = MESA_GLINTEROP_ACCESS_READ_ONLY,
++      .out_driver_data_size = sizeof(proof), .out_driver_data = &proof,
++   };
++   struct mesa_glinterop_export_out result = { .version = 2, .dmabuf_fd = -1 };
++   if (!query || !release || query(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &result) != MESA_GLINTEROP_SUCCESS ||
++       result.out_driver_data_written != sizeof(proof))
++      return "no answer from the GL driver about a tiled image";
++   if (!proof.ticket)
++      return "the GL driver did not make a screen buffer over the tiled image";
++   release(proof.ticket);
++   if (proof.words[5] != args->width || proof.words[6] != args->height || proof.words[11] != (uint32_t)format->vk ||
++       proof.words[14] != VK_IMAGE_TILING_OPTIMAL)
++      return "GL texture is not the tiled image";
++   return NULL;
++}
++
+ static int
+ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+                          const struct vrend_renderer_resource_set_type_args *args,
+@@ -16675,6 +16707,11 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+        size > res->map_size || size > res->map_size - offset)
+       return vrend_venus_alias_refuse(ctx, args, "invalid linear allocation", EINVAL);
+ 
++   struct gpud_guest_image image;
++   const bool tiled = gpud_guest_map_image(res->guest_cookie, &image);
++   if (tiled && (image.width != args->width || image.height != args->height))
++      return vrend_venus_alias_refuse(ctx, args, "not the size of the tiled image", EINVAL);
++
+    struct vrend_resource *gr = vrend_resource_create(create_args);
+    if (!gr)
+       return vrend_venus_alias_refuse(ctx, args, "resource allocation", ENOMEM);
+@@ -16697,10 +16734,13 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->target = GL_TEXTURE_2D;
+    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
+    glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
++   if (!tiled)
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
++   gpud_guest_scanout_scope(tiled);
+    gpud_guest_storage_begin(res->mapped, res->map_size);
+    glTexStorage2D(GL_TEXTURE_2D, 1, format->gl_internal, args->width, args->height);
+    const bool taken = gpud_guest_storage_end();
++   gpud_guest_scanout_scope(false);
+    if (format->alpha_one)
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+@@ -16722,11 +16762,13 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+       .out_driver_data_size = sizeof(proof), .out_driver_data = &proof,
+    };
+    struct mesa_glinterop_export_out result = { .version = 2, .dmabuf_fd = -1 };
+-   const int qret = query ? query(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &result) : -1;
++   const int qret = query && !tiled ? query(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &result) : -1;
+    if (result.dmabuf_fd >= 0)
+       close(result.dmabuf_fd);
+    bool swap_rb = false;
+-   if (qret != MESA_GLINTEROP_SUCCESS || result.out_driver_data_written != sizeof(proof) ||
++   if (tiled)
++      why = vrend_venus_tiled_proof(gr, format, args);
++   else if (qret != MESA_GLINTEROP_SUCCESS || result.out_driver_data_written != sizeof(proof) ||
+        proof.magic != VREND_VENUS_LINEAR_MAGIC)
+       why = "no layout answer from the GL driver";
+    else if (!vkr_alias_proof_format(format, proof.format, &swap_rb))
+@@ -16764,9 +16806,9 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+       static unsigned imported;
+       const unsigned seen = __atomic_fetch_add(&imported, 1, __ATOMIC_RELAXED);
+       if (seen < 16 || (seen & 255u) == 255u)
+-         virgl_info("vkr: venus linear alias imported: ctx %u format %u %ux%u stride %llu map %llu zink-format %u swap_rb %d (count %u)\n",
+-                    ctx->ctx_id, args->format, args->width, args->height, (unsigned long long)stride,
+-                    (unsigned long long)res->map_size, proof.format, (int)swap_rb, seen + 1);
++         virgl_info("vkr: venus %s alias imported: ctx %u format %u %ux%u stride %llu map %llu zink-format %u swap_rb %d (count %u)\n",
++                    tiled ? "tiled" : "linear", ctx->ctx_id, args->format, args->width, args->height, (unsigned long long)stride,
++                    (unsigned long long)res->map_size, tiled ? (unsigned)format->vk : proof.format, (int)swap_rb, seen + 1);
+    }
+    gr->is_imported = false; /* no EGL R/B swap: the exchange above is the only one. */
+    if (native)

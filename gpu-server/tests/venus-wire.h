@@ -54,6 +54,16 @@ uint32_t wire_buffer_types_reply(const void *reply, size_t size);
 /* vkAllocateMemory of `size` bytes, type `type`, imported from nowhere, as object `id`; vkFreeMemory of it */
 void wire_allocate(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t size, uint32_t type);
 void wire_free_memory(struct wire *w, const struct wire_ids *ids, uint64_t id);
+/* An image as Mesa's window system code makes one for a swapchain: VkFormat `format`, a DRM format modifier list of LINEAR alone, shared as a
+ * dma-buf, object `id`; then a dedicated allocation of `size` bytes on the guest pages of resource `res_id`, object `memory`, bound to it. */
+void wire_window_image(struct wire *w, const struct wire_ids *ids, uint64_t id, uint32_t format, uint32_t width, uint32_t height);
+void wire_window_memory(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t memory, uint32_t res_id, uint64_t size, uint32_t type);
+void wire_destroy_image(struct wire *w, const struct wire_ids *ids, uint64_t id);
+/* vkGetImageMemoryRequirements of the image named by ids->guest_buffer: its size; vkGetImageSubresourceLayout of its plane 0 */
+void wire_image_size_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+uint64_t wire_image_size_reply(const void *reply, size_t size);
+void wire_image_layout_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+uint64_t wire_image_layout_reply(const void *reply, size_t size, uint64_t *offset, uint64_t *bytes);   /* the row pitch */
 /* destroy the objects of wire_objects, then the device and the instance */
 void wire_teardown(struct wire *w, const struct wire_ids *ids);
 

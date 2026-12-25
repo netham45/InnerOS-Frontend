@@ -269,6 +269,8 @@ struct gpud_guest_map {
     struct gpud_guest_run *claimed;  /* the runs handed over (claims_add), in address order, released when the pages are unmapped; NULL: a window */
     uint32_t nclaimed;
     bool gl;              /* counted in gl_bytes */
+    struct gpud_guest_image image;
+    atomic_bool has_image;           /* image is set and does not change any more */
     atomic_uint holds;
     atomic_uint refs;     /* the holds together count once, plus one per observer */
     atomic_int state;
@@ -531,6 +533,22 @@ enum gpud_guest_map_state gpud_guest_map_state(const struct gpud_guest_map *map)
 void gpud_guest_map_unobserve(struct gpud_guest_map *map)
 {
     map_put(map);
+}
+
+void gpud_guest_map_set_image(struct gpud_guest_map *map, const struct gpud_guest_image *image)
+{
+    if (map->parent) map = map->parent;
+    if (atomic_load_explicit(&map->has_image, memory_order_relaxed)) return;
+    map->image = *image;
+    atomic_store_explicit(&map->has_image, true, memory_order_release);
+}
+
+bool gpud_guest_map_image(const struct gpud_guest_map *map, struct gpud_guest_image *image)
+{
+    if (map->parent) map = map->parent;
+    if (!atomic_load_explicit(&map->has_image, memory_order_acquire)) return false;
+    *image = map->image;
+    return true;
 }
 
 uint64_t gpud_guest_mapped_bytes(void)
@@ -900,6 +918,21 @@ bool gpud_guest_limits(uint64_t *heap, uint64_t *vram)
 /* ---- the Zink hand-over ---- */
 static _Thread_local struct { void *va; uint64_t bytes; bool armed, taken; } storage;
 static _Thread_local struct { uint64_t bytes, alignment; bool armed, hit; } probe;
+
+#ifdef PS5WL_PS5
+static _Thread_local bool scanout_scope;
+
+void gpud_guest_scanout_scope(bool enter)
+{
+    scanout_scope = enter;
+}
+
+/* Exported from the executable (dynamic symbol): Mesa's Zink resolves it. */
+EXPORT int ps5wl_scanout_wanted(void)
+{
+    return scanout_scope;
+}
+#endif
 
 void gpud_guest_storage_begin(void *va, uint64_t bytes)
 {

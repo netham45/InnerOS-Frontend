@@ -8,6 +8,8 @@
 #include "gpud_guest.h"
 #include "ps5wl_gpud.h"
 #include "vkr_context.h"
+#include "vkr_linear.h"
+#include "vkr_physical_device.h"
 
 #include <assert.h>
 #include <malloc.h>
@@ -98,8 +100,59 @@ static int test_room(void *opaque, uint64_t bytes)
     return 1;
 }
 
+/* RADV's answer to which one extent lies behind a VkDeviceMemory; vkr finds it by name. */
+static bool one_extent;
+__attribute__((visibility("default"))) int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size)
+{
+    assert(memory);
+    if (!one_extent) return -1;
+    *physical = UINT64_C(0x120000000);
+    *size = 8 * MIB;
+    return 0;
+}
+
+/* A program's window image: in the display's layout and noted with its pages when the display could show its format, linear otherwise. */
+static void window_image(struct vkr_context *ctx, struct wire *w, const struct wire_ids *ids, uint32_t format, bool tiled, bool one)
+{
+    const uint32_t width = 1920, height = 1080, res = 0x80000003u;
+    const uint64_t pitch = width * 4;
+    wire_window_image(w, ids, ids->guest_buffer, format, width, height);
+    assert(submit(ctx, w) && vkr_context_get_object(ctx, ids->guest_buffer));
+    query(ctx, w, ids, wire_image_size_query);
+    const uint64_t size = wire_image_size_reply(reply, sizeof(reply));
+    assert(size >= pitch * height && (!tiled || size == 8 * MIB));      /* what the guest kernel knows a screen buffer by */
+    uint64_t offset, bytes;
+    query(ctx, w, ids, wire_image_layout_query);
+    assert(wire_image_layout_reply(reply, sizeof(reply), &offset, &bytes) == pitch && offset == 0 && bytes >= pitch * height && bytes <= size);
+
+    const struct gpud_guest_run run = {128 * MIB, 8 * MIB};
+    struct gpud_guest_map *map, *view;
+    assert(gpud_guest_map_create(&run, 1, true, &map) == 0 && gpud_guest_map_child(map, &view) == 0);
+    assert(vkr_context_create_guest_resource(ctx, res, run.length, map));
+    struct gpud_guest_image note;
+    assert(!gpud_guest_map_image(view, &note));
+    one_extent = one;
+    wire_window_memory(w, ids, ids->guest_buffer, ids->guest_memory, res, size, 1);
+    assert(submit(ctx, w) && vkr_context_get_object(ctx, ids->guest_memory));
+    assert(gpud_guest_map_image(view, &note) == tiled);                 /* the importer's view of the pages tells it */
+    if (tiled) {
+        assert(note.width == width && note.height == height);
+        assert(note.extent == (one ? 8 * MIB : 0) && note.physical == (one ? UINT64_C(0x120000000) : 0));
+    }
+    wire_destroy_image(w, ids, ids->guest_buffer);
+    wire_free_memory(w, ids, ids->guest_memory);
+    assert(submit(ctx, w));
+    vkr_context_destroy_resource(ctx, res);
+    assert(gpud_guest_map_drop(view) == 0 && gpud_guest_map_drop(map) == 0);
+}
+
 int main(void)
 {
+    /* the bytes of a window image: what the driver needs, never less than the rows the guest is told, whole 2 MiB from there up */
+    assert(vkr_tiled_bytes(33423360, 3840, 2160) == 32 * MIB && vkr_tiled_bytes(8847360, 1920, 1080) == 10 * MIB);
+    assert(vkr_tiled_bytes(65536, 64, 64) == 65536 && vkr_tiled_bytes(1572864, 700, 500) == 1572864);
+    assert(vkr_tiled_layout(641, 483).rowPitch == 2816 && vkr_tiled_bytes(1000, 641, 483) == 2816 * 483);
+    assert(!vkr_linear_tiled(VK_FORMAT_B8G8R8A8_UNORM, true, true) && !vkr_linear_tiled(VK_FORMAT_B8G8R8A8_UNORM, false, false));
     char path[] = "venus-guest-memXXXXXX";
     guest_fd = mkstemp(path);
     assert(guest_fd >= 0 && !ftruncate(guest_fd, (off_t)(512 * MIB)));
@@ -217,6 +270,17 @@ int main(void)
     assert(heaps[0].usage == 0);
     assert(gpud_guest_mapped_bytes() == 4 * GPUD_GUEST_CHUNK);
     gpud_guest_map_unobserve(map);
+
+    const struct vkr_physical_device *phys = (const void *)vkr_context_get_object(ctx, ids.phys);
+    if (phys->linear_memory_types) {
+        window_image(ctx, &w, &ids, VK_FORMAT_B8G8R8A8_UNORM, true, true);
+        window_image(ctx, &w, &ids, VK_FORMAT_B8G8R8A8_SRGB, true, false);
+        window_image(ctx, &w, &ids, VK_FORMAT_R8G8B8A8_UNORM, true, true);
+        window_image(ctx, &w, &ids, VK_FORMAT_A2R10G10B10_UNORM_PACK32, false, true);
+        puts("venus-guest-memory: window images are in the display's layout and say so");
+    } else {
+        puts("venus-guest-memory: window images SKIPPED: the driver exports dma-bufs itself (PS5WL_NO_EXTERNAL_FD=true hides that)");
+    }
 
     wire_teardown(&w, &ids);
     assert(submit(ctx, &w));

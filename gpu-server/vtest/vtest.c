@@ -1048,12 +1048,6 @@ static bool scanout_worker_started, scanout_worker_stop, scanout_worker_done;
 static pthread_t scanout_worker;
 #ifdef PS5WL_PS5
 static void (*scanout_mesa_release)(void *);
-static _Thread_local bool scanout_wanted_flag;
-/* Exported from the executable (dynamic symbol): Mesa's Zink resolves it. */
-int ps5wl_scanout_wanted(void)
-{
-    return scanout_wanted_flag;
-}
 #endif
 
 static void scanout_schedule_locked(struct ps5wl_scanout_export *image)
@@ -1498,6 +1492,16 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     const uint64_t last = first + (uint64_t)(view_h - 1) * stride + (uint64_t)view_w * 4;
     struct stat st;
     const bool guest = backing.guest != NULL;   /* guest pages: already mapped by gpud, held for us */
+    /* The image is in the display's tiled layout and stride and offset are what the guest was told (vkr_linear_tiled): only all of it can
+     * be shown. The guest kernel takes no part of a blob on the display (virtio_gpu_plane_atomic_check). */
+    struct gpud_guest_image image_note;
+    const bool tiled = guest && gpud_guest_map_image(backing.guest, &image_note);
+    if (tiled && (image_note.width != width || image_note.height != height || offset || view_w != width || view_h != height)) {
+        ps5log("gpud blob scanout id=%u refused: %ux%u+%u+%u of %ux%u asked of a tiled %ux%u image", id, view_w, view_h, x, y, width, height,
+               image_note.width, image_note.height);
+        gpud_guest_map_drop(backing.guest);
+        return EINVAL;
+    }
     if (backing.bytes > SIZE_MAX - (GPUD_GUEST_PAGE - 1) ||
         last > backing.bytes || first > UINT32_MAX ||
         (!guest && (fstat(backing.fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < backing.bytes))) {
@@ -1510,7 +1514,7 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
         if (it->owner == c && it->blob && it->resource_id == id &&
             it->resource_serial == backing.serial && it->core_ref &&
             it->desc[5] == view_w && it->desc[6] == view_h &&
-            it->desc[18] == stride && it->desc[19] == first &&
+            (tiled || (it->desc[18] == stride && it->desc[19] == first)) &&
             it->desc[11] == VK_FORMAT_B8G8R8A8_UNORM) {
             out[0] = 0; out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
             out[2] = (uint32_t)it->handle; out[3] = (uint32_t)(it->handle >> 32);
@@ -1574,6 +1578,19 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     d[15] = UINT32_MAX; d[16] = 0x00ffffffu; /* DRM_FORMAT_MOD_INVALID */
     d[17] = 1; d[18] = stride; d[19] = (uint32_t)first;
     d[22] = 4; /* gpud-owned Venus blob host-memory window */
+    if (tiled) {   /* as Zink exports a screen buffer (Mesa 0014, 0205): one extent the compositor may give to VideoOut, or the mapping */
+        const bool one = image_note.extent != 0;
+        if (one) {
+            d[0] = (uint32_t)image_note.physical; d[1] = (uint32_t)(image_note.physical >> 32);
+            d[2] = (uint32_t)image_note.extent; d[3] = (uint32_t)(image_note.extent >> 32);
+        }
+        d[4] = 65536;
+        d[12] = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        d[13] = VK_IMAGE_CREATE_ALIAS_BIT;
+        d[14] = VK_IMAGE_TILING_OPTIMAL;
+        d[18] = d[19] = 0;
+        d[22] = one ? 1 : PS5WL_SCANOUT_STORAGE_WINDOW;
+    }
     image->owner = c; image->owner_ctx = c->ctx;
     image->resource_id = id; image->resource_serial = backing.serial;
     image->blob = true; image->blob_va = map; image->blob_bytes = bytes;
@@ -5563,8 +5580,9 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p, struct 
 #ifdef PS5WL_PS5
     /* Finalize scanout images in the same helper context and scanout
      * hint scope where Zink created the texture, before publication. */
-    scanout_wanted_flag = virgl_scanout_candidate(&args);
-    if (scanout_wanted_flag)
+    const bool scanout = virgl_scanout_candidate(&args);
+    gpud_guest_scanout_scope(scanout);
+    if (scanout)
         prepare = virgl_scanout_prepare;
 #endif
 #if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
@@ -5578,7 +5596,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p, struct 
     rc = virgl_renderer_prepare_resource(&args, storage ? virgl_arm_storage : NULL, storage, prepare, &pipe);
     const bool storage_taken = storage && gpud_guest_storage_end();
 #ifdef PS5WL_PS5
-    scanout_wanted_flag = false;
+    gpud_guest_scanout_scope(false);
 #endif
     virgl_begin();
     if (!rc)
@@ -5656,12 +5674,12 @@ static uint32_t virgl_size_3d(const uint32_t *p, uint32_t out[3])
     struct pipe_resource *pipe;
 #ifdef PS5WL_PS5
     /* the same scanout hint as the real creation (virgl_create_global): it changes the usage and the layout the driver asks for */
-    scanout_wanted_flag = virgl_scanout_candidate(&args);
+    gpud_guest_scanout_scope(virgl_scanout_candidate(&args));
 #endif
     bool armed = false;
     int rc = virgl_renderer_prepare_resource(&args, virgl_arm_probe, &armed, NULL, &pipe);
 #ifdef PS5WL_PS5
-    scanout_wanted_flag = false;
+    gpud_guest_scanout_scope(false);
 #endif
     if (!armed) return rc < 0 ? (uint32_t)-rc : (uint32_t)rc;   /* no GL context: the shape was never asked, there is no answer to keep */
     uint64_t bytes, alignment;

@@ -279,6 +279,79 @@ uint32_t wire_buffer_types_reply(const void *reply, size_t size)
     return dec.fatal ? 0 : reqs.memoryTypeBits;
 }
 
+void wire_window_image(struct wire *w, const struct wire_ids *ids, uint64_t id, uint32_t format, uint32_t width, uint32_t height)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const uint64_t linear = 0;
+    const VkExternalMemoryImageCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    const VkImageDrmFormatModifierListCreateInfoEXT list = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .pNext = &external,
+                                                             .drmFormatModifierCount = 1, .pDrmFormatModifiers = &linear };
+    const VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+                                     .imageType = VK_IMAGE_TYPE_2D, .format = (VkFormat)format, .extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkImage image = (VkImage)H(id);
+    vn_encode_vkCreateImage(&enc, 0, (VkDevice)H(ids->device), &info, NULL, &image);
+    end(w, &enc);
+}
+
+void wire_window_memory(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t memory, uint32_t res_id, uint64_t size, uint32_t type)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkMemoryDedicatedAllocateInfo dedicated = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = (VkImage)H(id) };
+    const VkImportMemoryResourceInfoMESA import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA, .pNext = &dedicated, .resourceId = res_id };
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = size, .memoryTypeIndex = type };
+    VkDeviceMemory object = (VkDeviceMemory)H(memory);
+    vn_encode_vkAllocateMemory(&enc, 0, (VkDevice)H(ids->device), &mai, NULL, &object);
+    vn_encode_vkBindImageMemory(&enc, 0, (VkDevice)H(ids->device), (VkImage)H(id), object, 0);
+    end(w, &enc);
+}
+
+void wire_destroy_image(struct wire *w, const struct wire_ids *ids, uint64_t id)
+{
+    struct vn_cs_encoder enc = begin(w);
+    vn_encode_vkDestroyImage(&enc, 0, (VkDevice)H(ids->device), (VkImage)H(id), NULL);
+    end(w, &enc);
+}
+
+void wire_image_size_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size)
+{
+    struct vn_cs_encoder enc = begin(w);
+    reply_to(&enc, res_id, size);
+    VkMemoryRequirements reqs = { 0 };
+    vn_encode_vkGetImageMemoryRequirements(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkDevice)H(ids->device), (VkImage)H(ids->guest_buffer), &reqs);
+    end(w, &enc);
+}
+
+uint64_t wire_image_size_reply(const void *reply, size_t size)
+{
+    struct vn_cs_decoder dec = { .cur = reply, .end = (const uint8_t *)reply + size };
+    VkMemoryRequirements reqs = { 0 };
+    vn_decode_vkGetImageMemoryRequirements_reply(&dec, VK_NULL_HANDLE, VK_NULL_HANDLE, &reqs);
+    return dec.fatal ? 0 : reqs.size;
+}
+
+void wire_image_layout_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size)
+{
+    struct vn_cs_encoder enc = begin(w);
+    reply_to(&enc, res_id, size);
+    const VkImageSubresource plane = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
+    VkSubresourceLayout layout = { 0 };
+    vn_encode_vkGetImageSubresourceLayout(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkDevice)H(ids->device), (VkImage)H(ids->guest_buffer), &plane, &layout);
+    end(w, &enc);
+}
+
+uint64_t wire_image_layout_reply(const void *reply, size_t size, uint64_t *offset, uint64_t *bytes)
+{
+    struct vn_cs_decoder dec = { .cur = reply, .end = (const uint8_t *)reply + size };
+    VkSubresourceLayout layout = { 0 };
+    vn_decode_vkGetImageSubresourceLayout_reply(&dec, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, &layout);
+    *offset = layout.offset;
+    *bytes = layout.size;
+    return dec.fatal ? 0 : layout.rowPitch;
+}
+
 void wire_allocate(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t size, uint32_t type)
 {
     struct vn_cs_encoder enc = begin(w);
