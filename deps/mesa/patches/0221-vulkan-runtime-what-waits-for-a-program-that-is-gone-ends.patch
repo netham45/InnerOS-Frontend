@@ -6,6 +6,7 @@ that can run run, in order. Once every queue's first submission waits, no signal
 queued are dropped (they would read what the program never wrote), its semaphores and fences are signalled.
 
 A submit thread (lavapipe, a sparse queue) looks every 10 ms whether its wait was ended.
+A wait for a time point that is only a look (a deadline of 0) no longer reaches pthread_cond_timedwait: FreeBSD 14 sleeps there for ever.
 
 --- a/src/vulkan/runtime/vk_device.c
 +++ b/src/vulkan/runtime/vk_device.c
@@ -186,3 +187,14 @@ A submit thread (lavapipe, a sparse queue) looks every 10 ms whether its wait wa
     state->highest_pending = point->value;
  
     /* Adding to the pending list implicitly takes a reference but also this
+@@ -514,6 +521,10 @@
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++      /* A look only.  FreeBSD 14 takes an absolute time of 0 as no timeout. */
++      if (abs_timeout_ns == 0)
++         return VK_TIMEOUT;
++
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
+       if (ret == thrd_timedout)
