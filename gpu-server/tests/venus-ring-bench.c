@@ -10,6 +10,7 @@
  * usage: venus-ring-bench [seconds] [work_ns] [consumer_cpu] [producer_cpu] [sync_every]
  *   PIN=3000 pins 3000 directory entries with long-lived objects.
  *   RESN=3000 updates name 3000 resources at random (default: 8), COLD=1 flushes their table lines from every cache before each update (the console's per-lookup miss).
+ *   WIDE=1 makes every update one of seven writes (three buffers, four combined image samplers), the size a game's heavy scene sends.
  *   PS5WL_VENUS_LAZY_HEAD=0 switches lazy head publication off (vkr 0167, the default is on), PS5WL_VENUS_RING_INPLACE=1 decoding in place on (vkr 0168, off).  NATIVE=1 spins the fake driver calls (1800/70/60 ns).
  * Prints one line "RESULT key=value ..."; the ring's own "gpud venus ring" line (batches, busy time) goes to stderr when the ring stops. */
 #define _GNU_SOURCE
@@ -91,8 +92,8 @@ struct guest {
     /* RESN > 8: the updates name RESN resources at random (the default is the 8 that every update named before), and with COLD=1 the producer flushes the object table's lines
      * of every ID an update names from all caches just before submitting it, so the ring finds each one in memory, as it does on the console (a lookup there costs ~110 ns). */
     unsigned resn;
-    bool cold;
-    const struct vkr_object_table *table;
+    bool cold, wide;
+    const struct vkr_object_table *table, *sets;
 };
 
 static void flush_id(const struct vkr_object_table *t, uint64_t id)
@@ -173,12 +174,12 @@ static void *guest_thread(void *arg)
                 guest_submit(g, scratch, n);
             }
             for (unsigned u = 0; u < UPD_PER_POOL; u++) {
-                const unsigned kind = u % 5 == 4 ? 2 : (u % 5 == 3 ? 1 : 0);
+                const unsigned kind = g->wide ? 3 : u % 5 == 4 ? 2 : (u % 5 == 3 ? 1 : 0);
                 const unsigned res = g->resn > 8 ? (unsigned)(rnd_next(&rng) % (g->resn - 4)) : (u % 2 ? 0 : 4);
                 if (g->cold) {
-                    flush_id(g->table, ids[u % SETS_PER_POOL]);
-                    flush_id(g->table, ENC_BUFFER + res);
+                    flush_id(g->sets, ids[u % SETS_PER_POOL]);
                     for (unsigned i = 0; i < 4; i++) {
+                        flush_id(g->table, ENC_BUFFER + res + i);
                         flush_id(g->table, ENC_SAMPLER + res + i);
                         flush_id(g->table, ENC_VIEW + res + i);
                     }
@@ -230,9 +231,7 @@ int main(int argc, char **argv)
     assert(cnd_init(&c->wait_ring.cond) == thrd_success);
     list_inithead(&c->rings);
     assert(vkr_object_table_init(&c->object_table));
-#ifdef VKR_HAS_SET_TABLE
     assert(vkr_object_table_init(&c->set_table));
-#endif
     c->resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
     assert(c->resource_table);
     assert(vkr_cs_decoder_init(&c->decoder, c) == thrd_success);
@@ -292,7 +291,7 @@ int main(int argc, char **argv)
     assert(ring->started);
     struct guest g = { .head = (atomic_uint *)(mem + HEAD_OFF), .tail = (atomic_uint *)(mem + TAIL_OFF), .buffer = mem + BUFFER_OFF,
                        .work_ns = work_ns, .sync_every = sync_every, .cpu = producer_cpu, .seconds = seconds,
-                       .resn = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) : 0, .cold = getenv("COLD") != NULL, .table = &c->object_table };
+                       .resn = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) : 0, .cold = getenv("COLD") != NULL, .wide = getenv("WIDE") != NULL, .table = &c->object_table, .sets = &c->set_table };
     g.sync_ticks = calloc(1u << 20, sizeof(uint64_t));
     pthread_t t;
     struct timespec w0, w1;

@@ -1,0 +1,385 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: descriptor updates are read, looked up and handed over in one pass
+
+Descriptor updates are 58 % of the samples of Shadow of the Tomb Raider's main ring thread in its heavy scenes (pf286, 1,043 samples over 70 s; 8,000 updates a frame), and the driver's own work is a fifth of their cost.  The rest was ours: the generated decoder reads every field with its own bounds check, allocates each array, and stops at one cold table line after another; a pass in front of it read the IDs a second time to hide those misses, and a pass behind it asked for the first line of every driver object, which the driver does not read.
+
+vkr_cs_decoder_read_update takes the usual command (images, buffers, texel buffers; no pNext, no copies) with one bounds check per write, asks for the table slots while it reads, resolves them together, looks the set up once, and asks for the lines RADV copies the descriptors from.  Anything else, and anything wrong, goes to the generated decoder from the first byte.
+
+Ring busy time per command on kvmhost (Ryzen 7 5700G, tests/venus-ring-bench.c, three fifths of the commands updates of seven writes, medians of 7, both builds interleaved on a loaded machine): 584 -> 238 ns, with every table line flushed before use 872 -> 582 ns.
+
+---
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+index 7932286..cfd6c69 100644
+--- a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+@@ -9,6 +9,7 @@
+ #define VN_PROTOCOL_RENDERER_DESCRIPTOR_SET_H
+ 
+ #include "vn_protocol_renderer_structs.h"
++#include "vkr_descriptor_update.h"
+ 
+ #pragma GCC diagnostic push
+ #if !defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 12
+@@ -472,9 +473,9 @@ static inline void vn_dispatch_vkUpdateDescriptorSets(struct vn_dispatch_context
+ 
+     struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
+     args.descriptor_handles_native = dec->native_descriptor_payloads;
+-    vkr_cs_decoder_prefetch_update(dec);
+     vn_cs_decoder_lock_objects(ctx->decoder);
+-    vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
++    if (!args.descriptor_handles_native || !vkr_cs_decoder_read_update(dec, &args))
++        vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
+     dec->native_descriptors = false;
+     vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.device) {
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index d69669e..eccf6ee 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -121,7 +121,6 @@ struct vkr_context {
+     * everything else is in object_table. */
+    struct vkr_object_table object_table;
+    struct vkr_object_table set_table;
+-#define VKR_HAS_SET_TABLE 1
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 537071c..b37b5ed 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -419,82 +419,6 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+    return (struct vkr_object *)(uintptr_t)vkr_cs_decoder_lookup(dec, id, type, false);
+ }
+ 
+-/* The IDs a vkUpdateDescriptorSets names, read ahead of its decode and asked for from the object table all at once.  A descriptor write is a stream of lookups (the set, then each
+- * buffer, view and sampler), and each one stalls the decode on its own cold lines; the pass reads the IDs out of the stream the way the generated decoder lays them out (device,
+- * count, array, then per write: type, pNext, set, binding, element, count, descriptor type, and the image / buffer / texel-buffer arrays) and issues every directory load before any
+- * slot prefetch, so the misses overlap.  Read-only on the stream, bounded, and it stops at anything it does not recognise (a pNext chain, an odd count): the decode that follows
+- * is unchanged, only its lookups find their lines closer. */
+-static inline void
+-vkr_cs_decoder_prefetch_update(const struct vkr_cs_decoder *dec)
+-{
+-   const uint8_t *p = dec->cur, *const end = dec->end;
+-   uint64_t ids[VKR_OT_PREFETCH_MAX], sets[VKR_OT_PREFETCH_MAX / 4];
+-   unsigned n = 0, nsets = 0;
+-   uint32_t u32;
+-   uint64_t u64;
+-
+-   if (!p || end - p < 8 + 4 + 8)
+-      return;
+-   p += 8; /* device */
+-   memcpy(&u32, p, 4);
+-   p += 4;
+-   const uint32_t writes = u32;
+-   memcpy(&u64, p, 8);
+-   p += 8;
+-   if (!u64 || u64 != writes)
+-      return;
+-   for (uint32_t w = 0; w < writes && w < 16; w++) {
+-      if (end - p < 4 + 8 + 8 + 16 + 8)
+-         break;
+-      p += 4; /* sType */
+-      memcpy(&u64, p, 8);
+-      p += 8;
+-      if (u64)
+-         break; /* a pNext chain */
+-      memcpy(&u64, p, 8);
+-      p += 8;
+-      if (nsets < VKR_OT_PREFETCH_MAX / 4)
+-         sets[nsets++] = u64; /* dstSet: its own table */
+-      p += 8; /* binding, array element */
+-      memcpy(&u32, p, 4);
+-      p += 8; /* descriptorCount, descriptorType */
+-      const uint32_t count = u32;
+-      if (count > 32)
+-         break;
+-      memcpy(&u64, p, 8);
+-      p += 8;
+-      if (u64) { /* pImageInfo: sampler, view, layout */
+-         if (u64 != count || (size_t)(end - p) < (size_t)count * 20 + 8)
+-            break;
+-         for (uint32_t i = 0; i < count && n + 2 <= VKR_OT_PREFETCH_MAX; i++, p += 20) {
+-            memcpy(&ids[n], p, 8);
+-            memcpy(&ids[n + 1], p + 8, 8);
+-            n += 2;
+-         }
+-      }
+-      memcpy(&u64, p, 8);
+-      p += 8;
+-      if (u64) { /* pBufferInfo: buffer, offset, range */
+-         if (u64 != count || (size_t)(end - p) < (size_t)count * 24 + 8)
+-            break;
+-         for (uint32_t i = 0; i < count && n < VKR_OT_PREFETCH_MAX; i++, p += 24)
+-            memcpy(&ids[n++], p, 8);
+-      }
+-      memcpy(&u64, p, 8);
+-      p += 8;
+-      if (u64) { /* pTexelBufferView */
+-         if (u64 != count || (size_t)(end - p) < (size_t)count * 8)
+-            break;
+-         for (uint32_t i = 0; i < count && n < VKR_OT_PREFETCH_MAX; i++, p += 8)
+-            memcpy(&ids[n++], p, 8);
+-      }
+-   }
+-   if (n)
+-      vkr_object_table_prefetch_batch(dec->object_table, ids, n);
+-   if (nsets)
+-      vkr_object_table_prefetch_batch(dec->set_table, sets, nsets);
+-}
+-
+ static inline void
+ vkr_cs_decoder_reset_temp_pool(struct vkr_cs_decoder *dec)
+ {
+diff --git a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+index e0f826c..cfcf341 100644
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -653,20 +653,6 @@ vkr_dispatch_vkUpdateDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+       args->device = dev->base.handle.device;
+    else
+       vn_replace_vkUpdateDescriptorSets_args_handle(args);
+-   /* Every object the driver reads or writes for these descriptors (the set, its buffers, views and samplers) is asked for at once. */
+-   for (uint32_t i = 0; i < args->descriptorWriteCount; i++) {
+-      const VkWriteDescriptorSet *w = &args->pDescriptorWrites[i];
+-      __builtin_prefetch((const void *)w->dstSet, 1, 3);
+-      __builtin_prefetch((const char *)w->dstSet + 64, 1, 3);
+-      for (uint32_t j = 0; j < w->descriptorCount && j < 8; j++) {
+-         if (w->pBufferInfo)
+-            __builtin_prefetch((const void *)w->pBufferInfo[j].buffer, 0, 3);
+-         if (w->pImageInfo) {
+-            __builtin_prefetch((const void *)w->pImageInfo[j].imageView, 0, 3);
+-            __builtin_prefetch((const void *)w->pImageInfo[j].sampler, 0, 3);
+-         }
+-      }
+-   }
+    const struct venus_cost_stamp phase = venus_cost_begin(m);
+    vk->UpdateDescriptorSets(args->device, args->descriptorWriteCount,
+                             args->pDescriptorWrites, args->descriptorCopyCount,
+diff --git a/src/venus/vkr_descriptor_update.h b/src/venus/vkr_descriptor_update.h
+new file mode 100644
+index 0000000..2025c38
+--- /dev/null
++++ b/src/venus/vkr_descriptor_update.h
+@@ -0,0 +1,194 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_DESCRIPTOR_UPDATE_H
++#define VKR_DESCRIPTOR_UPDATE_H
++
++#include "vkr_cs.h"
++#include "venus-protocol/vn_protocol_renderer_defines.h"
++
++/* A vkUpdateDescriptorSets command read and resolved in one go.  Descriptor writes are most of what a game's main ring carries (8,000 a frame in a heavy scene), and the generated
++ * decoder takes them field by field: a bounds check and a memcpy per field, an allocation per array, and one lookup at a time that stalls on its own cold line.
++ * This reads the usual command (writes of images, buffers and texel buffers, no pNext chain, no copies) with one bounds check per write, asks the object tables for every ID while it
++ * reads, and then resolves them all to native handles, each of which has the lines the driver copies from asked for at once.
++ *
++ * False: nothing was consumed and nothing reported; the generated decoder takes the command from the start.  That is the case for anything unusual, and for anything wrong (short
++ * stream, unknown ID, wrong object type), so an error is found and reported in one place only.  The caller holds the objects lock. */
++#define VKR_UPDATE_MAX_WRITES 32u
++#define VKR_UPDATE_MAX_DESCRIPTORS 64u
++
++/* Where RADV keeps the words a descriptor write reads, from the start of the object a handle points to (radv_descriptor_set_header::layout and mapped_ptr, vk_buffer::size and
++ * device_address, radv_sampler::state, radv_image_view::descriptor and storage_descriptor, radv_buffer_view::state).  Hints only: with another driver they miss, nothing more. */
++enum {
++   VKR_RADV_SET_LAYOUT = 64, VKR_RADV_SET_PTR = 96,
++   VKR_RADV_BUFFER = 72,
++   VKR_RADV_SAMPLER = 120,
++   VKR_RADV_VIEW_SAMPLED = 188, VKR_RADV_VIEW_SAMPLED_END = 251, VKR_RADV_VIEW_STORAGE = 284,
++   VKR_RADV_BUFFER_VIEW = 112,
++};
++
++struct vkr_update_ref {
++   uint64_t id;
++   uint64_t *out;
++   const struct vkr_object_slot *slot;
++   uint32_t type; /* VkObjectType */
++   uint32_t offset; /* of the first line the driver reads */
++};
++
++static inline uint32_t
++vkr_load_u32(const uint8_t *p)
++{
++   uint32_t v;
++   memcpy(&v, p, sizeof(v));
++   return v;
++}
++
++static inline uint64_t
++vkr_load_u64(const uint8_t *p)
++{
++   uint64_t v;
++   memcpy(&v, p, sizeof(v));
++   return v;
++}
++
++static inline unsigned
++vkr_update_ref_add(struct vkr_update_ref *refs, unsigned n, const struct vkr_object_table *table,
++                   uint64_t id, void *out, VkObjectType type, uint32_t offset)
++{
++   if (!id) {
++      memset(out, 0, sizeof(uint64_t));
++      return n;
++   }
++   const struct vkr_object_slot *slot = vkr_object_table_tree_slot(table, id);
++   if (slot)
++      __builtin_prefetch(slot);
++   refs[n] = (struct vkr_update_ref){ .id = id, .out = out, .slot = slot, .type = type, .offset = offset };
++   return n + 1;
++}
++
++static inline bool
++vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdateDescriptorSets *args)
++{
++   /* device, write count, array size; then per write: type, pNext, set, binding, element, count, descriptor type, and the sizes of the three arrays before each one's entries;
++    * then copy count, array size */
++   enum { HEAD = 8 + 4 + 8, WRITE = 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8, IMAGE = 8 + 8 + 4, BUFFER = 8 + 8 + 8, TAIL = 4 + 8 };
++   const uint8_t *p = dec->cur, *const end = dec->end;
++   if (!p || end - p < HEAD)
++      return false;
++   const uint64_t device_id = vkr_load_u64(p);
++   const uint32_t count = vkr_load_u32(p + 8);
++   if (!count || count > VKR_UPDATE_MAX_WRITES || vkr_load_u64(p + 12) != count)
++      return false;
++   p += HEAD;
++
++   VkWriteDescriptorSet *writes = vkr_cs_decoder_alloc_temp(dec, count * sizeof(*writes) + VKR_UPDATE_MAX_DESCRIPTORS * sizeof(VkDescriptorBufferInfo));
++   if (!writes)
++      return false;
++   /* Every array starts on a fresh 24-byte entry, the size of the two larger kinds. */
++   static_assert(sizeof(VkDescriptorImageInfo) == sizeof(VkDescriptorBufferInfo), "one arena for every kind of descriptor info");
++   VkDescriptorBufferInfo *infos = (VkDescriptorBufferInfo *)(writes + count);
++   unsigned used = 0, n = 0;
++   struct vkr_update_ref refs[VKR_UPDATE_MAX_WRITES + 2 * VKR_UPDATE_MAX_DESCRIPTORS];
++   uint64_t last_set = 0;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (end - p < WRITE)
++         return false;
++      const uint64_t set = vkr_load_u64(p + 12), images = vkr_load_u64(p + 36);
++      const uint32_t descriptors = vkr_load_u32(p + 28);
++      if (vkr_load_u32(p) != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || vkr_load_u64(p + 4) || !set)
++         return false;
++      VkWriteDescriptorSet *w = &writes[i];
++      *w = (VkWriteDescriptorSet){
++         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++         .dstBinding = vkr_load_u32(p + 20),
++         .dstArrayElement = vkr_load_u32(p + 24),
++         .descriptorCount = descriptors,
++         .descriptorType = (VkDescriptorType)vkr_load_u32(p + 32),
++      };
++      p += WRITE;
++      /* The writes of a command nearly always name one set: the others copy it below. */
++      if (set != last_set) {
++         n = vkr_update_ref_add(refs, n, dec->set_table, set, &w->dstSet, VK_OBJECT_TYPE_DESCRIPTOR_SET, VKR_RADV_SET_PTR);
++         last_set = set;
++      }
++
++      if (images) {
++         if (images != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * IMAGE)
++            return false;
++         VkDescriptorImageInfo *info = (VkDescriptorImageInfo *)(infos + used);
++         w->pImageInfo = info;
++         used += descriptors;
++         const uint32_t at = w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VKR_RADV_VIEW_STORAGE : VKR_RADV_VIEW_SAMPLED;
++         for (uint32_t j = 0; j < descriptors; j++, p += IMAGE) {
++            n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &info[j].sampler, VK_OBJECT_TYPE_SAMPLER, VKR_RADV_SAMPLER);
++            n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p + 8), &info[j].imageView, VK_OBJECT_TYPE_IMAGE_VIEW, at);
++            info[j].imageLayout = (VkImageLayout)vkr_load_u32(p + 16);
++         }
++      }
++
++      if (end - p < 8)
++         return false;
++      const uint64_t buffers = vkr_load_u64(p);
++      p += 8;
++      if (buffers) {
++         if (buffers != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * BUFFER)
++            return false;
++         VkDescriptorBufferInfo *info = infos + used;
++         w->pBufferInfo = info;
++         used += descriptors;
++         for (uint32_t j = 0; j < descriptors; j++, p += BUFFER) {
++            n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &info[j].buffer, VK_OBJECT_TYPE_BUFFER, VKR_RADV_BUFFER);
++            info[j].offset = vkr_load_u64(p + 8);
++            info[j].range = vkr_load_u64(p + 16);
++         }
++      }
++
++      if (end - p < 8)
++         return false;
++      const uint64_t views = vkr_load_u64(p);
++      p += 8;
++      if (views) {
++         if (views != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * 8)
++            return false;
++         VkBufferView *view = (VkBufferView *)(infos + used);
++         w->pTexelBufferView = view;
++         used += descriptors;
++         for (uint32_t j = 0; j < descriptors; j++, p += 8)
++            n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &view[j], VK_OBJECT_TYPE_BUFFER_VIEW, VKR_RADV_BUFFER_VIEW);
++      }
++   }
++   if (end - p < TAIL || vkr_load_u32(p) || vkr_load_u64(p + 4))
++      return false;
++   p += TAIL;
++
++   struct vkr_object_ref ref;
++   if (!vkr_object_table_find(dec->object_table, device_id, &ref) || ref.type != VK_OBJECT_TYPE_DEVICE)
++      return false;
++   args->device = (VkDevice)ref.obj;
++   for (unsigned i = 0; i < n; i++) {
++      const struct vkr_update_ref *r = &refs[i];
++      if (unlikely(!r->slot || !vkr_object_slot_read(r->slot, r->id, &ref)) &&
++          !vkr_object_table_find(r->type == VK_OBJECT_TYPE_DESCRIPTOR_SET ? dec->set_table : dec->object_table, r->id, &ref))
++         return false;
++      if (unlikely(ref.type != r->type))
++         return false;
++      memcpy(r->out, &ref.native_handle, sizeof(ref.native_handle));
++      const char *native = (const char *)(uintptr_t)ref.native_handle;
++      __builtin_prefetch(native + r->offset);
++      if (r->type == VK_OBJECT_TYPE_DESCRIPTOR_SET)
++         __builtin_prefetch(native + VKR_RADV_SET_LAYOUT);
++      else if (r->offset == VKR_RADV_VIEW_SAMPLED)
++         __builtin_prefetch(native + VKR_RADV_VIEW_SAMPLED_END);
++   }
++   for (uint32_t i = 1; i < count; i++)
++      if (!writes[i].dstSet)
++         writes[i].dstSet = writes[i - 1].dstSet;
++
++   args->descriptorWriteCount = count;
++   args->pDescriptorWrites = writes;
++   args->descriptorCopyCount = 0;
++   args->pDescriptorCopies = NULL;
++   dec->cur = p;
++   return true;
++}
++
++#endif /* VKR_DESCRIPTOR_UPDATE_H */
+diff --git a/src/venus/vkr_object_table.h b/src/venus/vkr_object_table.h
+index 8113ffd..a4eb928 100644
+--- a/src/venus/vkr_object_table.h
++++ b/src/venus/vkr_object_table.h
+@@ -293,22 +293,6 @@ vkr_object_table_prefetch(const struct vkr_object_table *table, uint64_t id)
+       __builtin_prefetch(&leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)]);
+ }
+ 
+-/* The slots of `n` IDs asked for at once: the directory entries first (independent loads, so their misses overlap), then the slots they lead to.  A lookup that follows finds its
+- * line on the way or about to be.  A prefetch only: an ID that is none changes nothing. */
+-#define VKR_OT_PREFETCH_MAX 64u
+-static inline void
+-vkr_object_table_prefetch_batch(const struct vkr_object_table *table, const uint64_t *ids, unsigned n)
+-{
+-   const struct vkr_object_leaf *leaf[VKR_OT_PREFETCH_MAX];
+-   if (n > VKR_OT_PREFETCH_MAX)
+-      n = VKR_OT_PREFETCH_MAX;
+-   for (unsigned i = 0; i < n; i++)
+-      leaf[i] = atomic_load_explicit(&table->dir[vkr_object_table_dir_index(ids[i])], memory_order_relaxed);
+-   for (unsigned i = 0; i < n; i++)
+-      if (leaf[i])
+-         __builtin_prefetch(&leaf[i]->slots[ids[i] & (VKR_OT_LEAF_SLOTS - 1)]);
+-}
+-
+ /* No replacement: failure (duplicate, zero, or OOM) leaves entries intact.
+  * Callers hold the context's object_mutex. */
+ static inline bool

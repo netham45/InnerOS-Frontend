@@ -455,84 +455,8 @@ static void test_overflow_counters(void)
     vkr_object_table_fini(&t, NULL);
 }
 
-/* prefetch_batch is a prefetch: any IDs, none of them present, more than it takes, change and fault nothing. */
-static void test_prefetch_batch(void)
-{
-    struct vkr_object_table t;
-    struct vkr_object o[4];
-    uint64_t ids[VKR_OT_PREFETCH_MAX + 8];
-    assert(vkr_object_table_init(&t));
-    for (unsigned i = 0; i < 4; i++) {
-        init_object(&o[i], 100 + i * 70);
-        assert(vkr_object_table_insert(&t, o[i].id, &o[i]));
-    }
-    for (unsigned i = 0; i < VKR_OT_PREFETCH_MAX + 8; i++)
-        ids[i] = i % 5 == 0 ? 0 : i % 5 == 1 ? UINT64_MAX - i : i % 5 == 2 ? 100 + (i % 4) * 70 : (uint64_t)i * 0x9e3779b97f4a7c15ull;
-    vkr_object_table_prefetch_batch(&t, ids, 0);
-    vkr_object_table_prefetch_batch(&t, ids, 3);
-    vkr_object_table_prefetch_batch(&t, ids, VKR_OT_PREFETCH_MAX + 8);
-    for (unsigned i = 0; i < 4; i++)
-        assert(vkr_object_table_lookup(&t, o[i].id) == &o[i] && vkr_object_table_remove(&t, o[i].id, &o[i]));
-    vkr_object_table_fini(&t, NULL);
-}
-
-/* Lookups of the objects a command names, every line of them out of the caches (clflush), the way the console meets them: one at a time, as the decode stalls on each, and with the
- * table's slots asked for together first (vkr_object_table_prefetch_batch), as vkr_cs_decoder_prefetch_update does for a descriptor write. */
-static void bench_cold(void)
-{
-    enum { LIVE = 3000, CMDS = 20000, K = 6 };
-    struct vkr_object_table t;
-    struct vkr_object *objects = calloc(LIVE, sizeof(*objects));
-    struct vkr_object_ref ref;
-    assert(objects && vkr_object_table_init(&t));
-    for (unsigned i = 0; i < LIVE; i++) {
-        init_object(&objects[i], 5000 + i * 3);
-        objects[i].type = VK_OBJECT_TYPE_IMAGE_VIEW;
-        assert(vkr_object_table_insert(&t, objects[i].id, &objects[i]));
-    }
-    for (unsigned batch = 0; batch < 2; batch++) {
-        uint32_t random = 0x2468ace1;
-        uint64_t total = 0, sum = 0;
-        for (unsigned c = 0; c < CMDS; c++) {
-            uint64_t ids[K];
-            for (unsigned k = 0; k < K; k++) {
-                ids[k] = objects[((uint64_t)random_next(&random) * LIVE) >> 32].id;
-                const size_t d = vkr_object_table_dir_index(ids[k]);
-                const struct vkr_object_leaf *leaf = atomic_load(&t.dir[d]);
-                _mm_clflush(&t.dir[d]);
-                _mm_clflush(leaf);
-                _mm_clflush(&leaf->slots[ids[k] & (VKR_OT_LEAF_SLOTS - 1)]);
-            }
-            _mm_mfence();
-            const uint64_t start = now();
-            if (batch)
-                vkr_object_table_prefetch_batch(&t, ids, K);
-            uint64_t x = 0;
-            for (unsigned k = 0; k < K; k++) {
-                x = x * 0x9e3779b97f4a7c15ull + k;                     /* the decode between two lookups */
-                for (unsigned w = 0; w < 12; w++)
-                    x = x * 0x9e3779b97f4a7c15ull + w;
-                assert(vkr_object_table_find(&t, ids[k], &ref));
-                x += (uintptr_t)ref.obj;
-            }
-            total += now() - start;
-            sum += x;
-        }
-        printf("cold lookups: %-8s %.0f ns a command of %d (%.0f ns each, decode work included; sum=%" PRIuPTR ")\n", batch ? "batched" : "serial", (double)total / CMDS, K,
-               (double)total / CMDS / K, (uintptr_t)sum);
-    }
-    for (unsigned i = 0; i < LIVE; i++)
-        assert(vkr_object_table_remove(&t, objects[i].id, &objects[i]));
-    vkr_object_table_fini(&t, NULL);
-    free(objects);
-}
-
 int main(int argc, char **argv)
 {
-    if (argc == 2 && !strcmp(argv[1], "--bench-cold")) {
-        bench_cold();
-        return 0;
-    }
     if (argc == 2 && !strcmp(argv[1], "--bench")) {
         for (unsigned old = 0; old < 2; old++) {
             bench("sequential", 1, 1, old);
@@ -547,7 +471,6 @@ int main(int argc, char **argv)
     test_concurrency();
     test_leaf_retarget();
     test_overflow_counters();
-    test_prefetch_batch();
-    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency, leaf retargeting, overflow counters and batch prefetch passed");
+    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency, leaf retargeting and overflow counters passed");
     return 0;
 }

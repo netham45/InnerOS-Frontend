@@ -211,6 +211,10 @@ if not meson.is_cross_build()
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
     'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
+  # Descriptor updates read in one pass (vkr 0214) against the generated decoder, on whole, cut and changed commands.
+  test('venus-descriptor-update', executable('venus-descriptor-update-test',
+    'tests/venus-descriptor-update.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']))
   test('venus-linear-modifiers', executable('venus-linear-modifiers-test',
     'tests/venus-linear-modifiers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
@@ -264,7 +268,7 @@ if not meson.is_cross_build()
       # Venus memory over guest pages: a GPU fill lands in the guest's pages (tests/venus-guest-memory.c).
       test('venus-guest-memory', executable('venus-guest-memory-test', 'tests/venus-guest-memory.c',
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
-        override_options: ['b_ndebug=false']), timeout: 120)
+        export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
       # A Venus producer and a GL consumer over the same guest pages, through gpud-host's vtest socket: a pixel check (tests/vtest-venus-gl-pages.c).
       if get_option('virgl_gl')
         test('vtest-venus-gl-pages', executable('vtest-venus-gl-pages', 'tests/vtest-venus-gl-pages.c', link_with: venus_wire,

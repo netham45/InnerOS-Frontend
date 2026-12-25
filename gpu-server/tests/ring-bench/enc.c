@@ -28,14 +28,28 @@ size_t enc_reset(uint8_t *buf, uint64_t dev, uint64_t pool)
    vn_encode_vkResetDescriptorPool(&e, 0, H(VkDevice, dev), H(VkDescriptorPool, pool), 0);
    return e.len;
 }
-/* kind 0: one UBO; 1: UBO + 2 combined image samplers (3 writes); 2: 4 sampled images (1 write, count 4) */
+/* kind 0: one UBO; 1: UBO + 2 combined image samplers (3 writes); 2: 4 sampled images (1 write, count 4); 3: 3 UBOs + 4 combined image samplers (7 writes, the size a heavy scene of
+ * Shadow of the Tomb Raider sends) */
 size_t enc_update(uint8_t *buf, uint64_t dev, uint64_t set, unsigned kind, uint64_t res)
 {
    VkDescriptorBufferInfo bi = { .buffer = H(VkBuffer, ENC_BUFFER + res), .offset = 256, .range = 1024 };
    VkDescriptorImageInfo ii[4];
    for (int i = 0; i < 4; i++) ii[i] = (VkDescriptorImageInfo){ .sampler = H(VkSampler, ENC_SAMPLER + i + res), .imageView = H(VkImageView, ENC_VIEW + i + res), .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-   VkWriteDescriptorSet w[3] = {0};
+   VkDescriptorBufferInfo bis[3];
+   VkWriteDescriptorSet w[7] = {0};
    unsigned n = 0;
+   if (kind == 3) {
+      for (; n < 7; n++) {
+         w[n] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = H(VkDescriptorSet, set), .dstBinding = n, .descriptorCount = 1,
+            .descriptorType = n < 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
+         if (n < 3) {
+            bis[n] = (VkDescriptorBufferInfo){ .buffer = H(VkBuffer, ENC_BUFFER + n + res), .offset = 256, .range = 1024 };
+            w[n].pBufferInfo = &bis[n];
+         } else {
+            w[n].pImageInfo = &ii[n - 3];
+         }
+      }
+   }
    if (kind == 0 || kind == 1) {
       w[n] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = H(VkDescriptorSet, set), .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi };
