@@ -226,11 +226,16 @@ void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uin
     end(w, &enc);
 }
 
+static void reply_to(struct vn_cs_encoder *enc, uint32_t res_id, size_t size)
+{
+    const VkCommandStreamDescriptionMESA stream = { .resourceId = res_id, .offset = 0, .size = size };
+    vn_encode_vkSetReplyCommandStreamMESA(enc, 0, &stream);
+}
+
 void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size)
 {
     struct vn_cs_encoder enc = begin(w);
-    const VkCommandStreamDescriptionMESA stream = { .resourceId = res_id, .offset = 0, .size = size };
-    vn_encode_vkSetReplyCommandStreamMESA(&enc, 0, &stream);
+    reply_to(&enc, res_id, size);
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
     VkPhysicalDeviceMemoryProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget };
     vn_encode_vkGetPhysicalDeviceMemoryProperties2(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkPhysicalDevice)H(ids->phys), &props);
@@ -249,10 +254,45 @@ unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heap
         heaps[i] = (struct wire_heap){ .size = m->memoryHeaps[i].size, .budget = budget.heapBudget[i], .usage = budget.heapUsage[i],
                                        .device_local = (m->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 };
     for (uint32_t i = 0; i < m->memoryTypeCount; i++) {
-        if (m->memoryTypes[i].heapIndex >= m->memoryHeapCount) return 0;
-        heaps[m->memoryTypes[i].heapIndex].types++;
+        const VkMemoryType *t = &m->memoryTypes[i];
+        if (t->heapIndex >= m->memoryHeapCount || !(t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+            !!(t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != heaps[t->heapIndex].device_local) return 0;
+        heaps[t->heapIndex].types |= 1u << i;
     }
     return m->memoryHeapCount;
+}
+
+void wire_buffer_types_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size)
+{
+    struct vn_cs_encoder enc = begin(w);
+    reply_to(&enc, res_id, size);
+    VkMemoryRequirements reqs = { 0 };
+    vn_encode_vkGetBufferMemoryRequirements(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkDevice)H(ids->device), (VkBuffer)H(ids->buffer), &reqs);
+    end(w, &enc);
+}
+
+uint32_t wire_buffer_types_reply(const void *reply, size_t size)
+{
+    struct vn_cs_decoder dec = { .cur = reply, .end = (const uint8_t *)reply + size };
+    VkMemoryRequirements reqs = { 0 };
+    vn_decode_vkGetBufferMemoryRequirements_reply(&dec, VK_NULL_HANDLE, VK_NULL_HANDLE, &reqs);
+    return dec.fatal ? 0 : reqs.memoryTypeBits;
+}
+
+void wire_allocate(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t size, uint32_t type)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size, .memoryTypeIndex = type };
+    VkDeviceMemory memory = (VkDeviceMemory)H(id);
+    vn_encode_vkAllocateMemory(&enc, 0, (VkDevice)H(ids->device), &mai, NULL, &memory);
+    end(w, &enc);
+}
+
+void wire_free_memory(struct wire *w, const struct wire_ids *ids, uint64_t id)
+{
+    struct vn_cs_encoder enc = begin(w);
+    vn_encode_vkFreeMemory(&enc, 0, (VkDevice)H(ids->device), (VkDeviceMemory)H(id), NULL);
+    end(w, &enc);
 }
 
 void wire_teardown(struct wire *w, const struct wire_ids *ids)

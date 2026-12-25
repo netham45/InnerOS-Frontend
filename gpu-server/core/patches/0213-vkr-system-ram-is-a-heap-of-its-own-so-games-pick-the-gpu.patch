@@ -1,82 +1,395 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] vkr: the memory beyond the game's limit is a heap that is not device local, so games pick the GPU
+Subject: [PATCH] vkr: the guest sees a device-local and a system heap, as on a PC, so games pick the GPU and use all of its memory
 
 Since 0199 a guest saw one heap, device local, of the game's limit.  Lavapipe, which every Linux guest offers beside Venus, also has one
 device-local heap: all of the guest's RAM.  Shadow of the Tomb Raider (the native build) sorts its devices by
-  1. whether a device has a heap that is not device local (a GPU with system RAM beside its own memory), then
+  1. whether a device has a heap that is not device local, then
   2. the MiB of its device-local heaps,
-and took lavapipe on the console: 10263 MiB against 5307.  Every texture was then program memory (22 GB) until Linux killed the game.  The
-driver's two heaps before 0199 made it take Venus with less memory than lavapipe had (4133 MiB against 9553).
+and took lavapipe on the console: 10263 MiB against 5307.  Its textures were then program memory (22 GB) until Linux killed it.  With the
+two heaps the guest had before 0199 it took Venus even with less memory than lavapipe (4133 MiB against 9553).  On AMD it also uses only three
+quarters of a device-local heap that has an uncached type the CPU can write to, but all of a system heap.
 
-The rest of the host's memory pool is now the second heap, without DEVICE_LOCAL and without a memory type: programs see both kinds of memory,
-as on every AMD GPU, and still allocate from the one heap that says how much there is.  Its budget is its size, as the extension asks for a
-budget above 0 on every heap.
+The guest now sees what RADV reports on a PC: two thirds of the limit device local, one third system memory, the cached types in the system
+heap and its first uncached type in both.  The limit is still SET_LIMITS' one number, read at every query; the heaps add up to it, and the
+kernel charges both against it.  The guest's type indices are its own: vkAllocateMemory's index and every memoryTypeBits are translated.
+
+The memory budget counts each heap's live memory here.  Before, an allocation was added before its size was known (0) and its size taken
+off when it was freed, and the driver's count, which has the imports too, was added on top.
 
 Test: tests/venus-guest-memory.c.
 ---
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -77,6 +77,8 @@
+ 
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits =
++      vkr_physical_device_guest_type_bits(dev->physical_device, args->pMemoryRequirements->memoryTypeBits);
+ }
+ 
+ static void
+@@ -89,6 +91,8 @@
+ 
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+ 
+ static void
+@@ -173,6 +177,8 @@
+    }
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -58,10 +58,17 @@
+    VKR_CONTEXT_VALIDATE_FULL,
+ };
+ 
++/* The heaps the guest sees, both of them guest pages under one limit (vkr_physical_device_guest_memory_properties). */
++enum vkr_guest_heap {
++   VKR_GUEST_HEAP_LOCAL,
++   VKR_GUEST_HEAP_SYSTEM,
++   VKR_GUEST_HEAP_COUNT,
++};
++
+ struct vkr_context {
+    uint32_t ctx_id;
+-   /* bytes of guest pages this context's live VkDeviceMemory imports: its memory budget's usage */
+-   atomic_uint_fast64_t guest_bytes;
++   /* bytes of this context's live VkDeviceMemory in each of the guest's heaps: its memory budget's usage */
++   atomic_uint_fast64_t heap_bytes[VKR_GUEST_HEAP_COUNT];
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
+    char *debug_name;
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -522,7 +522,8 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceGroupPeerMemoryFeatures_args_handle(args);
+-   vk->GetDeviceGroupPeerMemoryFeatures(args->device, args->heapIndex,
++   /* both of the guest's heaps are the memory of the host's first */
++   vk->GetDeviceGroupPeerMemoryFeatures(args->device, 0,
+                                         args->localDeviceIndex, args->remoteDeviceIndex,
+                                         args->pPeerMemoryFeatures);
+ }
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -299,11 +299,13 @@
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+ 
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+-   const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+-   if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
++   if (unlikely(alloc_info->memoryTypeIndex >= physical_dev->guest_type_count)) {
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+    }
++   const uint32_t guest_heap = physical_dev->guest_types[alloc_info->memoryTypeIndex].heapIndex;
++   const uint32_t mem_type_index = physical_dev->guest_type_host[alloc_info->memoryTypeIndex];
++   alloc_info->memoryTypeIndex = mem_type_index;
+ 
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR, or for guest pages into
+     * VkImportMemoryHostPointerInfoEXT, in place */
+@@ -460,11 +462,8 @@
+ 
+    mem->device = dev;
+    mem->guest = guest;
+-   if (guest) {
++   if (guest)
+       gpud_guest_map_hold(guest);
+-      mem->guest_ctx = ctx;
+-      atomic_fetch_add(&ctx->guest_bytes, mem->allocation_size);
+-   }
+    mem->might_export = might_export;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+@@ -472,6 +471,8 @@
+    mem->gbm_bo = gbm_bo;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
++   mem->heap_bytes = &ctx->heap_bytes[guest_heap];
++   atomic_fetch_add(mem->heap_bytes, mem->allocation_size);
+    vkr_ps5_memory_changed(ctx->ctx_id, ctx->debug_name, (int64_t)alloc_info->allocationSize, 1);
+ }
+ 
+@@ -575,7 +576,8 @@
+    if (args->ret != VK_SUCCESS)
+       return;
+ 
+-   args->pMemoryResourceProperties->memoryTypeBits = mem_fd_props.memoryTypeBits;
++   args->pMemoryResourceProperties->memoryTypeBits =
++      vkr_physical_device_guest_type_bits(dev->physical_device, mem_fd_props.memoryTypeBits);
+ 
+    VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+       vkr_find_struct(args->pMemoryResourceProperties->pNext,
+@@ -607,10 +609,10 @@
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
+-   if (mem->guest) {
+-      atomic_fetch_sub(&mem->guest_ctx->guest_bytes, mem->allocation_size);
++   if (mem->heap_bytes)
++      atomic_fetch_sub(mem->heap_bytes, mem->allocation_size);
++   if (mem->guest)
+       gpud_guest_map_drop(mem->guest);
+-   }
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -15,9 +15,10 @@
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
+-   /* guest pages imported by host pointer: held until the memory is freed, and counted in the context's guest_bytes */
++   /* guest pages imported by host pointer: held until the memory is freed */
+    struct gpud_guest_map *guest;
+-   struct vkr_context *guest_ctx;
++   /* the context's count this memory is in until it is freed; NULL for the ID of a refused allocation */
++   atomic_uint_fast64_t *heap_bytes;
+ 
+    bool might_export;
+ 
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -164,6 +164,8 @@
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
+    if (shareable)
+       args->pMemoryRequirements->memoryTypeBits &= dev->physical_device->linear_memory_types;
++   args->pMemoryRequirements->memoryTypeBits =
++      vkr_physical_device_guest_type_bits(dev->physical_device, args->pMemoryRequirements->memoryTypeBits);
+ }
+ 
+ static void
+@@ -180,6 +182,8 @@
+    if (shareable)
+       args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
+          dev->physical_device->linear_memory_types;
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+ 
+ static void
+@@ -380,6 +384,8 @@
+    if (!dev->physical_device->linear_memory_types ||
+        original->pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+       vk->GetDeviceImageMemoryRequirements(args->device, original, args->pMemoryRequirements);
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
++         dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+       return;
+    }
+    VkImageCreateInfo create = *original->pCreateInfo;
+@@ -397,6 +403,8 @@
+    if (shareable)
+       args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
+          dev->physical_device->linear_memory_types;
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits = vkr_physical_device_guest_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+ }
+ 
+ static void
 diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
 --- a/src/venus/vkr_physical_device.c
 +++ b/src/venus/vkr_physical_device.c
-@@ -638,18 +638,23 @@
+@@ -365,6 +365,48 @@
+    pdev->linear_memory_types = types;
  }
  
- /* What the guest sees: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every
-- * type is host visible, coherent and device local, in ONE heap of the game's limit (SET_LIMITS). */
-+ * type is host visible, coherent and device local, in one heap of the game's limit (SET_LIMITS).
++/* What the guest sees is what RADV reports on a PC: a device-local heap and a system heap, the latter with the cached types and an uncached
++ * one of its own.  Both are guest pages: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every type is host
++ * visible and coherent.
 + *
-+ * The rest of the host's memory is a second heap that is not device local, as RADV reports system RAM on every
-+ * AMD GPU.  Programs rank devices by it: a game took lavapipe, whose one heap is all of the guest's RAM, because
-+ * neither device had such a heap and lavapipe's was the bigger one.  No memory type names it: nothing can be
-+ * allocated from it, and the limit of heap 0 is all a program can use. */
++ * Programs rank devices and size their pools by the two kinds.  With one device-local heap a game took lavapipe, whose one heap is all of the
++ * guest's RAM; and it uses at most three quarters of a device-local heap an AMD driver lets the CPU write to, but all of a system heap. */
++static void
++vkr_physical_device_add_guest_memory_type(struct vkr_physical_device *physical_dev, uint32_t host_type, enum vkr_guest_heap heap)
++{
++   if (physical_dev->guest_type_count == VK_MAX_MEMORY_TYPES)
++      return;
++   const VkMemoryPropertyFlags flags =
++      (physical_dev->memory_properties.memoryTypes[host_type].propertyFlags &
++       ~(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)) |
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   physical_dev->guest_types[physical_dev->guest_type_count] = (VkMemoryType){
++      .propertyFlags = flags | (heap == VKR_GUEST_HEAP_LOCAL ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0),
++      .heapIndex = heap,
++   };
++   physical_dev->guest_type_host[physical_dev->guest_type_count++] = host_type;
++}
++
++static void
++vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical_dev)
++{
++   const VkPhysicalDeviceMemoryProperties *host = &physical_dev->memory_properties;
++   uint32_t uncached = UINT32_MAX;
++   for (uint32_t i = 0; i < host->memoryTypeCount && uncached == UINT32_MAX; i++) {
++      if (!(host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
++         uncached = i;
++   }
++   /* In the host's order, a system type before the device-local one it is a subset of, as Vulkan orders types.  A driver whose types are all
++    * cached (lavapipe, on a test bed) has each of them in both heaps. */
++   for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
++      const bool cached = host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      if (cached || i == uncached)
++         vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_SYSTEM);
++      if (!cached || uncached == UINT32_MAX)
++         vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_LOCAL);
++   }
++}
++
+ static void
+ vkr_physical_device_init_properties(struct vkr_physical_device *physical_dev)
+ {
+@@ -469,6 +511,7 @@
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+       vkr_physical_device_init_extensions(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev);
++      vkr_physical_device_init_guest_memory_types(physical_dev);
+       vkr_physical_device_init_linear(physical_dev);
+       vkr_physical_device_init_id_properties(physical_dev);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+@@ -637,31 +680,32 @@
+                                               args->pQueueFamilyProperties);
+ }
+ 
+-/* What the guest sees: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every
+- * type is host visible, coherent and device local, in ONE heap of the game's limit (SET_LIMITS). */
++/* All the memory a game may allocate, over both heaps (SET_LIMITS). */
++static uint64_t
++vkr_physical_device_guest_memory_limit(const struct vkr_physical_device *physical_dev)
++{
++   /* a limit of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
++   uint64_t limit = 0;
++   if (!gpud_guest_limits(&limit, NULL)) {
++      for (uint32_t i = 0; i < physical_dev->memory_properties.memoryHeapCount; i++)
++         limit += physical_dev->memory_properties.memoryHeaps[i].size;
++   }
++   return limit;
++}
++
  static void
  vkr_physical_device_guest_memory_properties(const struct vkr_physical_device *physical_dev,
                                              VkPhysicalDeviceMemoryProperties *out)
  {
-    const VkPhysicalDeviceMemoryProperties *host = &physical_dev->memory_properties;
-+   uint64_t total = 0;
-+   for (uint32_t i = 0; i < host->memoryHeapCount; i++)
-+      total += host->memoryHeaps[i].size;
-    /* a heap of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
+-   const VkPhysicalDeviceMemoryProperties *host = &physical_dev->memory_properties;
+-   /* a heap of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
 -   uint64_t heap = 0;
 -   if (!gpud_guest_limits(&heap, NULL)) {
 -      for (uint32_t i = 0; i < host->memoryHeapCount; i++)
 -         heap += host->memoryHeaps[i].size;
 -   }
-+   uint64_t heap = total;
-+   gpud_guest_limits(&heap, NULL);
++   /* two thirds and one third, RADV's split of an APU's memory; the sizes add up to the limit, so nothing is promised twice */
++   const uint64_t limit = vkr_physical_device_guest_memory_limit(physical_dev);
++   const uint64_t system = (limit / 3) & ~((UINT64_C(2) << 20) - 1);
     memset(out, 0, sizeof(*out));
-    out->memoryTypeCount = host->memoryTypeCount;
-    for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
-@@ -662,6 +667,8 @@
-    }
-    out->memoryHeapCount = 1;
-    out->memoryHeaps[0] = (VkMemoryHeap){ .size = heap, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
-+   if (total > heap)
-+      out->memoryHeaps[out->memoryHeapCount++] = (VkMemoryHeap){ .size = total - heap };
+-   out->memoryTypeCount = host->memoryTypeCount;
+-   for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
+-      out->memoryTypes[i].propertyFlags =
+-         (host->memoryTypes[i].propertyFlags &
+-          ~(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)) |
+-         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+-         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+-      out->memoryTypes[i].heapIndex = 0;
+-   }
+-   out->memoryHeapCount = 1;
+-   out->memoryHeaps[0] = (VkMemoryHeap){ .size = heap, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
++   out->memoryTypeCount = physical_dev->guest_type_count;
++   memcpy(out->memoryTypes, physical_dev->guest_types, physical_dev->guest_type_count * sizeof(out->memoryTypes[0]));
++   out->memoryHeapCount = VKR_GUEST_HEAP_COUNT;
++   out->memoryHeaps[VKR_GUEST_HEAP_LOCAL] = (VkMemoryHeap){ .size = limit - system, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
++   out->memoryHeaps[VKR_GUEST_HEAP_SYSTEM] = (VkMemoryHeap){ .size = system };
  }
  
  static void
-@@ -773,9 +780,10 @@
-       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
-                                              args->pMemoryProperties);
-    }
+@@ -766,27 +810,25 @@
+ {
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+-   struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++   VkPhysicalDeviceMemoryProperties *memory = &args->pMemoryProperties->memoryProperties;
++   vkr_physical_device_guest_memory_properties(physical_dev, memory);
+ 
+-   if (args->pMemoryProperties->pNext != NULL) {
+-      vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
+-      vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+-                                             args->pMemoryProperties);
+-   }
 -   vkr_physical_device_guest_memory_properties(physical_dev, &args->pMemoryProperties->memoryProperties);
 -   /* the one heap: its budget is the game's limit; its usage the guest pages this context's memory imports (the driver does not count
 -    * imports) plus what the driver counts over all of its heaps */
-+   VkPhysicalDeviceMemoryProperties *memory = &args->pMemoryProperties->memoryProperties;
-+   vkr_physical_device_guest_memory_properties(physical_dev, memory);
-+   /* heap 0: its budget is the game's limit; its usage the guest pages this context's memory imports (the driver does not count
-+    * imports) plus what the driver counts over all of its heaps.  Nothing uses the system heap. */
     VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = vkr_find_struct(
        args->pMemoryProperties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
     if (budget) {
-@@ -785,7 +793,8 @@
-          usage += budget->heapUsage[i];
+-      const struct vkr_context *ctx = dispatch->data;
+-      VkDeviceSize usage = atomic_load(&ctx->guest_bytes);
+-      for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
+-         usage += budget->heapUsage[i];
++      /* Each heap can take what is left of the one limit, up to its size (Vulkan wants a budget above 0). */
++      struct vkr_context *ctx = dispatch->data;
++      const uint64_t limit = vkr_physical_device_guest_memory_limit(physical_dev);
++      uint64_t used[VKR_GUEST_HEAP_COUNT], total = 0;
++      for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++)
++         total += used[i] = atomic_load(&ctx->heap_bytes[i]);
        memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
        memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
 -      budget->heapBudget[0] = args->pMemoryProperties->memoryProperties.memoryHeaps[0].size;
-+      for (uint32_t i = 0; i < memory->memoryHeapCount; i++)
-+         budget->heapBudget[i] = memory->memoryHeaps[i].size;
-       budget->heapUsage[0] = usage;
+-      budget->heapUsage[0] = usage;
++      for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++) {
++         const uint64_t room = used[i] + (limit > total ? limit - total : 0);
++         budget->heapBudget[i] = MAX2(MIN2(room, memory->memoryHeaps[i].size), 1);
++         budget->heapUsage[i] = used[i];
++      }
     }
  }
+ 
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -30,6 +30,12 @@
+    bool KHR_external_semaphore_fd;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++
++   /* The memory types the guest sees and the host type each one is (vkr_physical_device_init_guest_memory_types).  The guest's type indices
++    * and memoryTypeBits are not the host's: whatever crosses is translated. */
++   uint32_t guest_type_count;
++   VkMemoryType guest_types[VK_MAX_MEMORY_TYPES];
++   uint32_t guest_type_host[VK_MAX_MEMORY_TYPES];
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+@@ -46,6 +52,18 @@
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 
++/* The guest's memoryTypeBits for the host's. */
++static inline uint32_t
++vkr_physical_device_guest_type_bits(const struct vkr_physical_device *physical_dev, uint32_t host_bits)
++{
++   uint32_t bits = 0;
++   for (uint32_t i = 0; i < physical_dev->guest_type_count; i++) {
++      if (host_bits & (UINT32_C(1) << physical_dev->guest_type_host[i]))
++         bits |= UINT32_C(1) << i;
++   }
++   return bits;
++}
++
+ void
+ vkr_physical_device_destroy(struct vkr_context *ctx,
+                             struct vkr_physical_device *physical_dev);
