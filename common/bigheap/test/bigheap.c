@@ -8,7 +8,11 @@
 #include "ps5wl_slab.h"
 
 #include <errno.h>
+#ifdef __FreeBSD__
+#include <malloc_np.h>
+#else
 #include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -18,6 +22,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0     /* FreeBSD: no page is reserved before it is touched anyway */
+#endif
 
 /* The SDK allocator: frees and usable sizes of libc's own blocks are allowed; an allocation through it is a domain-0 page on the console and fails the test. */
 static void sdk_alloc_called(const char *what) { fprintf(stderr, "FAIL: the router allocated through the SDK allocator (%s)\n", what); _exit(1); }

@@ -7,7 +7,11 @@
 #include "ps5wl_heap_route.h"
 #include "ps5wl_slab.h"
 
+#ifdef __FreeBSD__
+#include <malloc_np.h>
+#else
 #include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,6 +21,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0     /* FreeBSD: no page is reserved before it is touched anyway */
+#endif
 
 static pthread_mutex_t sdk_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_ullong sdk_calls, sdk_live_spans;

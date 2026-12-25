@@ -24,6 +24,9 @@ void *__real_memalign(size_t, size_t);
 void __real_free(void *);
 }
 #include <sys/mman.h>
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0     /* FreeBSD: no page is reserved before it is touched anyway */
+#endif
 
 /* The slab's spans and the router's page heap here: glibc for the spans, an mmap page heap for the rest (the console uses its page heaps for both). */
 static void *span_alloc(size_t bytes) { return __real_memalign(bytes, bytes); }
