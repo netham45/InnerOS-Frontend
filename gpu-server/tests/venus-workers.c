@@ -88,6 +88,7 @@ int main(void)
         for (int i = 0; i < CONTEXTS; i++) {
             for (unsigned o = 0; o < LANES; o++) submit(&c[i], o);
             assert(venus_streams_join_all(c[i].q));
+            usleep(1000);                                     /* the join ends before the threads are idle again */
         }
     const int in_turn = atomic_load(&peak);
     printf("venus-workers: %d contexts that work in turn: %d threads\n", CONTEXTS, in_turn);
