@@ -2,7 +2,7 @@ name: Stage pinned InnerOS Core release
 description: Download the core blob, manifest, ABI headers and session sources.
 inputs:
   tag:
-    description: InnerOS-Kernel release tag
+    description: InnerOS-Kernel release tag, or run-ID for the artifacts of that InnerOS-Kernel "InnerOS core" run (an unreleased core)
     required: true
   token:
     description: Optional Contents read token for the private Kernel repository
@@ -38,13 +38,17 @@ runs:
         CORE_REPO: netham45/InnerOS-Kernel
         CORE_TAG: ${{ inputs.tag }}
         GH_TOKEN: ${{ inputs.token }}
+        RUN_TOKEN: ${{ inputs.token || github.token }}
         GH_HOST: github.com
       shell: bash
       run: |
         core=build/core-release
         assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
                 core.manifest.json frontend-session-src.tar.gz)
-        if [[ -n "$GH_TOKEN" ]]; then
+        if [[ "$CORE_TAG" == run-* ]]; then
+          GH_TOKEN="$RUN_TOKEN" gh run download "${CORE_TAG#run-}" --repo "$CORE_REPO" --name inneros-core --dir "$core"
+          GH_TOKEN="$RUN_TOKEN" gh run download "${CORE_TAG#run-}" --repo "$CORE_REPO" --name inneros-loader --dir "$core"
+        elif [[ -n "$GH_TOKEN" ]]; then
           patterns=()
           for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
           gh release download --repo "$CORE_REPO" --dir "$core" "${patterns[@]}" -- "$CORE_TAG"
