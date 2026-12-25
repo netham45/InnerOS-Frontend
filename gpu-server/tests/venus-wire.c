@@ -226,6 +226,35 @@ void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uin
     end(w, &enc);
 }
 
+void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkCommandStreamDescriptionMESA stream = { .resourceId = res_id, .offset = 0, .size = size };
+    vn_encode_vkSetReplyCommandStreamMESA(&enc, 0, &stream);
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget };
+    vn_encode_vkGetPhysicalDeviceMemoryProperties2(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkPhysicalDevice)H(ids->phys), &props);
+    end(w, &enc);
+}
+
+unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heaps[16])
+{
+    struct vn_cs_decoder dec = { .cur = reply, .end = (const uint8_t *)reply + size };
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget };
+    vn_decode_vkGetPhysicalDeviceMemoryProperties2_reply(&dec, VK_NULL_HANDLE, &props);
+    const VkPhysicalDeviceMemoryProperties *m = &props.memoryProperties;
+    if (dec.fatal || m->memoryHeapCount > VK_MAX_MEMORY_HEAPS || m->memoryTypeCount > VK_MAX_MEMORY_TYPES) return 0;
+    for (uint32_t i = 0; i < m->memoryHeapCount; i++)
+        heaps[i] = (struct wire_heap){ .size = m->memoryHeaps[i].size, .budget = budget.heapBudget[i], .usage = budget.heapUsage[i],
+                                       .device_local = (m->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 };
+    for (uint32_t i = 0; i < m->memoryTypeCount; i++) {
+        if (m->memoryTypes[i].heapIndex >= m->memoryHeapCount) return 0;
+        heaps[m->memoryTypes[i].heapIndex].types++;
+    }
+    return m->memoryHeapCount;
+}
+
 void wire_teardown(struct wire *w, const struct wire_ids *ids)
 {
     struct vn_cs_encoder enc = begin(w);

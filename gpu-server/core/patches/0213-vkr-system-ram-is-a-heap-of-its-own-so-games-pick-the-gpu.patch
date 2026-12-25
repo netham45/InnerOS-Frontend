@@ -1,0 +1,82 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the memory beyond the game's limit is a heap that is not device local, so games pick the GPU
+
+Since 0199 a guest saw one heap, device local, of the game's limit.  Lavapipe, which every Linux guest offers beside Venus, also has one
+device-local heap: all of the guest's RAM.  Shadow of the Tomb Raider (the native build) sorts its devices by
+  1. whether a device has a heap that is not device local (a GPU with system RAM beside its own memory), then
+  2. the MiB of its device-local heaps,
+and took lavapipe on the console: 10263 MiB against 5307.  Every texture was then program memory (22 GB) until Linux killed the game.  The
+driver's two heaps before 0199 made it take Venus with less memory than lavapipe had (4133 MiB against 9553).
+
+The rest of the host's memory pool is now the second heap, without DEVICE_LOCAL and without a memory type: programs see both kinds of memory,
+as on every AMD GPU, and still allocate from the one heap that says how much there is.  Its budget is its size, as the extension asks for a
+budget above 0 on every heap.
+
+Test: tests/venus-guest-memory.c.
+---
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -638,18 +638,23 @@
+ }
+ 
+ /* What the guest sees: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every
+- * type is host visible, coherent and device local, in ONE heap of the game's limit (SET_LIMITS). */
++ * type is host visible, coherent and device local, in one heap of the game's limit (SET_LIMITS).
++ *
++ * The rest of the host's memory is a second heap that is not device local, as RADV reports system RAM on every
++ * AMD GPU.  Programs rank devices by it: a game took lavapipe, whose one heap is all of the guest's RAM, because
++ * neither device had such a heap and lavapipe's was the bigger one.  No memory type names it: nothing can be
++ * allocated from it, and the limit of heap 0 is all a program can use. */
+ static void
+ vkr_physical_device_guest_memory_properties(const struct vkr_physical_device *physical_dev,
+                                             VkPhysicalDeviceMemoryProperties *out)
+ {
+    const VkPhysicalDeviceMemoryProperties *host = &physical_dev->memory_properties;
++   uint64_t total = 0;
++   for (uint32_t i = 0; i < host->memoryHeapCount; i++)
++      total += host->memoryHeaps[i].size;
+    /* a heap of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
+-   uint64_t heap = 0;
+-   if (!gpud_guest_limits(&heap, NULL)) {
+-      for (uint32_t i = 0; i < host->memoryHeapCount; i++)
+-         heap += host->memoryHeaps[i].size;
+-   }
++   uint64_t heap = total;
++   gpud_guest_limits(&heap, NULL);
+    memset(out, 0, sizeof(*out));
+    out->memoryTypeCount = host->memoryTypeCount;
+    for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
+@@ -662,6 +667,8 @@
+    }
+    out->memoryHeapCount = 1;
+    out->memoryHeaps[0] = (VkMemoryHeap){ .size = heap, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
++   if (total > heap)
++      out->memoryHeaps[out->memoryHeapCount++] = (VkMemoryHeap){ .size = total - heap };
+ }
+ 
+ static void
+@@ -773,9 +780,10 @@
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
+    }
+-   vkr_physical_device_guest_memory_properties(physical_dev, &args->pMemoryProperties->memoryProperties);
+-   /* the one heap: its budget is the game's limit; its usage the guest pages this context's memory imports (the driver does not count
+-    * imports) plus what the driver counts over all of its heaps */
++   VkPhysicalDeviceMemoryProperties *memory = &args->pMemoryProperties->memoryProperties;
++   vkr_physical_device_guest_memory_properties(physical_dev, memory);
++   /* heap 0: its budget is the game's limit; its usage the guest pages this context's memory imports (the driver does not count
++    * imports) plus what the driver counts over all of its heaps.  Nothing uses the system heap. */
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = vkr_find_struct(
+       args->pMemoryProperties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+    if (budget) {
+@@ -785,7 +793,8 @@
+          usage += budget->heapUsage[i];
+       memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+       memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+-      budget->heapBudget[0] = args->pMemoryProperties->memoryProperties.memoryHeaps[0].size;
++      for (uint32_t i = 0; i < memory->memoryHeapCount; i++)
++         budget->heapBudget[i] = memory->memoryHeaps[i].size;
+       budget->heapUsage[0] = usage;
+    }
+ }

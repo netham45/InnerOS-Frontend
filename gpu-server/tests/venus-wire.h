@@ -39,6 +39,15 @@ void wire_guest_free(struct wire *w, const struct wire_ids *ids);
  * and their destruction */
 void wire_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count, size_t bytes);
 void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uint64_t first, unsigned count);
+/* vkGetPhysicalDeviceMemoryProperties2 with VK_EXT_memory_budget, its reply written to the first `size` bytes of resource `res_id` */
+void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
+struct wire_heap {
+    uint64_t size, budget, usage;
+    unsigned types;       /* memory types that allocate from it */
+    int device_local;
+};
+/* decodes that reply: the heap count, 0 when it is malformed */
+unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heaps[16]);
 /* destroy the objects of wire_objects, then the device and the instance */
 void wire_teardown(struct wire *w, const struct wire_ids *ids);
 
