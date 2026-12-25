@@ -10,7 +10,8 @@ sent earlier gives the guest pages it hands out again at once, and gpud refuses 
 - the same pages are then accepted for a new texture, every time;
 - a connection that closes its context (CLOSE) proves no page early either;
 - a texture that a context sampled, and then dropped, comes back although nothing else is ever bound to that texture unit, whether the
-  context goes on submitting or goes idle (pf296: KWin's effect textures never came back).
+  context goes on submitting or goes idle (pf296: KWin's effect textures never came back), and when it was another GL context of the same
+  connection that sampled it and only the connection's current one goes on (a program with several).
 It needs a Zink that takes guest storage (Mesa patch 0198) and a Vulkan driver, or a layer over lavapipe, that reports host-pointer imports
 to gpud as the PS5's RADV does; exit 77 without them.
 """
@@ -154,18 +155,23 @@ def main():
             assert busy.recv(GET_STATUS, 1) == (0,)
 
         CREATE_OBJECT, DESTROY_OBJECT, SET_SAMPLER_VIEWS, VIEW = 1, 3, 10, 6
-        for ident, name, work in ((910, 'submitting', lambda: submit(copy)), (911, 'idle', None)):
+        SET_SUB_CTX, CREATE_SUB_CTX = 28, 29
+        submit([CREATE_SUB_CTX | 1 << 16, 1, CREATE_SUB_CTX | 1 << 16, 2])
+        for ident, name, work, sub, after in ((910, 'submitting', lambda: submit(copy), 0, 0), (911, 'idle', None, 0, 0),
+                                              (913, 'other, idle', lambda: submit(copy), 1, 2)):
             assert create(anchor, ident, 4) == 0
             busy.send(ATTACH_GLOBAL, [ident])
             assert busy.recv(ATTACH_GLOBAL, 1) == (0,)
-            submit([CREATE_OBJECT | VIEW << 8 | 6 << 16, ident, ident, 67 | 2 << 24, 0, 0, 0x688,      # a view of the texture, R G B A
+            submit([SET_SUB_CTX | 1 << 16, sub,
+                    CREATE_OBJECT | VIEW << 8 | 6 << 16, ident, ident, 67 | 2 << 24, 0, 0, 0x688,      # a view of the texture, R G B A
                     SET_SAMPLER_VIEWS | 3 << 16, 1, 0, ident, SET_SAMPLER_VIEWS | 3 << 16, 1, 0, 0,    # sampled by a fragment shader, then not
-                    DESTROY_OBJECT | VIEW << 8 | 1 << 16, ident])
+                    DESTROY_OBJECT | VIEW << 8 | 1 << 16, ident, SET_SUB_CTX | 1 << 16, after])
             assert retire(busy, REF, ident)[0] == DONE and retire(anchor, OWNER, ident)[0] == DONE
             seconds = released(ident, 5, work)
             gp.check('a texture the %s context no longer samples comes back' % name, seconds is not None, 'after %s s' % seconds)
             if seconds is None:
                 break
+        submit([SET_SUB_CTX | 1 << 16, 0])
     finally:
         server.terminate()
         try:

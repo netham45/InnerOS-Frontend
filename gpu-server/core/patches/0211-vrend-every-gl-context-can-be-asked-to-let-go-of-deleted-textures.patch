@@ -1,0 +1,153 @@
+Subject: [PATCH] vrend: every GL context can be asked to let go of deleted textures
+
+A guest's texture is deleted on a helper context, and GL unbinds it only
+there. gpud makes the other contexts let go of it, but it could reach only
+the current sub-context of each connection: a guest program with several GL
+contexts (Chromium, Qt) kept a freed texture's memory in every one it left
+idle. The helpers of the pool, ctx0 and the blitter's context were never
+asked either.
+
+virgl_renderer_trim_gl_handle (all sub-contexts), _trim_ctx0 and
+_trim_gl_helpers run the embedder's function with each of them current.
+
+--- a/src/virglrenderer.c	2026-12-24 14:20:08.138493990 -0700
++++ b/src/virglrenderer.c	2026-12-24 14:20:09.091827277 -0700
+@@ -685,6 +685,24 @@
+       vrend_thread_gl_release();
+ }
+ 
++void virgl_renderer_trim_gl_handle(void *handle, void (*trim)(void))
++{
++   if (handle)
++      vrend_renderer_trim_context(handle, trim);
++}
++
++void virgl_renderer_trim_ctx0(void (*trim)(void))
++{
++   if (state.vrend_initialized)
++      vrend_renderer_trim_ctx0(trim);
++}
++
++void virgl_renderer_trim_gl_helpers(void (*trim)(void))
++{
++   if (state.vrend_initialized)
++      vrend_renderer_trim_helpers(trim);
++}
++
+ void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle)
+ {
+    TRACE_FUNC();
+--- a/src/virglrenderer.h	2026-12-24 14:20:08.226493987 -0700
++++ b/src/virglrenderer.h	2026-12-24 14:20:09.091827277 -0700
+@@ -362,6 +362,12 @@
+ VIRGL_EXPORT bool virgl_renderer_thread_gl_is_current(void);
+ /* Gives the calling thread's host context back to the pool (unbinding it first if it is current). */
+ VIRGL_EXPORT void virgl_renderer_thread_gl_release(void);
++/* Runs `trim` with each GL context current that may keep a deleted texture alive; none is current afterwards.  A guest context's, by its
++ * handle (virgl_renderer_context_gl_handle), all its sub-contexts: the caller owns the connection.  ctx0: under the embedder's lock.
++ * The helpers nobody uses right now and the blitter: from any thread that has no context current. */
++VIRGL_EXPORT void virgl_renderer_trim_gl_handle(void *handle, void (*trim)(void));
++VIRGL_EXPORT void virgl_renderer_trim_ctx0(void (*trim)(void));
++VIRGL_EXPORT void virgl_renderer_trim_gl_helpers(void (*trim)(void));
+ 
+ VIRGL_EXPORT void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle);
+ VIRGL_EXPORT void virgl_renderer_ctx_detach_resource(int ctx_id, int res_handle);
+--- a/src/vrend/vrend_blitter.c	2026-12-24 14:20:08.120160657 -0700
++++ b/src/vrend/vrend_blitter.c	2026-12-24 14:20:09.062493947 -0700
+@@ -912,6 +912,15 @@
+    glDeleteProgram(pointer_to_uintptr(entry->data));
+ }
+ 
++void vrend_blitter_trim(void (*trim)(void))
++{
++   if (!vrend_blit_ctx.initialised)
++      return;
++   if (!vrend_clicbs->make_current(vrend_blit_ctx.gl_context))
++      trim();
++   vrend_clicbs->make_current(NULL);
++}
++
+ void vrend_blitter_fini(void)
+ {
+    vrend_blit_ctx.initialised = false;
+--- a/src/vrend/vrend_blitter.h	2026-12-24 14:20:08.123827323 -0700
++++ b/src/vrend/vrend_blitter.h	2026-12-24 14:20:09.062493947 -0700
+@@ -187,5 +187,7 @@
+                             struct vrend_resource *dst_res,
+                             const struct vrend_blit_info *info);
+ void vrend_blitter_fini(void);
++/* ps5wl: `trim` runs with the blitter's context current (vrend_renderer_trim_helpers); no context is current afterwards. */
++void vrend_blitter_trim(void (*trim)(void));
+ 
+ #endif
+--- a/src/vrend/vrend_renderer.c	2026-12-24 14:20:08.120160657 -0700
++++ b/src/vrend/vrend_renderer.c	2026-12-24 14:20:09.077160612 -0700
+@@ -16054,6 +16054,56 @@
+    pthread_mutex_unlock(&vrend_host_gl_lock);
+ }
+ 
++/* ps5wl: `trim` runs once with each GL context that may keep a deleted texture alive (its texture units, its finished batches), so that the
++ * embedder gets the texture's memory back although the context is never used again.  Every sub-context has a GL context of its own: a guest
++ * program with several uses one at a time.  A context that cannot be made current is left out.  No context is current afterwards. */
++void vrend_renderer_trim_context(struct vrend_context *ctx, void (*trim)(void))
++{
++   list_for_each_entry(struct vrend_sub_context, sub, &ctx->sub_ctxs, head) {
++      if (!vrend_clicbs->make_current(sub->gl_context))
++         trim();
++   }
++   vrend_clicbs->make_current(NULL);
++   vrend_forget_current_context();
++}
++
++/* ctx0 is one for the process: the embedder holds the lock that keeps two threads from binding it. */
++void vrend_renderer_trim_ctx0(void (*trim)(void))
++{
++   if (vrend_state.ctx0)
++      vrend_renderer_trim_context(vrend_state.ctx0, trim);
++}
++
++/* The pooled helpers nobody has borrowed, each taken from the bottom and put back on top, and the blitter's context unless it is in use. */
++void vrend_renderer_trim_helpers(void (*trim)(void))
++{
++   pthread_mutex_lock(&vrend_gl_helper_lock);
++   unsigned left = vrend_gl_helper_count;
++   pthread_mutex_unlock(&vrend_gl_helper_lock);
++
++   while (left--) {
++      virgl_gl_context gl = NULL;
++
++      pthread_mutex_lock(&vrend_gl_helper_lock);
++      if (vrend_gl_helper_count) {
++         gl = vrend_gl_helpers[0];
++         memmove(vrend_gl_helpers, vrend_gl_helpers + 1, --vrend_gl_helper_count * sizeof(vrend_gl_helpers[0]));
++      }
++      pthread_mutex_unlock(&vrend_gl_helper_lock);
++      if (!gl)
++         break;
++      if (!vrend_clicbs->make_current_surfaceless(gl))
++         trim();
++      vrend_clicbs->make_current_surfaceless(NULL);
++      vrend_return_gl_helper(gl);
++   }
++   if (!pthread_mutex_trylock(&vrend_blitter_lock)) {
++      vrend_blitter_trim(trim);
++      pthread_mutex_unlock(&vrend_blitter_lock);
++   }
++   vrend_forget_current_context();
++}
++
+ void vrend_renderer_force_ctx_0(void)
+ {
+    TRACE_FUNC();
+--- a/src/vrend/vrend_renderer.h	2026-12-24 14:20:08.120160657 -0700
++++ b/src/vrend/vrend_renderer.h	2026-12-24 14:20:09.066160613 -0700
+@@ -569,6 +569,9 @@
+ void vrend_thread_gl_bind(void);
+ bool vrend_thread_gl_is_current(void);
+ void vrend_thread_gl_release(void);
++void vrend_renderer_trim_context(struct vrend_context *ctx, void (*trim)(void));
++void vrend_renderer_trim_ctx0(void (*trim)(void));
++void vrend_renderer_trim_helpers(void (*trim)(void));
+ extern _Thread_local bool vrend_binding_host;
+ extern _Thread_local const char *vrend_bind_tag;      /* host tests: what the next bind is for */
+ 

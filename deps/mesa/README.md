@@ -948,7 +948,8 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **Zink's cache of freed buffers (0201)** holds at most 64 MiB (an eighth of the one heap was 1.46 GiB of the server's arena).
 - **Contexts let go of deleted textures (0206).** The server deletes a guest's texture on a context of its own; every other context keeps it bound to its
   texture unit until something else is bound there, and an idle one keeps what its last draw and its finished batches used. The state tracker hands the
-  server a function that makes the current context drop all three (`ps5wl_gl_trim_register`, weak).
+  server a function that makes the current context drop all three (`ps5wl_gl_trim_register`, weak). 0211 adds the two references a context keeps
+  of what it drew with last when it draws nothing more: the texture unit's own, and the one on its empty current batch.
 - **Zink submits batches in the order of their numbers (0207).** A batch's number is its value of one timeline semaphore for all contexts, and a reached number
   counts for every batch before it. Zink took the number before the queue's lock; with `GALLIUM_THREAD=0` every context submits on its own thread, so a later
   number could go first, and what the earlier batch still used was freed. Upstream still does this.
