@@ -194,7 +194,7 @@ def check_list(path):
         first, last = min(after[i] for i, *_ in early), max(after[i] for i, *_ in early + [full])
         assert first > 0.8 * FENCE_S, f'a detach was DONE after {first:.2f}s: it did not wait for the work before it'
         assert last < 2 * FENCE_S, f'the last of {len(early)} detaches took {last:.2f}s: they waited one after the other'
-        assert after[late[0]] > last, 'the later detach did not wait for the work before it'
+        assert after[late[0]] > last + 0.5 * FENCE_S, 'the later detach did not wait for the work before it'
         attach(d, 501)
         nop(d)
         assert retire_list(d, frame, [(501, LIST_MAX + 1, frame)]) == [PENDING], 'a new detach got the answer of an earlier one'
