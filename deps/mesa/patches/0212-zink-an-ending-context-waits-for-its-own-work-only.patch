@@ -8,6 +8,9 @@ Every submitted batch has a number on the screen's timeline (0207), so the conte
 states with their command pools and descriptors, query pools, pipelines, and the references of its programs) only its own batches use.  A sparse bind
 is waited for by the batch that follows it; one that no batch will follow still waits for the sparse queue.
 
+Its current batch, which is never submitted, can hold the last reference to a resource that another context's work still uses: resource_release puts
+it there when it deletes one in use.  The context waits for those batches too, still without the queue's lock.
+
 --- a/src/gallium/drivers/zink/zink_batch.c
 +++ b/src/gallium/drivers/zink/zink_batch.c
 @@ -882,6 +882,8 @@
@@ -21,7 +24,7 @@ is waited for by the batch that follows it; one that no batch will follow still 
  
 --- a/src/gallium/drivers/zink/zink_context.c
 +++ b/src/gallium/drivers/zink/zink_context.c
-@@ -174,14 +174,12 @@
+@@ -174,14 +174,27 @@
     if (util_queue_is_initialized(&screen->flush_queue))
        util_queue_finish(&screen->flush_queue);
     if (ctx->bs && !screen->device_lost) {
@@ -31,6 +34,21 @@ is waited for by the batch that follows it; one that no batch will follow still 
 +      /* only this context's work: vkQueueWaitIdle would wait for everybody's with queue_lock held, and no other context could submit until then */
 +      if (ctx->last_batch_id)
 +         zink_screen_timeline_wait(screen, ctx->last_batch_id, OS_TIMEOUT_INFINITE);
++
++      /* the current batch, which is never submitted, may hold the last reference to what another context's work still uses (resource_release) */
++      const struct zink_batch_obj_list *lists[] = {&ctx->bs->real_objs, &ctx->bs->slab_objs, &ctx->bs->sparse_objs};
++      for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
++         for (unsigned j = 0; j < lists[i]->num_buffers; j++) {
++            const struct zink_bo *bo = lists[i]->objs[j]->bo;
++            const struct zink_batch_usage *users[] = {bo->reads.u, bo->writes.u};
++            for (unsigned k = 0; k < ARRAY_SIZE(users); k++) {
++               const struct zink_batch_usage *u = users[k];
++               /* the number of a batch that isn't submitted, or whose submit failed, may never be reached */
++               if (u && u->usage && !u->unflushed && !container_of(u, struct zink_batch_state, usage)->is_device_lost)
++                  zink_screen_timeline_wait(screen, u->usage, OS_TIMEOUT_INFINITE);
++            }
++         }
++      }
  
 -      if (result != VK_SUCCESS)
 -         mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(result));

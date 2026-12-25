@@ -75,7 +75,7 @@ def main():
             finish(conn, submit(conn, words))
         start = time.monotonic()
         finish(load, submit(load, big * 16))
-        runs = int(3 / max(time.monotonic() - start, 0.001) * 16 / 4)    # three seconds, in submits of four: lavapipe holds a lock of its own for each
+        runs = int(6 / max(time.monotonic() - start, 0.001) * 16 / 4)    # some seconds, in submits of four: lavapipe holds a lock of its own for each
         for _ in range(min(max(runs, 8), 2000)):
             last = submit(load, big * 4)
         busy = fence(load, last)
