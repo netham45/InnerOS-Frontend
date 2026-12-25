@@ -130,7 +130,7 @@ struct context {
     uint32_t next_seqno[RING_COUNT];
     struct fence *fences, **fences_tail;
     struct resource *resources[RESOURCE_BUCKETS];   /* by id */
-    bool devices_dropped;       /* CONTEXT_CLOSING: the render context was removed, the connection stays for its UNREFs */
+    atomic_bool devices_dropped; /* CONTEXT_CLOSING: the render context was removed, the connection stays for its UNREFs and its last fences */
     atomic_uint users; /* Registry pins, independent of the fence thread's join. */
     pthread_t thread;
 #ifndef PS5WL_PS5
@@ -493,8 +493,10 @@ static void *fence_thread(void *arg)
 #if PS5WL_PF
         ps5pf_thread_cpu_tick("fence-watcher");
 #endif
-        /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here. */
-        struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
+        /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here.  After
+         * CONTEXT_CLOSING it is shut on purpose: the render server finishes the context's GPU work, retires its fences and closes the wake
+         * socket last. */
+        struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { atomic_load(&c->devices_dropped) ? -1 : c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
         int rc = poll(fds, 3, -1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc >= 0 && fds[2].revents) return NULL;
@@ -526,15 +528,18 @@ static void *fence_thread(void *arg)
             }
         }
 #endif
-        if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
+        if ((fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) && !atomic_load(&c->devices_dropped)) break;
     }
-    if (!atomic_load(&stopping) && !atomic_load(&c->closing))
-        gpud_note("venus context %u lost: render socket or fence watch closed", c->id);
     pthread_mutex_lock(&c->fence_lock);
+    /* a closed context is lost only if the render server gave up on some of its work */
+    const bool ended = atomic_load(&c->devices_dropped) && !c->fences;
     fe_mark_lost(c);
-    gpud_context_lost_fn fn = c->on_lost;
+    gpud_context_lost_fn fn = ended ? NULL : c->on_lost;
     void *opaque = c->opaque;
     pthread_mutex_unlock(&c->fence_lock);
+    if (!ended && !atomic_load(&stopping) && !atomic_load(&c->closing))
+        gpud_note("venus context %u lost: render socket or fence watch closed", c->id);
     if (fn) fn(opaque);
     return NULL;
 }
@@ -1141,11 +1146,9 @@ void gpud_core_context_closing(uint32_t ctx)
     struct context *c = context_acquire(ctx);
     if (c && !c->devices_dropped) {
         /* The guest's file is closing: the context's Vulkan devices go now (the render server destroys the whole context), which frees every
-         * VkDeviceMemory over guest pages.  The connection stays for the UNREFs; its submits are refused from here on. */
-        c->devices_dropped = true;
-        pthread_mutex_lock(&c->fence_lock);
-        c->on_lost = NULL;
-        pthread_mutex_unlock(&c->fence_lock);
+         * VkDeviceMemory over guest pages.  The connection stays for the UNREFs and for the fences of the work that still runs (fence_thread);
+         * its submits are refused from here on. */
+        atomic_store(&c->devices_dropped, true);
         render_context_remove(c->id);
         context_disconnect(c);   /* the render server's context thread ends (and destroys the context) when its socket closes */
     }

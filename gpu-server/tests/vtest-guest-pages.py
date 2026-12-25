@@ -8,6 +8,7 @@ usage: vtest-guest-pages.py [path-to-gpud-host]    (default build/gpud/host/inst
 """
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
@@ -17,6 +18,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CREATE_RENDERER, RES_UNREF, PING, PROTOCOL_VERSION, GET_PARAM, GET_CAPSET, CONTEXT_INIT = 8, 3, 10, 11, 15, 16, 17
+SYNC_CREATE, SYNC_WAIT, SUBMIT_CMD2 = 19, 23, 24
 IMPORT, RETIRE, RETIRE_LIST = 0x100, 0x110, 0x129
 PARAM_GUEST_GPU = 0x10A7
 SET_LIMITS, SIZE_3D, CREATE_STORAGE, BLOB_PAGES, POOL_GIVE, POOL_TAKE, POOL_SUBSCRIBE, PAGES_RELEASE = 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127
@@ -254,6 +256,23 @@ def main():
         outcome = proof(replies[0][1])
         check('closing_blob_proved', outcome == 0, outcome)
         closing.s.close()
+
+        # the fences of a program that closes are still answered: what it submitted before CONTEXT_CLOSING runs to its end (300 calls of
+        # vkEnumerateInstanceVersion, for which the Vulkan loader reads directories: the server reads CONTEXT_CLOSING long before the last one)
+        last = Conn(tmp / 'vtest', 'venus-last-frame', capset=4)
+        last.send(SYNC_CREATE, [0, 0])
+        sync, = last.recv(SYNC_CREATE, 1)
+        last.send(SYNC_WAIT, [0, 0xffffffff, sync, 1, 0])
+        last.recv(SYNC_WAIT, 0)
+        _, (bell,), _, _ = socket.recv_fds(last.s, 1, 1)
+        work = struct.pack('=IIQ', 137, 0, 1) * 300
+        body = struct.pack('=12I', 1, 1, 12, len(work) // 4, 9, 1, 0, 0, 0, sync, 1, 0) + work
+        last.s.sendall(struct.pack('=II', len(body) // 4, SUBMIT_CMD2) + body + struct.pack('=II', 0, 0x128))
+        check('closing_answers_the_last_fences', select.select([bell], [], [], 10)[0] and os.read(bell, 1) == b'\1')
+        os.close(bell)
+        last.send(PING)
+        check('closing_keeps_the_connection', last.recv(PING, 0) == ())
+        last.s.close()
 
         anchor.send(SIZE_3D, [0, 2, 1, 0x2, 256, 256, 1, 1, 0, 0, 0])
         status = anchor.recv(SIZE_3D, 4)
