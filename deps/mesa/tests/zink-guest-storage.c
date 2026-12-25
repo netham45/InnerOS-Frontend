@@ -13,6 +13,8 @@
  *   6. Zink's cache of freed buffers keeps at most 64 MiB: 256 MiB of buffers deleted gives the memory back.
  *   7. (patch 0205) a scanout texture on storage in several physical pieces is exported by the storage's address, one on a single extent by
  *      that extent, one on Zink's own memory in pieces is refused; the ticket keeps the export usable after the texture is deleted.
+ *   8. (patch 0215) a texture over a guest program's linear image, as gpud makes one for every Vulkan window: linear rows in no more than
+ *      the image's own pages, its layout answered, its pixels there without a write; a tiled texture on storage has no layout to give.
  *
  * Build and run against a Linux build of the patched tree with Zink and lavapipe (BUILD: -Dgallium-drivers=zink -Dvulkan-drivers=swrast -Degl=enabled
  * -Dgles2=enabled -Dplatforms= -Dc_args=-DPS5WL_PS5_SCANOUT=1 -Dcpp_args=-DPS5WL_PS5_SCANOUT=1 -Db_ndebug=true; with assertions Zink's
@@ -117,6 +119,28 @@ export_scanout(GLuint tex)
       CHECK(out.out_driver_data_written == sizeof(payload));
    }
    return payload;
+}
+
+/* gpud's question about its texture over a guest program's image (vrend_venus_linear_query); false: no answer. */
+struct linear_query {
+   uint64_t magic;
+   uint64_t offset, row_pitch, size, allocation_offset;
+   uint32_t format, tiling, usage, flags, target, width, height;
+};
+
+static bool
+linear_layout(GLuint tex, struct linear_query *query)
+{
+   *query = (struct linear_query){.magic = UINT64_C(0x56454e55534c494e)};
+   struct mesa_glinterop_export_in in = {
+      .version = MESA_GLINTEROP_EXPORT_IN_VERSION, .target = GL_TEXTURE_2D, .obj = tex, .access = MESA_GLINTEROP_ACCESS_READ_ONLY,
+      .out_driver_data_size = sizeof(*query), .out_driver_data = query,
+   };
+   struct mesa_glinterop_export_out out = {.version = MESA_GLINTEROP_EXPORT_OUT_VERSION, .dmabuf_fd = -1};
+   PFNMESAGLINTEROPEGLEXPORTOBJECTPROC export_object =
+      (PFNMESAGLINTEROPEGLEXPORTOBJECTPROC)eglGetProcAddress("eglGLInteropExportObjectMESA");
+   return export_object && export_object(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &out) == MESA_GLINTEROP_SUCCESS &&
+          out.out_driver_data_written == sizeof(*query);
 }
 
 static GLuint
@@ -359,6 +383,60 @@ main(void)
       if (extent.ticket)
          release(extent.ticket);
       free(screen);
+   }
+
+   /* 8. a guest program's linear image: 700x500 at 4 bytes a pixel, in whole 16 KiB units as the guest gives them */
+   {
+      const int w = 700, h = 500;
+      static const struct { GLenum internal, format, type; uint32_t vk; } formats[] = {
+         {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 37 /* R8G8B8A8_UNORM */},
+         {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 64 /* A2B10G10R10_UNORM_PACK32 */},
+      };
+      for (unsigned f = 0; f < 2; f++) {
+         const uint64_t bytes = ((uint64_t)w * 4 * h + 0x3fff) & ~UINT64_C(0x3fff);
+         uint32_t *const image = aligned_alloc(0x10000, (bytes + 0xffff) & ~UINT64_C(0xffff));
+         for (int i = 0; i < w * h; i++)
+            image[i] = 0xff000000u | (uint32_t)i;
+         GLuint tex;
+         glGenTextures(1, &tex);
+         glBindTexture(GL_TEXTURE_2D, tex);
+         glTexParameteri(GL_TEXTURE_2D, 0x9580 /* GL_TEXTURE_TILING_EXT */, 0x9585 /* GL_LINEAR_TILING_EXT */);
+         storage = image;
+         storage_bytes = bytes;
+         glTexStorage2D(GL_TEXTURE_2D, 1, formats[f].internal, w, h);
+         CHECK(glGetError() == GL_NO_ERROR && storage == NULL);
+         struct linear_query layout;
+         CHECK(linear_layout(tex, &layout));
+         CHECK(layout.offset == 0 && layout.allocation_offset == 0 && layout.row_pitch == (uint64_t)w * 4);
+         CHECK(layout.size >= (uint64_t)w * 4 * h && layout.size <= bytes);
+         CHECK(layout.format == formats[f].vk && layout.tiling == 1 && (layout.usage & 4 /* SAMPLED */));
+         CHECK(layout.width == (uint32_t)w && layout.height == (uint32_t)h);
+         uint32_t *const back = calloc((size_t)w * h, 4);
+         GLuint fb;
+         glGenFramebuffers(1, &fb);
+         glBindFramebuffer(GL_FRAMEBUFFER, fb);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+         glReadPixels(0, 0, w, h, formats[f].format, formats[f].type, back);
+         CHECK(glGetError() == GL_NO_ERROR);
+         int same = 0;
+         for (int i = 0; i < w * h; i++)
+            same += back[i] == (0xff000000u | (uint32_t)i);
+         printf("linear image: %d of %d pixels read back through the texture\n", same, w * h);
+         CHECK(same == w * h);
+         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         glDeleteFramebuffers(1, &fb);
+         glDeleteTextures(1, &tex);
+         glFinish();
+         free(back);
+         free(image);
+      }
+      storage = guest;
+      storage_bytes = probe_bytes;
+      GLuint tiled = texture(width, height);
+      struct linear_query none;
+      CHECK(glGetError() == GL_NO_ERROR && !linear_layout(tiled, &none));
+      glDeleteTextures(1, &tiled);
+      glFinish();
    }
 
    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

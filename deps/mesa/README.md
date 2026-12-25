@@ -976,7 +976,8 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   from the start, so Zink never replaces its backing object later (which would hold the texture twice, the guest's pages unused). Compiled on Linux too;
   the FreeBSD test bed's Zink uses the same patch.
 - **Venus LINEAR images shared with GL** are no longer special: the shared-memory backing and mapping reuse (old 0046-0048) and Zink's opaque-fd offset
-  import of them (old 0050-0052) are gone; the server aliases Venus images over guest pages. Exportable opaque-fd memory (0027) remains for Venus clients
+  import of them (old 0050-0052) are gone; the server aliases Venus images over guest pages. For that Zink makes a linear texture over them when `GL_TEXTURE_TILING_EXT` asks for one, keeps
+  the bytes and answers the server's question about the image's layout (0215); without it every Vulkan window is refused and black. Exportable opaque-fd memory (0027) remains for Venus clients
   without guest pages.
 
 Host tests: `tests/radv-direct-memory.c` (free extents, scattered pieces, guest RAM walked by the memory behind its address, merged runs, holes),

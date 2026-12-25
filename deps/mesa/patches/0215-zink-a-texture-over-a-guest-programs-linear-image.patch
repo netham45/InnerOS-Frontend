@@ -1,0 +1,131 @@
+zink: a texture over a guest program's linear image is linear, keeps its bytes and tells its layout
+
+The guest's Vulkan windows reach the compositor as linear images in guest pages. vrend makes a texture over those pages (vrend 0201, 0204): it sets
+GL_TEXTURE_TILING_EXT to linear, hands the pages over (0198) and asks Zink for the image's layout. Since the pages are no longer a memory object, nothing
+here did its part, and every Vulkan window was refused and stayed black:
+
+ - glTexStorage2D ignored the tiling, which GL only defines for memory objects. Zink made a tiled image, which needs more than the linear image's pages
+   (GL_OUT_OF_MEMORY). With the console's define the texture is linear now.
+ - The layout query was removed together with the opaque-fd import (old 0051). It is back for images on guest storage.
+ - Such an image already has its contents: PREINITIALIZED and valid from the start (old 0050).
+
+A storage-image use is only added where the format supports it in the tiling the image gets.
+
+Host test: tests/zink-guest-storage.c part 8.
+
+diff -r a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1678,6 +1678,11 @@
+    VkImageFormatListCreateInfo format_list;
+    enum pipe_format srgb = setup_format_list(screen, templ, alloc_info, formats, &format_list, &ici);
+    init_ici(screen, &ici, templ, templ->bind, ici_modifier_count);
++#ifdef PS5WL_PS5_SCANOUT
++   /* Guest storage under a linear texture is a program's finished image: its first layout transition must keep the bytes. */
++   if (alloc_info->guest_storage && ici.tiling == VK_IMAGE_TILING_LINEAR)
++      ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
++#endif
+ 
+    bool success = false;
+    VkImageFormatListCreateInfo *fmtlist = (formats[0] && formats[1]) ? &format_list : NULL;
+@@ -1826,6 +1831,9 @@
+          obj->ps5_guest_va = (void *)alloc_info->user_mem;
+          obj->ps5_guest_bytes = alloc_info->guest_storage_bytes;
+       }
++   } else if (alloc_info->guest_storage) {
++      obj->ps5_guest_linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
++      obj->ps5_format = ici.format;   /* the image's own, not a later mapping of the pipe format */
+    }
+ #endif
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+@@ -2004,7 +2012,9 @@
+    if (templ->target != PIPE_BUFFER && zink_guest_storage_eligible(screen, templ, whandle, user_mem, loader_private)) {
+       unsigned uses = 0;
+       if (util_res_sample_count(templ) <= 1 &&
+-          (zink_get_format_props(screen, templ->format)->optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
++          ((templ->bind & PIPE_BIND_LINEAR ? zink_get_format_props(screen, templ->format)->linearTilingFeatures :
++                                             zink_get_format_props(screen, templ->format)->optimalTilingFeatures) &
++           VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+          uses |= PIPE_BIND_SHADER_IMAGE;
+       if (util_format_is_srgb(templ->format) || util_format_srgb(templ->format) != PIPE_FORMAT_NONE)
+          uses |= ZINK_BIND_MUTABLE;
+@@ -2083,6 +2093,12 @@
+       if (res->dmabuf)
+          res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
+       res->layout = res->dmabuf ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED;
++#ifdef PS5WL_PS5_SCANOUT
++      if (res->obj->ps5_guest_linear) {
++         res->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
++         res->valid = true;
++      }
++#endif
+       res->linear = linear;
+       res->aspect = aspect_from_format(templ->format);
+    }
+@@ -3807,6 +3823,14 @@
+    void *ticket;
+ };
+ 
++/* What vrend asks about its texture over a guest program's linear image (vrend_venus_import_alias): the layout of the VkImage. */
++struct ps5wl_venus_linear_query {
++   uint64_t magic;
++   uint64_t offset, row_pitch, size, allocation_offset;
++   uint32_t format, tiling, usage, flags, target, width, height;
++};
++#define PS5WL_VENUS_LINEAR_QUERY_MAGIC UINT64_C(0x56454e55534c494e)
++
+ struct ps5wl_mesa_scanout_ticket {
+    struct zink_screen *screen;
+    struct zink_resource_object *object;
+@@ -3820,6 +3844,24 @@
+                                 struct pipe_resource *pres,
+                                 uint32_t bytes, void *data, bool *need_fd)
+ {
++   if (bytes == sizeof(struct ps5wl_venus_linear_query) && data &&
++       ((struct ps5wl_venus_linear_query *)data)->magic == PS5WL_VENUS_LINEAR_QUERY_MAGIC) {
++      const struct zink_resource_object *const obj = zink_resource(pres)->obj;
++      const VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
++      struct zink_screen *const screen = zink_screen(pscreen);
++      VkSubresourceLayout layout;
++      if (!obj->ps5_guest_linear)
++         return 0;
++      VKSCR(GetImageSubresourceLayout)(screen->dev, obj->image, &sub, &layout);
++      *(struct ps5wl_venus_linear_query *)data = (struct ps5wl_venus_linear_query){
++         .magic = PS5WL_VENUS_LINEAR_QUERY_MAGIC,
++         .offset = layout.offset, .row_pitch = layout.rowPitch, .size = layout.size, .allocation_offset = obj->offset,
++         .format = obj->ps5_format, .tiling = VK_IMAGE_TILING_LINEAR, .usage = (uint32_t)obj->vkusage, .flags = (uint32_t)obj->vkflags,
++         .target = pres->target, .width = pres->width0, .height = pres->height0,
++      };
++      *need_fd = false;
++      return sizeof(struct ps5wl_venus_linear_query);
++   }
+    if (bytes != sizeof(struct ps5wl_mesa_scanout_export) || !data)
+       return 0;
+    struct ps5wl_mesa_scanout_export *refusal = data;
+diff -r a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1280,6 +1280,7 @@
+    VkImageTiling ps5_tiling;
+    void *ps5_guest_va; /* the GPU server's mapping of the guest storage behind the image, ps5_guest_bytes long; NULL: Zink's own memory */
+    uint64_t ps5_guest_bytes;
++   bool ps5_guest_linear; /* a guest program's linear image on guest storage: vrend may ask for its layout */
+    uint32_t ps5_why; /* creation-time reasons an image is not pool backed */
+    uint32_t ps5_seen_format, ps5_seen_usage, ps5_seen_flags;
+ #endif
+diff -r a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -3477,6 +3477,12 @@
+       memObj->TextureTiling = texObj->TextureTiling;
+       bindings |= PIPE_BIND_SHARED;
+    }
++#ifdef PS5WL_PS5_SCANOUT
++   /* gpud makes a texture over a guest program's linear image: the pages are handed over beside GL (ps5wl_storage_take), not as a
++    * memory object, and hold linear rows. */
++   else if (texObj->TextureTiling == GL_LINEAR_TILING_EXT)
++      bindings |= PIPE_BIND_LINEAR;
++#endif
+ 
+    if (texObj->IsProtected)
+       bindings |= PIPE_BIND_PROTECTED;
