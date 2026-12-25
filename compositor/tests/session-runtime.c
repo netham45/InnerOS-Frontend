@@ -32,23 +32,13 @@ int main(void) {
 	unsetenv("PS5WL_LOG_WAIT_MS");
 	char error[256];
 	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
-	/* The heap is PS5WL_HOST_HEAP_MIB in all; flexible memory gives what it can (in 2 MiB units, at most 768 MiB) and direct memory holds the rest. */
-	const uint64_t mib = UINT64_C(1) << 20;
-	assert(PS5WL_HOST_HEAP_MIB == 1024 && PS5WL_HOST_FIXED_MIB == 112 + 112 + 64);
-	assert(ps5wl_heap_direct_mib(768 * mib) == 256 && ps5wl_heap_direct_mib(769 * mib) == 256 && ps5wl_heap_direct_mib(768 * mib - 1) == 258);
-	assert(PS5WL_HOST_HEAP_FLEXIBLE_MIB == 768 && ps5wl_heap_direct_mib(0) == 1024 && ps5wl_heap_direct_mib(1024 * mib) == 256 && ps5wl_heap_direct_mib(4096 * mib) == 256);
-	/* The donation is what is free less the host's share, in 2 MiB units, and no more than the largest free run: with flexible memory giving 768 MiB the console's
-	 * free 11712 MiB pool gives 11168 MiB, with no direct part 11424 MiB; a pool that cannot leave the host its share gives 0. */
-	const uint64_t host = (uint64_t)(PS5WL_HOST_FIXED_MIB + 256) << 20;
-	assert(ps5wl_donation_mib(11712 * mib, 11712 * mib, 256) == 11168 && ps5wl_donation_mib(11712 * mib, 11712 * mib, 0) == 11424);
-	assert(ps5wl_donation_mib(host + 2049 * mib, 8192 * mib, 256) == 2048 && ps5wl_donation_mib(host + 2048 * mib - 1, 8192 * mib, 256) == 2046);
-	assert(ps5wl_donation_mib(11712 * mib, 7681 * mib, 256) == 7680);   /* the run is the limit, in 2 MiB units */
-	assert(ps5wl_donation_mib(host, 8192 * mib, 256) == 0 && ps5wl_donation_mib(0, 0, 0) == 0);
-	/* The heap holds what is free beyond the compositor and the slack, never less than its direct part, in whole 2 MiB units. */
-	assert(ps5wl_host_heap_bytes(400 * mib, 256) == 256 * mib);
-	assert(ps5wl_host_heap_bytes(1500 * mib, 256) == (1500 - 112 - 64) * mib);
-	assert(ps5wl_host_heap_bytes(1500 * mib + 3 * mib, 256) == (1500 - 112 - 64 + 2) * mib);
-	assert(ps5wl_host_heap_bytes(0, 256) == 256 * mib && ps5wl_host_heap_bytes(0, 0) == 0);
+	/* The donation is what is free less the host's share, in 2 MiB units, and no more than the largest free run; a pool that cannot leave the host its share
+	 * gives 0.  On the console 12,096 MiB less the three screen buffers and the compositor's Vulkan device are free. */
+	const uint64_t mib = UINT64_C(1) << 20, host = (uint64_t)PS5WL_HOST_FIXED_MIB << 20;
+	assert(ps5wl_donation_mib(11976 * mib, 11976 * mib) == 11976 - PS5WL_HOST_FIXED_MIB);
+	assert(ps5wl_donation_mib(host + 2049 * mib, 8192 * mib) == 2048 && ps5wl_donation_mib(host + 2048 * mib - 1, 8192 * mib) == 2046);
+	assert(ps5wl_donation_mib(11976 * mib, 7681 * mib) == 7680);   /* the run is the limit, in 2 MiB units */
+	assert(ps5wl_donation_mib(host, 8192 * mib) == 0 && ps5wl_donation_mib(0, 0) == 0);
 	assert(!ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
 
 	char file[] = "/tmp/ps5wl-session-XXXXXX";

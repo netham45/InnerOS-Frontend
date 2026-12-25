@@ -117,10 +117,10 @@ int ps5wl_session_virgl_enabled(void);
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
-/* The process heap's direct budget, held for the rest of the process, and what the title's flexible memory can give the heap now (what it already holds and what
- * is still available; compositor/src/backend/ps5/alloc_site.c). */
-int ps5wl_host_heap_hold(uint64_t bytes);
-uint64_t ps5wl_host_heap_flexible_bytes(void);
+/* The process heap (backend/ps5/alloc_site.c) may use guest pages from here on: Venus devices' host memory lies there, and what flexible memory has no room
+ * for.  0 or -errno.  on_guest_pages: some of its blocks do now. */
+int ps5wl_host_heap_guest_begin(void);
+bool ps5wl_host_heap_on_guest_pages(void);
 /* gpud's thread stacks, all of them at once (ps5wl_gpud.h, which the boot recipe test build leaves out). */
 int ps5wl_gpud_reserve_stacks(void);
 
@@ -2840,8 +2840,6 @@ int32_t sceKernelMunmap(void *address, size_t length);
  * allocation mixed into the preferred contiguous donor. */
 #define PS5WL_DONOR_HIGH_START (4ll << 30)
 static int64_t donation_search_start = PS5WL_DONOR_HIGH_START;
-/* The heap's direct part (runtime.h ps5wl_heap_direct_mib), fixed with the DMAP donation and held right after it. */
-static unsigned heap_direct_mib;
 #if defined(PS5WL_DONATION_WINDOWED)
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
 #define PS5WL_MAP_FIXED 0x10
@@ -2927,8 +2925,8 @@ static void direct_largest_run(int64_t start, int64_t end, unsigned depth, int64
 	direct_largest_run(at + (int64_t)bytes, end, depth + 1, best_at, best_bytes);
 }
 
-/* The guest gets everything that is free in the pool at start except the host's share (runtime.h: PS5WL_HOST_FIXED_MIB and the heap's direct part), in 2 MiB
- * units of one free run (what the DMAP view takes).  Below the guest's minimum the session does not start, and the reason reaches the launcher. */
+/* The guest gets everything that is free in the pool at start except the host's share (runtime.h: PS5WL_HOST_FIXED_MIB), in 2 MiB units of one free run (what the DMAP
+ * view takes).  Below the guest's minimum the session does not start, and the reason reaches the launcher. */
 static int ps5_donate_dmap(void) {
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	const uint64_t free_bytes = pool > 0 ? direct_free_bytes(0, pool, 0) : 0;
@@ -2936,14 +2934,13 @@ static int ps5_donate_dmap(void) {
 	uint64_t run_bytes = 0;
 	if (pool > 0)
 		direct_largest_run(0, pool, 0, &run_at, &run_bytes);
-	heap_direct_mib = ps5wl_heap_direct_mib(ps5wl_host_heap_flexible_bytes());
-	const unsigned mib = ps5wl_donation_mib(free_bytes, run_bytes, heap_direct_mib);
+	const unsigned mib = ps5wl_donation_mib(free_bytes, run_bytes);
 	int rc;
 
 	if (mib < PS5WL_GUEST_RAM_MIN_GIB * 1024)
 		return refuse_boot(ENOMEM, "Not enough free console memory for Linux: %llu MiB free (largest free run %llu MiB), Linux needs %u GiB beside the %u MiB the host keeps. "
 				"Close other apps and try again.", (unsigned long long)(free_bytes >> 20), (unsigned long long)(run_bytes >> 20),
-				PS5WL_GUEST_RAM_MIN_GIB, PS5WL_HOST_FIXED_MIB + heap_direct_mib);
+				PS5WL_GUEST_RAM_MIN_GIB, PS5WL_HOST_FIXED_MIB);
 	donation_search_start = run_at;
 	rc = ps5wl_donation_alloc(&donate_ops, &donation, mib, 1024); /* one contiguous run of GiB extents and the rest; nothing donated yet */
 	if (rc)
@@ -3029,6 +3026,9 @@ static int ps5_ram_return(void *ctx) {
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core RAM_RETURN end rc=%d", rc);
 	if (rc < 0)
 		return rc;
+	/* Blocks of the process heap that lie in guest pages stay there (gpud_guest_heap_keep): the memory is this process's again, and goes when it ends, which is next. */
+	if (ps5wl_host_heap_on_guest_pages())
+		return 0;
 	wlr_log(WLR_INFO, "session: donated native mappings release begin");
 	rc = ps5wl_donation_release(&donate_ops, &donation);
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
@@ -3085,21 +3085,16 @@ static int ps5_boot(void *ctx) {
 	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
 	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
 	 * is never a software-GL fallback or a preflight on the main loop. */
-	/* The host's fixed parts are taken right after the donation, before anything else can: gpud's thread stacks and the process heap's direct budget, which is
-	 * what the whole-GiB donation left beyond the host's other parts.  The guest does not start without them. */
+	/* gpud's thread stacks are taken right after the donation, before anything else can.  The guest does not start without them. */
 	rc = ps5wl_gpud_reserve_stacks();
 	if (rc)
 		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %u MiB of console memory for the GPU server's threads (rc=%d). Close other apps and try again.",
 				PS5WL_HOST_STACKS_MIB, rc);
-	const int64_t pool = sceKernelGetDirectMemorySize();
-	const uint64_t heap_bytes = ps5wl_host_heap_bytes(pool > 0 ? direct_free_bytes(0, pool, 0) : 0, heap_direct_mib);
-	rc = ps5wl_host_heap_hold(heap_bytes);
-	if (rc)
-		return refuse_boot(rc < 0 ? -rc : ENOMEM, "Could not reserve %llu MiB of console memory for the GPU server's heap (rc=%d). Close other apps and try again.",
-				(unsigned long long)(heap_bytes >> 20), rc);
 	/* gpud's guest-page mapping backend (session_ps5_dumb.c): every GPU buffer, the arena and 2D scanouts are SDK views of the donated pages,
 	 * so the guest does not start without it.  A later session only refreshes the extents. */
 	rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
+	if (!rc)
+		rc = ps5wl_host_heap_guest_begin();
 	if (rc)
 		return refuse_boot(rc < 0 ? -rc : EIO, "The GPU could not be given access to Linux's memory (rc=%d).", rc);
 	if (ps5wl_session_virgl_enabled()) {

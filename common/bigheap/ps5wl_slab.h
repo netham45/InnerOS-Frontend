@@ -1,7 +1,7 @@
 /* Small-object heap.  The SDK's libc heap is one mspace behind one mutex (the Venus compile rings, which allocate and free small objects by the million from a
  * dozen threads, spent about 80% of their in-batch time asleep on it), and its pages are wired from the console's small VM domain 0.  This layer serves blocks of
  * up to 64 KiB without a global lock, without thread-local storage (the SDK's emulated TLS allocates on first touch) and from spans of the page heaps
- * (ps5wl_bigheap.h: direct memory, then flexible memory), never from the SDK allocator:
+ * (ps5wl_bigheap.h: flexible memory, then guest pages), never from the SDK allocator:
  *
  *  - 32 shards, a thread's shard is a hash of pthread_self(); each shard has its own spin lock held for a few instructions and, per size class (24 classes,
  *    16 B .. 2 KiB, at most 25% apart), a list of spans that have a free slot.
@@ -13,6 +13,8 @@
  *    heap or of the SDK allocator is simply not ours.
  *  - a span that becomes empty goes to a small pool of empty spans or back to its source; a byte cap bounds what the layer holds.  When no span of a class can be
  *    made (the cap, the source refused), a free slot in another shard's span of the class serves the request before the caller is refused.
+ *  - the host memory of Venus devices (gpu-server/core/gpud_guest.c) has a slab of its own whose spans are guest pages: no block of the process's own lies between
+ *    a game's, so when the game's device goes its spans are empty and Linux gets the pages back.  free, usable_size and realloc find a block of either by address.
  *
  * ps5wl_slab_alloc returns NULL whenever it does not serve a request (not initialised, size above PS5WL_SLAB_MAX, byte cap, the span source refused) and the router
  * then asks the page heaps.  No libc allocation, no thread-local storage, no printing.  Portable C11. */
@@ -54,5 +56,13 @@ void *ps5wl_slab_alloc(size_t size);       /* NULL: not served (size 0 is served
 size_t ps5wl_slab_usable(const void *ptr);   /* 0 for a pointer that is not a block of ours */
 bool ps5wl_slab_free(void *ptr);           /* false: not ours, nothing done */
 void ps5wl_slab_stats(struct ps5wl_slab_stats *out);
+
+/* The Venus devices' slab. */
+bool ps5wl_slab_device_init(uint64_t max_bytes, const struct ps5wl_slab_spans *spans);
+void *ps5wl_slab_device_alloc(size_t size);
+/* Called every fraction of a second by one thread: once the devices stopped allocating, or gave back half of what they held, every empty span goes back to its
+ * source (true). */
+bool ps5wl_slab_device_idle(void);
+void ps5wl_slab_device_stats(struct ps5wl_slab_stats *out);
 
 #endif

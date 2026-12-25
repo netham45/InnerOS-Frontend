@@ -44,10 +44,10 @@ static int pg_decommit(void *at, size_t len, uint64_t)
 {
 	return mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == at ? 0 : -1;
 }
-static const struct ps5wl_bigheap_backend pages = { pg_reserve, pg_commit, pg_decommit };
+static const struct ps5wl_bigheap_backend pages = { pg_reserve, pg_commit, pg_decommit, nullptr };
 extern "C" void ps5wl_heap_route_start(void)
 {
-	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &pages, 256ull << 20, 256ull << 20);
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &pages, 256ull << 20, 256ull << 20);
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)

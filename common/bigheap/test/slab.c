@@ -40,7 +40,7 @@ size_t __real_malloc_usable_size(void *p) { return SDK(malloc_usable_size(p)); }
 static void *sdk_span_alloc(size_t bytes) { return __real_memalign(bytes, bytes); }
 static const struct ps5wl_slab_spans sdk_spans = { sdk_span_alloc, __real_free };
 
-/* The router's page heaps (on the console the direct budget, then flexible memory): an mmap backend, 256 MiB of direct; the router never asks the SDK
+/* The router's page heaps (on the console flexible memory, then guest pages): an mmap backend, 256 MiB of flexible memory; the router never asks the SDK
  * allocator for a block. */
 static int pg_reserve(size_t len, void **base)
 {
@@ -60,10 +60,10 @@ static int pg_decommit(void *at, size_t len, uint64_t cookie)
 	(void)cookie;
 	return mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == at ? 0 : -1;
 }
-static const struct ps5wl_bigheap_backend pages = { pg_reserve, pg_commit, pg_decommit };
+static const struct ps5wl_bigheap_backend pages = { .reserve = pg_reserve, .commit = pg_commit, .decommit = pg_decommit };
 void ps5wl_heap_route_start(void)
 {
-	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &pages, 256 * ((size_t)1 << 20), 256 * ((size_t)1 << 20));
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &pages, 256 * ((size_t)1 << 20), 256 * ((size_t)1 << 20));
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
@@ -675,7 +675,7 @@ static void sc_router(void)
 	CHECK(ps5wl_slab_usable(r) == 5120);
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
 	r = ps5wl_realloc(r, 70000);   /* above the slab's top class: out to the page heap */
-	CHECK(!ps5wl_slab_usable(r) && ps5wl_bigheap_owns(ps5wl_bigheap_direct, r));
+	CHECK(!ps5wl_slab_usable(r) && ps5wl_bigheap_owns(ps5wl_bigheap_flexible, r));
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
 	r = ps5wl_realloc(r, 40);   /* a page block that shrinks below half of it goes back to the slab */
 	CHECK(r && ps5wl_slab_usable(r));

@@ -115,8 +115,8 @@ if meson.is_cross_build()
     # every thread this executable creates registers with gpud's stall registry (fatal-signal wait report, stall sampler): thread_register.c
     sources += ['src/backend/ps5/thread_register.c']
     ps5wl_only_link_args += ['-Wl,--wrap=pthread_create']
-    # The session holds the process heap's direct budget (ps5wl_host_heap_hold) in the routed heap below: a session without it would leave every block to the SDK
-    # allocator, whose pages are wired from domain 0.
+    # The session needs the routed heap below (flexible memory, then guest pages): without it every block would be the SDK allocator's, whose pages are wired
+    # from domain 0.
     if not get_option('alloc_census')
       error('-Dsession=true needs -Dalloc_census=true (the process heap: common/bigheap)')
     endif
@@ -133,6 +133,7 @@ if meson.is_cross_build()
         '-Wl,--export-dynamic-symbol=ps5wl_malloc', '-Wl,--export-dynamic-symbol=ps5wl_calloc', '-Wl,--export-dynamic-symbol=ps5wl_realloc',
         '-Wl,--export-dynamic-symbol=ps5wl_free', '-Wl,--export-dynamic-symbol=ps5wl_posix_memalign', '-Wl,--export-dynamic-symbol=ps5wl_aligned_alloc',
         '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size',
+        '-Wl,--export-dynamic-symbol=ps5wl_guest_block_alloc', '-Wl,--export-dynamic-symbol=ps5wl_guest_block_free',
         '-Wl,--export-dynamic-symbol=ps5wl_cxx_new', '-Wl,--export-dynamic-symbol=ps5wl_free_owned']
     endif
     includes += include_directories(fs.parent(get_option('rammap_c')))

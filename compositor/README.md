@@ -338,26 +338,25 @@ The ops that talk to the core are a table (`src/session.h`):
   default, with `-Ddonate_c=<file>`): at start the compositor measures what the direct-memory pool has
   free and gives the guest all of it but the host's share, in 2 MiB units of one physically contiguous
   run (`LKL_RAM_F_DMAP`; the core switches exactly that range to write-back for the guest's lifetime).
-  The process heap (`common/bigheap`) is 1,024 MiB in all (`PS5WL_HOST_HEAP_MIB` in `src/runtime.h`):
-  the title's flexible memory gives what it can of it, measured before the donation and at most 768 MiB
-  (the rest of the 1 GiB partition stays with thread stacks, loaded modules and shared-memory objects),
-  and direct memory holds the rest. The host's share of the direct pool is that direct part, 112 MiB for
-  the compositor and the display (three 32 MiB 4K scanout buffers and 16 MiB for the compositor's own
-  Vulkan device), 112 MiB for the GPU server's thread stacks (224 x 512 KiB) and 64 MiB of slack: with
-  768 MiB from flexible memory that is 544 MiB, so the console's 11,712 MiB pool gives the guest
-  11,168 MiB. The compositor encodes every frame with the sRGB transfer function, so wlroots draws in
+  The title has 12,736 MiB. 640 of them are flexible memory (`PS5WL_HOST_FLEXIBLE_MIB` in `src/runtime.h`,
+  `kernel.flexibleMemorySize` in both `hbldr.c`), which holds what the system maps for the process and the
+  process heap (`common/bigheap`); the direct pool has the other 12,096. The host's share of what is free
+  there at start is 80 MiB for the GPU server's thread stacks (160 x 512 KiB) and 24 MiB for what is taken later (a new GPU ring after a hang). The
+  three 32 MiB screen buffers and the compositor's Vulkan device exist by then. The compositor encodes
+  every frame with the sRGB transfer function, so wlroots draws in
   one pass through the sRGB view of the scanout buffer; its gamma 2.2 default would add a 64 MiB FP16
-  blend image per buffer. Right after the donation, before BOOT, the stacks are reserved and the heap holds its whole budget (what is then
-  free beyond the compositor and the slack). There is one attempt and no smaller retry: if the donation,
-  the stacks or the heap cannot be had, the guest does not start, and the reason goes to the session
+  blend image per buffer. Right after the donation, before BOOT, the stacks are reserved.
+  There is one attempt and no smaller retry: if the donation
+  or the stacks cannot be had, the guest does not start, and the reason goes to the session
   result (`boot_errno`, `boot_error`), which the launcher shows. Below 2 GiB for the guest the session
   is refused the same way. The boot recipe keeps the core's page tables, task stacks and disk buffers out
   of the donation; `PS5WL_LKL_RAM_MIB` may request less guest RAM, within its bounds. GPU buffers are
   guest pages: the GPU server maps the pages the guest gives it and never allocates memory for the guest.
   The process heap (`common/bigheap`) never uses the SDK allocator, whose pages are wired from the
   console's small VM domain 0: blocks of up to 64 KiB come from the slab (spans of at most 640 MiB in
-  all), everything else from the direct budget and then from explicitly mapped flexible memory; when
-  both are full an allocation fails. `-Dsession=true` needs `-Dalloc_census=true`, the
+  all), everything else from explicitly mapped flexible memory. When that is full, except 64 MiB for the
+  system, the heap goes on in pages the guest gave the GPU server; the host memory of Venus devices
+  always lies there and goes back to Linux when the device ends. `-Dsession=true` needs `-Dalloc_census=true`, the
   build that routes the heap.
   The native PS5 Zink/Gallium renderer is a default-off guest feature until
   **every** stock desktop GL process uses hardware. No virgl device is required

@@ -199,6 +199,18 @@ endif
 if not meson.is_cross_build()
   test('gpud-guest', executable('gpud-guest-test', 'tests/gpud-guest.c', 'core/gpud_guest.c',
     override_options: ['b_ndebug=false'], include_directories: inc, dependencies: threads))
+  # The process heap (common/bigheap): alone, and over the arena's guest pages with malloc and free routed as on the console.
+  bigheap = files('../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_slab.c', '../common/bigheap/ps5wl_heap_route.c')
+  bigheap_inc = include_directories('../common/bigheap')
+  if get_option('b_sanitize') == 'none'   # its own allocator
+    foreach name : ['bigheap', 'slab']
+      test('heap-' + name, executable('heap-' + name + '-test', '../common/bigheap/test' / name + '.c', bigheap, c_args: name == 'slab' ? ['-DPS5WL_SLAB_TEST'] : [],
+        override_options: ['b_ndebug=false'], include_directories: bigheap_inc, dependencies: threads), timeout: 300)
+    endforeach
+    test('heap-guest', executable('heap-guest-test', 'tests/heap-guest.c', 'core/gpud_guest.c', bigheap,
+      link_args: ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size'],
+      override_options: ['b_ndebug=false'], include_directories: [inc, bigheap_inc], dependencies: threads), timeout: 150)
+  endif
   # The guest-page wire on a real gpud-host (pool chunks, Venus blobs, GUEST_BLOB proofs, CONTEXT_CLOSING, GUEST_PAGES_RELEASE).
   test('vtest-guest-pages', find_program('python3'), args: [files('tests/vtest-guest-pages.py'), gpud_host], timeout: 300)
   if get_option('virgl_gl')

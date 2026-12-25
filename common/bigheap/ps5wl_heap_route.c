@@ -1,5 +1,5 @@
 /* The process heap: blocks of up to 64 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock), everything else and whatever the slab declines
- * from the page heaps (ps5wl_bigheap.h: the direct-memory budget, then flexible memory).  Nothing is ever allocated through the SDK allocator, whose pages are wired
+ * from the page heaps (ps5wl_bigheap.h: flexible memory, then guest pages).  Nothing is ever allocated through the SDK allocator, whose pages are wired
  * from the console's small VM domain 0: when both page heaps are full the request fails (NULL, ENOMEM).  Pointers the SDK allocator made anyway (libc's own
  * allocations, freed by our callers) are recognised by address and handed back to it.  The heaps are started by ps5wl_heap_route_start() on the first call,
  * whichever comes first: the executable's census wrappers (compositor/src/backend/ps5/alloc_site.c) or, through the dynamic exports, the Mesa DSOs
@@ -210,17 +210,18 @@ static inline void route_ready(void)
 		route_begin();
 }
 
-/* Whole pages: the direct budget, then flexible memory. */
+/* Whole pages: flexible memory, then guest pages. */
 static void *page_alloc(size_t size, size_t alignment)
 {
-	void *ptr = ps5wl_bigheap_alloc(ps5wl_bigheap_direct, size, alignment);
-	return ptr ? ptr : ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, size, alignment);
+	void *ptr = ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, size, alignment);
+	return ptr ? ptr : ps5wl_bigheap_alloc(ps5wl_bigheap_guest, size, alignment);
 }
 
 static struct ps5wl_bigheap *page_owner(const void *ptr)
 {
-	return ps5wl_bigheap_owns(ps5wl_bigheap_direct, ptr) ? ps5wl_bigheap_direct :
-		ps5wl_bigheap_owns(ps5wl_bigheap_flexible, ptr) ? ps5wl_bigheap_flexible : NULL;
+	return ps5wl_bigheap_owns(ps5wl_bigheap_flexible, ptr) ? ps5wl_bigheap_flexible :
+		ps5wl_bigheap_owns(ps5wl_bigheap_guest, ptr) ? ps5wl_bigheap_guest :
+		ps5wl_bigheap_owns(ps5wl_bigheap_device, ptr) ? ps5wl_bigheap_device : NULL;
 }
 
 static void *block_alloc(size_t size)
@@ -354,6 +355,18 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 {
 	route_ready();
 	return aligned_block(alignment, size);
+}
+
+void *ps5wl_device_malloc(size_t size)
+{
+	void *ptr = ps5wl_slab_device_alloc(size);
+	return ptr ? ptr : ps5wl_malloc(size);
+}
+
+void ps5wl_device_heap_idle(void)
+{
+	if (ps5wl_bigheap_enabled(ps5wl_bigheap_device) && ps5wl_slab_device_idle())
+		ps5wl_bigheap_flush(ps5wl_bigheap_device);
 }
 
 /* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c): the same heaps as malloc.  ps5wl_cxx_new returns NULL when both page heaps

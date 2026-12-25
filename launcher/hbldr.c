@@ -57,8 +57,8 @@ along with this program; see the file COPYING. If not, see
 
 
 /* kernel.flexibleMemorySize: the title's flexible-memory partition (default 448 MB, console maximum 1 GiB). The compositor runs
- * in this title, and its heap, thread stacks and every SHM mapping (RADV exportable memory behind each Venus host-visible
- * blob) are charged to that partition.  Those extra 576 MiB over the default come out of the title's direct memory (kernel_1060 appmgr: 12,288 - 576 = the 11,712 MiB pool).
+ * in this title, and its heap, default thread stacks and SHM mappings are charged to that partition: 640 MiB (compositor/src/runtime.h PS5WL_HOST_FLEXIBLE_MIB,
+ * keep in step).  What is over the default comes out of the title's direct memory (kernel_1060 appmgr: 12,288 - 192 = a 12,096 MiB pool).
  *
  * TEST BUILD ONLY: -DPS5WL_EXT_DMEM_MIB=<even MiB> adds kernel.extendedDirectMemorySizeInMiB (see the InnerOS launcher's hbldr.c). */
 #define PS5WL_STR2(x) #x
@@ -68,13 +68,15 @@ along with this program; see the file COPYING. If not, see
 #else
 #define PARAM_EXT_DMEM ""
 #endif
+/* attribute3 0x40 declares 120 Hz output: sceVideoOutConfigureOutput refuses 119.88 Hz (0x80290016) to a title without it.  Not 0x40000 or 0x80000, which declare
+ * variable refresh. */
 static const char param_json[] = "{\n"
   "  \"applicationCategoryType\": 0,\n"
   "  \"attribute\": 1,\n"
   "  \"attribute2\": 0,\n"
-  "  \"attribute3\": 4,\n"
+  "  \"attribute3\": 68,\n"
   "  \"kernel\": {\n"
-  "    \"flexibleMemorySize\": 1073741824" PARAM_EXT_DMEM "\n"
+  "    \"flexibleMemorySize\": 671088640" PARAM_EXT_DMEM "\n"
   "  },\n"
   "  \"titleId\": \"PSWL00002\",\n"
   "  \"contentId\": \"IV9999-PSWL00002_00-PS5WAYLAND000000\",\n"

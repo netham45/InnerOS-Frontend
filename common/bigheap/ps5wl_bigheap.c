@@ -1,7 +1,6 @@
 /* Page heaps; see ps5wl_bigheap.h. */
 #include "ps5wl_bigheap.h"
 
-#include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -17,7 +16,7 @@
 #define KIND(h) ((uint32_t)(h) & 0xf0000000u)
 #define LEN(h) ((unsigned)((h) & 0x0fffffffu))
 #define MAP_BACKOFF 256u
-#define SLACK_UNITS 8u     /* free committed units kept (16 MiB), so a burst does not commit and give back units around every block */
+#define SLACK_UNITS 8u     /* free committed units kept (16 MiB), so a burst does not commit and give back units around every block; none where the backend places */
 
 /* A freed block is quarantined before its pages can be handed out again: a stale pointer into it (a destroyed object another thread still touches) then
  * writes into memory nobody owns instead of into the next block's data.  Taken back when space runs out (alloc drains it before committing a unit), when the
@@ -37,8 +36,7 @@ struct ps5wl_bigheap {
 	atomic_flag lock;
 	const struct ps5wl_bigheap_backend *backend;
 	uintptr_t base;                        /* set once before `enabled` */
-	unsigned npages, limit_units;          /* the range; the budget in units (under lock) */
-	bool held;                             /* under lock: the budget is held, free units stay */
+	unsigned npages, limit_units, slack;   /* the range, the budget in units, the free pages kept (set once before `enabled`) */
 	unsigned units_live, free_pages;       /* under lock: committed units, pages of free runs */
 	struct quar quar_ring[QUAR_ENTRIES];   /* under lock */
 	unsigned quar_head, quar_count, quar_pages;
@@ -49,13 +47,15 @@ struct ps5wl_bigheap {
 	_Atomic uint64_t st_poison_hits, st_poison_addr, st_poison_val, st_poison_site, st_double_free, st_quar_pages;
 	uint32_t hd[MAX_PAGES], ft[MAX_PAGES];
 	uint64_t cookie[MAX_UNITS];          /* backend cookie of each committed unit */
+	atomic_bool placed[MAX_UNITS];       /* a place backend's range is shared: the units that are this heap's */
 	uint64_t stamped[MAX_STAMPS / 64];   /* stamp words written into freed memory and not yet checked */
 	uintptr_t site[MAX_STAMPS];          /* who freed the block that holds each stamp */
 };
 
-static struct ps5wl_bigheap heaps[2] = { { .lock = ATOMIC_FLAG_INIT }, { .lock = ATOMIC_FLAG_INIT } };
-struct ps5wl_bigheap *const ps5wl_bigheap_direct = &heaps[0];
-struct ps5wl_bigheap *const ps5wl_bigheap_flexible = &heaps[1];
+static struct ps5wl_bigheap heaps[3] = { { .lock = ATOMIC_FLAG_INIT }, { .lock = ATOMIC_FLAG_INIT }, { .lock = ATOMIC_FLAG_INIT } };
+struct ps5wl_bigheap *const ps5wl_bigheap_flexible = &heaps[0];
+struct ps5wl_bigheap *const ps5wl_bigheap_guest = &heaps[1];
+struct ps5wl_bigheap *const ps5wl_bigheap_device = &heaps[2];
 
 /* Units taken out of the free space while the lock was held: given back to the backend after it is dropped. */
 struct release { unsigned unit, n; };
@@ -109,7 +109,7 @@ static uint64_t whole_units(uint64_t bytes, uint64_t max)
 
 bool ps5wl_bigheap_init(struct ps5wl_bigheap *h, const struct ps5wl_bigheap_backend *be, uint64_t range_bytes, uint64_t budget_bytes)
 {
-	if (!be || !be->reserve || !be->commit || !be->decommit)
+	if (!be || !be->reserve || !be->commit == !be->place || !be->decommit)
 		return false;
 	range_bytes = whole_units(range_bytes, PS5WL_BIGHEAP_MAX_RANGE);
 	budget_bytes = whole_units(budget_bytes, range_bytes);
@@ -132,6 +132,7 @@ bool ps5wl_bigheap_init(struct ps5wl_bigheap *h, const struct ps5wl_bigheap_back
 	h->base = (uintptr_t)at;
 	h->npages = (unsigned)(range_bytes / PS5WL_BIGHEAP_PAGE);
 	h->limit_units = (unsigned)(budget_bytes / PS5WL_BIGHEAP_UNIT);
+	h->slack = be->place ? 0 : SLACK_UNITS * UNIT_PAGES;
 	run_set(h, 0, h->npages, HOLE);
 	atomic_store_explicit(&h->enabled, true, memory_order_release);
 	return true;
@@ -200,14 +201,14 @@ static void *take(struct ps5wl_bigheap *h, unsigned pages, unsigned align)
 }
 
 /* Under lock.  The free run [page, page + len) holds whole units: beyond the slack, the highest of them leave the free space (holes being given back) and go to
- * `rel` for the caller to decommit once the lock is dropped.  Never once the budget is held.  Returns whether it did. */
+ * `rel` for the caller to decommit once the lock is dropped.  Returns whether it did. */
 static bool trim(struct ps5wl_bigheap *h, unsigned page, unsigned len, struct release *rel)
 {
 	const unsigned u0 = (page + UNIT_PAGES - 1) / UNIT_PAGES, u1 = (page + len) / UNIT_PAGES;
-	if (h->held || u1 <= u0 || h->free_pages <= SLACK_UNITS * UNIT_PAGES)
+	if (u1 <= u0 || h->free_pages <= h->slack)
 		return false;
 	unsigned n = u1 - u0;
-	const unsigned spare = (h->free_pages - SLACK_UNITS * UNIT_PAGES) / UNIT_PAGES;
+	const unsigned spare = (h->free_pages - h->slack) / UNIT_PAGES;
 	if (n > spare)
 		n = spare;
 	if (!n)
@@ -262,10 +263,22 @@ static unsigned quar_drain(struct ps5wl_bigheap *h, struct release *rels)
 
 static void do_releases(struct ps5wl_bigheap *h, const struct release *rels, unsigned n)
 {
+	const bool placed = h->backend->place;
 	for (unsigned k = 0; k < n; k++)
 		for (unsigned u = rels[k].unit; u < rels[k].unit + rels[k].n; u++) {
-			const int rc = h->backend->decommit((void *)(h->base + (size_t)u * PS5WL_BIGHEAP_UNIT), PS5WL_BIGHEAP_UNIT, h->cookie[u]);
 			unsigned page = u * UNIT_PAGES, len = UNIT_PAGES;
+			if (placed) {   /* a plain hole before the backend has it back: from then on it may place it again, for another thread */
+				atomic_store_explicit(&h->placed[u], false, memory_order_relaxed);
+				lock_take(h);
+				merge(h, &page, &len, HOLE);
+				lock_drop(h);
+			}
+			const int rc = h->backend->decommit((void *)(h->base + (size_t)u * PS5WL_BIGHEAP_UNIT), PS5WL_BIGHEAP_UNIT, h->cookie[u]);
+			if (placed) {
+				atomic_fetch_add_explicit(&h->st_unmap, 1, memory_order_relaxed);
+				atomic_fetch_sub_explicit(&h->st_mapped, PS5WL_BIGHEAP_UNIT, memory_order_relaxed);
+				continue;
+			}
 			lock_take(h);
 			if (rc) {   /* the memory is still there: it is free space again */
 				merge(h, &page, &len, 0);
@@ -282,6 +295,50 @@ static void do_releases(struct ps5wl_bigheap *h, const struct release *rels, uns
 				atomic_fetch_sub_explicit(&h->st_mapped, PS5WL_BIGHEAP_UNIT, memory_order_relaxed);
 			}
 		}
+}
+
+static void count_units(struct ps5wl_bigheap *h, unsigned added, unsigned now)
+{
+	atomic_fetch_add_explicit(&h->st_map, added, memory_order_relaxed);
+	atomic_fetch_add_explicit(&h->st_mapped, (uint64_t)added * PS5WL_BIGHEAP_UNIT, memory_order_relaxed);
+	for (uint64_t peak = atomic_load(&h->st_units_peak); now > peak && !atomic_compare_exchange_weak(&h->st_units_peak, &peak, now););
+}
+
+/* With `growing` held.  The backend chooses where whole units for `pages` lie. */
+static bool place_units(struct ps5wl_bigheap *h, unsigned pages)
+{
+	const unsigned n = (pages + UNIT_PAGES - 1) / UNIT_PAGES;
+	lock_take(h);
+	const bool room = h->units_live + n <= h->limit_units;
+	lock_drop(h);
+	if (!room) {
+		atomic_fetch_add_explicit(&h->st_fb_cap, 1, memory_order_relaxed);
+		return false;
+	}
+	const void *va = h->backend->place((size_t)n * PS5WL_BIGHEAP_UNIT);
+	if (!va) {
+		atomic_fetch_add_explicit(&h->st_fb_map, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&h->st_map_failed, 1, memory_order_relaxed);
+		return false;
+	}
+	unsigned page = (unsigned)(((uintptr_t)va - h->base) / PS5WL_BIGHEAP_PAGE), len = n * UNIT_PAGES, i = 0;
+	for (unsigned u = 0; u < n; u++)
+		atomic_store_explicit(&h->placed[page / UNIT_PAGES + u], true, memory_order_relaxed);
+	lock_take(h);
+	while (i + LEN(h->hd[i]) <= page)
+		i += LEN(h->hd[i]);
+	const unsigned end = i + LEN(h->hd[i]);   /* the hole it lies in: the backend places only what it was given back or never placed */
+	if (page > i)
+		run_set(h, i, page - i, HOLE);
+	if (page + len < end)
+		run_set(h, page + len, end - page - len, HOLE);
+	merge(h, &page, &len, 0);
+	h->free_pages += n * UNIT_PAGES;
+	h->units_live += n;
+	const unsigned now = h->units_live;
+	lock_drop(h);
+	count_units(h, n, now);
+	return true;
 }
 
 /* With `growing` held.  Commits up to `n` units into the first hole that holds them (`at`, chosen under the lock); returns how many it committed. */
@@ -304,9 +361,7 @@ static unsigned commit_units(struct ps5wl_bigheap *h, unsigned at, unsigned n)
 	h->units_live += done;
 	const unsigned now = h->units_live;
 	lock_drop(h);
-	atomic_fetch_add_explicit(&h->st_map, done, memory_order_relaxed);
-	atomic_fetch_add_explicit(&h->st_mapped, (uint64_t)done * PS5WL_BIGHEAP_UNIT, memory_order_relaxed);
-	for (uint64_t peak = atomic_load(&h->st_units_peak); now > peak && !atomic_compare_exchange_weak(&h->st_units_peak, &peak, now););
+	count_units(h, done, now);
 	if (done < n)
 		atomic_fetch_add_explicit(&h->st_map_failed, 1, memory_order_relaxed);
 	return done;
@@ -350,6 +405,10 @@ static bool grow(struct ps5wl_bigheap *h, unsigned pages, unsigned align)
 		return true;
 	}
 	bool ok = false;
+	if (h->backend->place) {   /* a refusal costs no kernel call: no back-off */
+		ok = place_units(h, pages);
+		goto out;
+	}
 	const unsigned backoff = atomic_load_explicit(&h->map_backoff, memory_order_relaxed);
 	if (backoff) {
 		atomic_store_explicit(&h->map_backoff, backoff - 1, memory_order_relaxed);
@@ -372,52 +431,6 @@ static bool grow(struct ps5wl_bigheap *h, unsigned pages, unsigned align)
 out:
 	atomic_store_explicit(&h->growing, false, memory_order_release);
 	return ok;
-}
-
-int ps5wl_bigheap_hold(struct ps5wl_bigheap *h, uint64_t budget_bytes)
-{
-	if (!ps5wl_bigheap_enabled(h))
-		return -ENODEV;
-	bool expected = false;
-	while (!atomic_compare_exchange_weak_explicit(&h->growing, &expected, true, memory_order_acquire, memory_order_relaxed)) {
-		expected = false;
-		sched_yield();   /* another thread is committing a unit: a short wait, once, at session start */
-	}
-	lock_take(h);
-	h->limit_units = (unsigned)(whole_units(budget_bytes, (uint64_t)h->npages * PS5WL_BIGHEAP_PAGE) / PS5WL_BIGHEAP_UNIT);
-	h->held = true;
-	lock_drop(h);
-	int rc = 0;
-	for (;;) {
-		unsigned n = 0;
-		lock_take(h);
-		const unsigned want = h->limit_units > h->units_live ? h->limit_units - h->units_live : 0;
-		unsigned at = h->npages;
-		for (unsigned i = 0; want && i < h->npages; i += LEN(h->hd[i]))
-			if (KIND(h->hd[i]) == HOLE) {
-				const unsigned len = LEN(h->hd[i]);
-				n = want < len / UNIT_PAGES ? want : len / UNIT_PAGES;
-				if (n * UNIT_PAGES < len)
-					run_set(h, i + n * UNIT_PAGES, len - n * UNIT_PAGES, HOLE);
-				for (unsigned k = 0; k < n; k++)
-					run_set(h, i + k * UNIT_PAGES, UNIT_PAGES, HOLE | BUSY);
-				at = i;
-				break;
-			}
-		lock_drop(h);
-		if (at == h->npages)
-			break;
-		if (commit_units(h, at, n) < n) {
-			rc = -ENOMEM;
-			break;
-		}
-	}
-	lock_take(h);
-	if (rc)
-		h->limit_units = h->units_live;
-	lock_drop(h);
-	atomic_store_explicit(&h->growing, false, memory_order_release);
-	return rc;
 }
 
 void *ps5wl_bigheap_alloc(struct ps5wl_bigheap *h, size_t size, size_t alignment)
@@ -456,7 +469,9 @@ void *ps5wl_bigheap_alloc(struct ps5wl_bigheap *h, size_t size, size_t alignment
 
 bool ps5wl_bigheap_owns(const struct ps5wl_bigheap *h, const void *ptr)
 {
-	return ps5wl_bigheap_enabled(h) && (uintptr_t)ptr - h->base < (size_t)h->npages * PS5WL_BIGHEAP_PAGE;
+	const uintptr_t off = (uintptr_t)ptr - h->base;
+	return ps5wl_bigheap_enabled(h) && off < (size_t)h->npages * PS5WL_BIGHEAP_PAGE &&
+		(!h->backend->place || atomic_load_explicit(&h->placed[off / PS5WL_BIGHEAP_UNIT], memory_order_relaxed));
 }
 
 size_t ps5wl_bigheap_usable(const struct ps5wl_bigheap *h, const void *ptr)

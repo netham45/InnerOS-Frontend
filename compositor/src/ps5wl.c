@@ -3019,7 +3019,7 @@ static int compositor_main(int argc, char *argv[]) {
 			return 1;
 	}
 	{
-		/* The title's flexible partition (param.json kernel.flexibleMemorySize): heap, stacks and RADV SHM come from it. */
+		/* The title's flexible partition (runtime.h PS5WL_HOST_FLEXIBLE_MIB): heap, stacks and RADV SHM come from it. */
 		extern int sceKernelConfiguredFlexibleMemorySize(size_t *size);
 		extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
 		size_t configured = 0, available = 0;

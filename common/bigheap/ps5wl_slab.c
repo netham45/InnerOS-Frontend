@@ -23,7 +23,7 @@
 struct span {
 	uint32_t magic;
 	uint16_t shard;
-	uint8_t cls, in_partial, order;   /* order: the span is 16 KiB << order, aligned to that */
+	uint8_t cls, in_partial, order, kind;   /* order: the span is 16 KiB << order, aligned to that; kind: its slab (slabs[]) */
 	uint32_t capacity, live, bump, objsize;
 	void *free_head;
 	struct span *prev, *next;   /* the shard's list of spans of this class that have a free slot */
@@ -37,8 +37,6 @@ struct shard {
 	struct span *partial[NCLASS];
 } __attribute__((aligned(128)));
 
-static struct shard shards[NSHARD];
-
 static const uint32_t class_size[NCLASS] = {
 	16, 32, 48, 64, 80, 96, 112, 128,
 	160, 192, 224, 256, 320, 384, 448, 512,
@@ -49,19 +47,29 @@ static const uint32_t class_size[NCLASS] = {
 };
 _Static_assert(sizeof(class_size) / sizeof(class_size[0]) == NCLASS, "class table");
 
-static atomic_bool enabled, claimed;
-static atomic_ullong max_span_bytes, span_bytes, large_bytes;
-static const struct ps5wl_slab_spans *span_source;   /* set before `enabled` */
 /* Empty spans are kept, not handed back: giving a span back and taking a new one costs the span source's lock and, when a page heap unit goes, a VM call, and the
  * next compile phase faults every page of it in again.  A compile of one pipeline creates and empties ~500 spans; on kvmhost's model the large classes' 256 KiB spans alone were
  * 44 mmap + 44 munmap and 3,000 minor faults per pipeline (9x glibc's own 350).  The pool keeps up to 32 MiB of 16 KiB spans and 64 MiB of 256 KiB spans, counted in the cap. */
 #define POOL_MAX_SMALL 2048u
 #define POOL_MAX_LARGE 256u
-static atomic_uint pool_lock;
-static struct span *pool_head[2];
-static unsigned pool_n[2];
-static atomic_ullong span_reused_n, span_pooled_n;
-static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_span, registry_full_n, steal_n;
+/* The device slab's empty spans hold guest pages, which Linux wants back: 4 MiB of each size. */
+#define POOL_MAX_DEVICE_SMALL 256u
+#define POOL_MAX_DEVICE_LARGE 16u
+
+/* The process heap's slab and the Venus devices' slab: shards, spans and caps of their own over one registry, so a pointer of either is found, sized and freed alike. */
+enum { SLAB_HEAP, SLAB_DEVICE, NSLAB };
+struct slab {
+	struct shard shards[NSHARD];
+	atomic_bool enabled, claimed;
+	atomic_ullong max_span_bytes, span_bytes, large_bytes;
+	const struct ps5wl_slab_spans *span_source;   /* set before `enabled` */
+	atomic_uint pool_lock;
+	struct span *pool_head[2];
+	unsigned pool_n[2];
+	atomic_ullong span_reused_n, span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_span, registry_full_n, steal_n;
+};
+static struct slab slabs[NSLAB];
+static atomic_bool any_enabled;   /* the registry may hold spans */
 
 static inline void relax(void)
 {
@@ -241,10 +249,11 @@ static void partial_unlink(struct shard *sh, struct span *sp)
 
 static inline unsigned cls_order(unsigned cls) { return cls >= NSMALL ? LARGE_ORDER : 0u; }
 
-static void span_init(struct span *sp, unsigned shard, unsigned cls, unsigned order, unsigned long long bytes)
+static void span_init(const struct slab *s, struct span *sp, unsigned shard, unsigned cls, unsigned order, unsigned long long bytes)
 {
 	memset(sp, 0, HDR);
 	sp->magic = SPAN_MAGIC;
+	sp->kind = (uint8_t)(s - slabs);
 	sp->shard = (uint16_t)shard;
 	sp->cls = (uint8_t)cls;
 	sp->order = (uint8_t)order;
@@ -252,117 +261,117 @@ static void span_init(struct span *sp, unsigned shard, unsigned cls, unsigned or
 	sp->capacity = (uint32_t)((bytes - HDR) / sp->objsize);
 }
 
-static struct span *span_new(unsigned shard, unsigned cls)
+/* A span that is in no list and not registered goes back to its source. */
+static void span_give_back(struct slab *s, struct span *sp, unsigned order)
+{
+	const unsigned long long bytes = (unsigned long long)PS5WL_SLAB_SPAN << order;
+	s->span_source->free(sp);
+	atomic_fetch_sub_explicit(&s->span_bytes, bytes, memory_order_relaxed);
+	if (order)
+		atomic_fetch_sub_explicit(&s->large_bytes, bytes, memory_order_relaxed);
+}
+
+static struct span *span_new(struct slab *s, unsigned shard, unsigned cls)
 {
 	const unsigned order = cls_order(cls);
 	const unsigned long long bytes = (unsigned long long)PS5WL_SLAB_SPAN << order;
 	{   /* a pooled span: already counted in the cap, already in memory, no VM call */
 		const unsigned pi = order ? 1u : 0u;
 		struct span *sp;
-		lock(&pool_lock);
-		sp = pool_head[pi];
+		lock(&s->pool_lock);
+		sp = s->pool_head[pi];
 		if (sp) {
-			pool_head[pi] = sp->next;
-			pool_n[pi]--;
+			s->pool_head[pi] = sp->next;
+			s->pool_n[pi]--;
 		}
-		unlock(&pool_lock);
+		unlock(&s->pool_lock);
 		if (sp) {
-			span_init(sp, shard, cls, order, bytes);
+			span_init(s, sp, shard, cls, order, bytes);
 			if (reg_insert_span((uintptr_t)sp, order)) {
-				atomic_fetch_add_explicit(&span_reused_n, 1, memory_order_relaxed);
+				atomic_fetch_add_explicit(&s->span_reused_n, 1, memory_order_relaxed);
 				return sp;
 			}
-			span_source->free(sp);   /* the registry is full: this span is gone, its bytes are not held any more */
-			atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
-			if (order)
-				atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-			atomic_fetch_add_explicit(&registry_full_n, 1, memory_order_relaxed);
+			span_give_back(s, sp, order);   /* the registry is full: this span is gone, its bytes are not held any more */
+			atomic_fetch_add_explicit(&s->registry_full_n, 1, memory_order_relaxed);
 			return NULL;
 		}
 	}
-	const unsigned long long cap = atomic_load_explicit(&max_span_bytes, memory_order_relaxed);
-	const unsigned long long held = atomic_fetch_add_explicit(&span_bytes, bytes, memory_order_relaxed) + bytes;
+	const unsigned long long cap = atomic_load_explicit(&s->max_span_bytes, memory_order_relaxed);
+	const unsigned long long held = atomic_fetch_add_explicit(&s->span_bytes, bytes, memory_order_relaxed) + bytes;
 	/* The large spans may hold three quarters of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs.  (A quarter, 96 MiB at the
 	 * old 384 MiB cap, was full before the pf95b Fossilize replay started and every 2.5-56 KiB block of its 12 compile rings went to the SDK allocator's mutex; half of 768 MiB was
 	 * full 100 s into the pf222 replay of Half-Life 2's shader database: 630,000 blocks through that mutex, single waits of 2.6 s, 7 s and 17 s, the renderer lock held through them.) */
-	const unsigned long long big = order ? atomic_fetch_add_explicit(&large_bytes, bytes, memory_order_relaxed) + bytes : 0;
+	const unsigned long long big = order ? atomic_fetch_add_explicit(&s->large_bytes, bytes, memory_order_relaxed) + bytes : 0;
 	if (held > cap || (order && big > cap / 4 * 3)) {
-		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
+		atomic_fetch_sub_explicit(&s->span_bytes, bytes, memory_order_relaxed);
 		if (order)
-			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-		atomic_fetch_add_explicit(&fallback_cap, 1, memory_order_relaxed);
+			atomic_fetch_sub_explicit(&s->large_bytes, bytes, memory_order_relaxed);
+		atomic_fetch_add_explicit(&s->fallback_cap, 1, memory_order_relaxed);
 		return NULL;
 	}
-	struct span *sp = span_source->alloc((size_t)bytes);
+	struct span *sp = s->span_source->alloc((size_t)bytes);
 	if (!sp || ((uintptr_t)sp & (bytes - 1))) {
 		if (sp)
-			span_source->free(sp);
-		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
+			s->span_source->free(sp);
+		atomic_fetch_sub_explicit(&s->span_bytes, bytes, memory_order_relaxed);
 		if (order)
-			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-		atomic_fetch_add_explicit(&fallback_span, 1, memory_order_relaxed);
+			atomic_fetch_sub_explicit(&s->large_bytes, bytes, memory_order_relaxed);
+		atomic_fetch_add_explicit(&s->fallback_span, 1, memory_order_relaxed);
 		return NULL;
 	}
-	span_init(sp, shard, cls, order, bytes);
+	span_init(s, sp, shard, cls, order, bytes);
 	if (!reg_insert_span((uintptr_t)sp, order)) {
-		span_source->free(sp);
-		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
-		if (order)
-			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-		atomic_fetch_add_explicit(&registry_full_n, 1, memory_order_relaxed);
+		span_give_back(s, sp, order);
+		atomic_fetch_add_explicit(&s->registry_full_n, 1, memory_order_relaxed);
 		return NULL;
 	}
-	atomic_fetch_add_explicit(&span_new_n, 1, memory_order_relaxed);
-	unsigned long long peak = atomic_load_explicit(&span_peak, memory_order_relaxed);
+	atomic_fetch_add_explicit(&s->span_new_n, 1, memory_order_relaxed);
+	unsigned long long peak = atomic_load_explicit(&s->span_peak, memory_order_relaxed);
 	while (held / PS5WL_SLAB_SPAN > peak &&
-	       !atomic_compare_exchange_weak_explicit(&span_peak, &peak, held / PS5WL_SLAB_SPAN, memory_order_relaxed, memory_order_relaxed))
+	       !atomic_compare_exchange_weak_explicit(&s->span_peak, &peak, held / PS5WL_SLAB_SPAN, memory_order_relaxed, memory_order_relaxed))
 		;
 	return sp;
 }
 
-static void span_release(struct span *sp)
+/* An empty span that is in no list any more: it leaves the registry and waits in the pool, or goes back (`keep` false, or the pool is full). */
+static void span_release(struct slab *s, struct span *sp, bool keep)
 {
-	const unsigned order = sp->order;
-	const unsigned long long bytes = (unsigned long long)PS5WL_SLAB_SPAN << order;
+	const unsigned order = sp->order, pi = order ? 1u : 0u;
 	for (unsigned k = 0; k < (1u << order); k++)
 		reg_remove_page((uintptr_t)sp + (uintptr_t)k * PS5WL_SLAB_SPAN);
 	sp->magic = 0;
-	{
-		const unsigned pi = order ? 1u : 0u;
-		bool kept = false;
-		lock(&pool_lock);
-		if (pool_n[pi] < (order ? POOL_MAX_LARGE : POOL_MAX_SMALL)) {
-			sp->next = pool_head[pi];
-			pool_head[pi] = sp;
-			pool_n[pi]++;
-			kept = true;
+	atomic_fetch_add_explicit(&s->span_released_n, 1, memory_order_relaxed);
+	if (keep) {
+		const unsigned most = s == &slabs[SLAB_DEVICE] ? (order ? POOL_MAX_DEVICE_LARGE : POOL_MAX_DEVICE_SMALL) : (order ? POOL_MAX_LARGE : POOL_MAX_SMALL);
+		lock(&s->pool_lock);
+		keep = s->pool_n[pi] < most;
+		if (keep) {
+			sp->next = s->pool_head[pi];
+			s->pool_head[pi] = sp;
+			s->pool_n[pi]++;
 		}
-		unlock(&pool_lock);
-		if (kept) {
-			atomic_fetch_add_explicit(&span_released_n, 1, memory_order_relaxed);
-			atomic_fetch_add_explicit(&span_pooled_n, 1, memory_order_relaxed);
-			return;
-		}
+		unlock(&s->pool_lock);
 	}
-	span_source->free(sp);
-	atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
-	if (order)
-		atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
-	atomic_fetch_add_explicit(&span_released_n, 1, memory_order_relaxed);
+	if (!keep)
+		span_give_back(s, sp, order);
 }
 
-bool ps5wl_slab_init(uint64_t max_bytes, const struct ps5wl_slab_spans *spans)
+static bool slab_init(struct slab *s, uint64_t max_bytes, const struct ps5wl_slab_spans *spans)
 {
 	if (!max_bytes || !spans || !spans->alloc || !spans->free)
 		return false;
 	bool expected = false;
-	if (atomic_compare_exchange_strong(&claimed, &expected, true)) {
-		span_source = spans;
-		atomic_store_explicit(&max_span_bytes, max_bytes, memory_order_relaxed);
-		atomic_store_explicit(&enabled, true, memory_order_release);
+	if (atomic_compare_exchange_strong(&s->claimed, &expected, true)) {
+		s->span_source = spans;
+		atomic_store_explicit(&s->max_span_bytes, max_bytes, memory_order_relaxed);
+		atomic_store_explicit(&any_enabled, true, memory_order_release);   /* first: a block may be freed as soon as there is one */
+		atomic_store_explicit(&s->enabled, true, memory_order_release);
 	}
 	return true;
 }
+
+bool ps5wl_slab_init(uint64_t max_bytes, const struct ps5wl_slab_spans *spans) { return slab_init(&slabs[SLAB_HEAP], max_bytes, spans); }
+bool ps5wl_slab_device_init(uint64_t max_bytes, const struct ps5wl_slab_spans *spans) { return slab_init(&slabs[SLAB_DEVICE], max_bytes, spans); }
 
 /* One block of `sp`, a span of `sh` listed in its partial[]; the shard's lock is held. */
 static inline void *span_take(struct shard *sh, struct span *sp)
@@ -383,17 +392,17 @@ static inline void *span_take(struct shard *sh, struct span *sp)
 /* No span of the class may be made (the byte cap, the span source refused): a free slot in another shard's span of the class is as good as one in our own.  The shard that
  * owns the span serves the block and takes the free of it, so a block taken here is freed like any other.  Without this a (class, shard) that holds no span would be refused
  * block by block while other shards' spans of the class have room. */
-static void *span_steal(unsigned si, unsigned cls)
+static void *span_steal(struct slab *s, unsigned si, unsigned cls)
 {
 	const unsigned n = cls >= NSMALL ? LARGE_SHARDS : NSHARD;
 	for (unsigned k = 1; k < n; k++) {
-		struct shard *sh = &shards[(si + k) % n];
+		struct shard *sh = &s->shards[(si + k) % n];
 		lock(&sh->lock);
 		struct span *sp = sh->partial[cls];
 		if (sp) {
 			void *obj = span_take(sh, sp);
 			unlock(&sh->lock);
-			atomic_fetch_add_explicit(&steal_n, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&s->steal_n, 1, memory_order_relaxed);
 			return obj;
 		}
 		unlock(&sh->lock);
@@ -401,13 +410,13 @@ static void *span_steal(unsigned si, unsigned cls)
 	return NULL;
 }
 
-void *ps5wl_slab_alloc(size_t size)
+static void *slab_alloc(struct slab *s, size_t size)
 {
-	if (size > PS5WL_SLAB_MAX || !atomic_load_explicit(&enabled, memory_order_acquire))
+	if (size > PS5WL_SLAB_MAX || !atomic_load_explicit(&s->enabled, memory_order_acquire))
 		return NULL;
 	const unsigned cls = class_of(size);
 	const unsigned si = cls >= NSMALL ? shard_of() / (NSHARD / LARGE_SHARDS) : shard_of();   /* large classes: shards 0..3 only */
-	struct shard *sh = &shards[si];
+	struct shard *sh = &s->shards[si];
 	for (;;) {
 		lock(&sh->lock);
 		struct span *sp = sh->partial[cls];
@@ -417,18 +426,21 @@ void *ps5wl_slab_alloc(size_t size)
 			return obj;
 		}
 		unlock(&sh->lock);
-		sp = span_new(si, cls);   /* the one span source call, outside the shard's lock */
+		sp = span_new(s, si, cls);   /* the one span source call, outside the shard's lock */
 		if (!sp)
-			return span_steal(si, cls);
+			return span_steal(s, si, cls);
 		lock(&sh->lock);
 		partial_push(sh, sp);
 		unlock(&sh->lock);
 	}
 }
 
+void *ps5wl_slab_alloc(size_t size) { return slab_alloc(&slabs[SLAB_HEAP], size); }
+void *ps5wl_slab_device_alloc(size_t size) { return slab_alloc(&slabs[SLAB_DEVICE], size); }
+
 static struct span *span_of(const void *ptr)
 {
-	if (!atomic_load_explicit(&enabled, memory_order_acquire) || !ptr)
+	if (!atomic_load_explicit(&any_enabled, memory_order_acquire) || !ptr)
 		return NULL;
 	const uintptr_t page = (uintptr_t)ptr & ~(uintptr_t)(PS5WL_SLAB_SPAN - 1);
 	const uintptr_t e = reg_find(page);
@@ -472,12 +484,13 @@ bool ps5wl_slab_free(void *ptr)
 		ptr = block_start(sp, ptr);
 	if (!sp)
 		return false;
-	struct shard *sh = &shards[sp->shard];
+	struct slab *s = &slabs[sp->kind];
+	struct shard *sh = &s->shards[sp->shard];
 	bool release = false;
 	lock(&sh->lock);
 	if (!sp->live) {   /* nothing of this span is allocated: a second free of the same block */
 		unlock(&sh->lock);
-		atomic_fetch_add_explicit(&double_frees, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&s->double_frees, 1, memory_order_relaxed);
 		return true;
 	}
 	const bool was_full = sp->live == sp->capacity;
@@ -493,35 +506,97 @@ bool ps5wl_slab_free(void *ptr)
 	}
 	unlock(&sh->lock);
 	if (release)
-		span_release(sp);
+		span_release(s, sp, true);
 	return true;
 }
 
-void ps5wl_slab_stats(struct ps5wl_slab_stats *out)
+/* Every empty span of the slab goes back to its source: the one a shard keeps per class, and the pool's. */
+static void slab_trim(struct slab *s)
+{
+	for (unsigned i = 0; i < NSHARD; i++)
+		for (unsigned cls = 0; cls < NCLASS; cls++) {
+			struct shard *sh = &s->shards[i];
+			struct span *empty = NULL;
+			lock(&sh->lock);
+			for (struct span *sp = sh->partial[cls], *next; sp; sp = next) {
+				next = sp->next;
+				if (!sp->live) {
+					partial_unlink(sh, sp);
+					sp->next = empty;
+					empty = sp;
+				}
+			}
+			unlock(&sh->lock);
+			while (empty) {
+				struct span *sp = empty;
+				empty = sp->next;
+				span_release(s, sp, false);
+			}
+		}
+	for (unsigned pi = 0; pi < 2; pi++) {
+		lock(&s->pool_lock);
+		struct span *sp = s->pool_head[pi];
+		s->pool_head[pi] = NULL;
+		s->pool_n[pi] = 0;
+		unlock(&s->pool_lock);
+		while (sp) {
+			struct span *next = sp->next;
+			span_give_back(s, sp, pi ? LARGE_ORDER : 0u);
+			sp = next;
+		}
+	}
+}
+
+bool ps5wl_slab_device_idle(void)
+{
+	static uint64_t seen_allocs, live_peak;   /* the one caller's thread */
+	struct slab *s = &slabs[SLAB_DEVICE];
+	uint64_t allocs = 0, frees = 0;
+	for (unsigned i = 0; i < NSHARD; i++) {
+		lock(&s->shards[i].lock);
+		allocs += s->shards[i].alloc_n;
+		frees += s->shards[i].free_n;
+		unlock(&s->shards[i].lock);
+	}
+	const uint64_t live = allocs - frees;
+	const bool quiet = allocs == seen_allocs, ended = live < live_peak / 2;
+	seen_allocs = allocs;
+	if (live > live_peak || quiet || ended)
+		live_peak = live;
+	if (!quiet && !ended)
+		return false;
+	slab_trim(s);
+	return true;
+}
+
+static void slab_stats(struct slab *s, struct ps5wl_slab_stats *out)
 {
 	memset(out, 0, sizeof(*out));
 	for (unsigned i = 0; i < NSHARD; i++) {
-		lock(&shards[i].lock);
-		out->alloc_n += shards[i].alloc_n;
-		out->free_n += shards[i].free_n;
-		unlock(&shards[i].lock);
+		lock(&s->shards[i].lock);
+		out->alloc_n += s->shards[i].alloc_n;
+		out->free_n += s->shards[i].free_n;
+		unlock(&s->shards[i].lock);
 	}
-	out->span_reused = atomic_load(&span_reused_n);
-	lock(&pool_lock);
-	out->pool_spans = pool_n[0] + (uint64_t)pool_n[1] * (1u << LARGE_ORDER);   /* in 16 KiB units */
-	unlock(&pool_lock);
-	out->span_new = atomic_load(&span_new_n);
-	out->span_released = atomic_load(&span_released_n);
-	out->span_live = atomic_load(&span_bytes) / PS5WL_SLAB_SPAN;
-	out->span_peak = atomic_load(&span_peak);
-	out->max_bytes = atomic_load(&max_span_bytes);
-	out->double_frees = atomic_load(&double_frees);
-	out->fallback_cap = atomic_load(&fallback_cap);
-	out->steal = atomic_load(&steal_n);
-	out->large_bytes = atomic_load(&large_bytes);
-	out->fallback_span = atomic_load(&fallback_span);
-	out->registry_full = atomic_load(&registry_full_n);
+	out->span_reused = atomic_load(&s->span_reused_n);
+	lock(&s->pool_lock);
+	out->pool_spans = s->pool_n[0] + (uint64_t)s->pool_n[1] * (1u << LARGE_ORDER);   /* in 16 KiB units */
+	unlock(&s->pool_lock);
+	out->span_new = atomic_load(&s->span_new_n);
+	out->span_released = atomic_load(&s->span_released_n);
+	out->span_live = atomic_load(&s->span_bytes) / PS5WL_SLAB_SPAN;
+	out->span_peak = atomic_load(&s->span_peak);
+	out->max_bytes = atomic_load(&s->max_span_bytes);
+	out->double_frees = atomic_load(&s->double_frees);
+	out->fallback_cap = atomic_load(&s->fallback_cap);
+	out->steal = atomic_load(&s->steal_n);
+	out->large_bytes = atomic_load(&s->large_bytes);
+	out->fallback_span = atomic_load(&s->fallback_span);
+	out->registry_full = atomic_load(&s->registry_full_n);
 }
+
+void ps5wl_slab_stats(struct ps5wl_slab_stats *out) { slab_stats(&slabs[SLAB_HEAP], out); }
+void ps5wl_slab_device_stats(struct ps5wl_slab_stats *out) { slab_stats(&slabs[SLAB_DEVICE], out); }
 
 #ifdef PS5WL_SLAB_TEST
 /* host tests drive the registry directly with made-up span addresses */

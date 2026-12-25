@@ -30,6 +30,14 @@ int ps5wl_thread_join(pthread_t thread, void **result);
 int ps5wl_thread_adopt(pthread_t thread);
 /* Makes every pooled stack slot now (160 x 512 KiB of direct memory); call right after the RAM donation.  0 or -ENOMEM. */
 int ps5wl_gpud_reserve_stacks(void);
+/* The process heap's part of the arena (common/bigheap, compositor/src/backend/ps5/alloc_site.c): `bytes` of address space at the arena's start, whole 2 MiB
+ * units of guest pages in it, and units back.  0 or a positive errno; NULL at once when no pool chunk has room (the guest is asked for more).
+ * own: for the process's own blocks, which may stay for the whole session: they share as few chunks as they fit in, and what a guest program causes
+ * keeps out of those while others have room, so its chunks go back when it ends.  place and give_back allocate nothing, log nothing and touch no
+ * thread-local storage: they run inside malloc and free. */
+int ps5wl_gpud_heap_range(uint64_t bytes, void **base);
+void *ps5wl_gpud_heap_place(size_t bytes, bool own);
+void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */
 void ps5wl_gpud_log_venus_backing(void);

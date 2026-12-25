@@ -7591,18 +7591,6 @@ static bool venus_offered(void)
 #endif
 }
 
-#ifdef PS5WL_PS5
-extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
-#define CONTEXT_FLEXIBLE_FLOOR ((size_t)128 << 20)
-static bool flexible_room(void)
-{
-    size_t available = 0;
-    return sceKernelAvailableFlexibleMemorySize(&available) == 0 && available >= CONTEXT_FLEXIBLE_FLOOR;
-}
-#else
-static bool flexible_room(void) { return true; }
-#endif
-
 /* POOL_SUBSCRIBE: this connection carries only the arena's wanted chunk count from now on, once at once, again on every change and again
  * every 250 ms while the arena does not hold that many (a GIVE failed or a TAKE was busy: the guest tries again), until the core closes
  * it. */
@@ -7766,9 +7754,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (c->virgl_ctx) return p[0] == c->virgl_capset;
 #endif
-        /* a new context of either kind: refused (its connection closes) while the process's flexible memory, which its renderer's heap
-         * draws on, is nearly gone, so the failure hits the program that asks instead of every program's next malloc */
-        if (!flexible_room()) return false;
 #ifdef PS5WL_GPUD
         if (virgl_exposed() && (p[0] == 1 || p[0] == 2)) {
             if (!virgl_initialize()) {
@@ -7950,6 +7935,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         status = virgl_guest_pages_release();
 #endif
         if (gpud_guest_changing()) status = EBUSY;   /* a mapping in progress: its bytes are counted, its outcome not known yet */
+        if (!status) gpud_guest_heap_keep();   /* what the process's own heap still has in the guest's chunks stays; the next TAKE of each succeeds */
         const uint64_t bytes = gpud_guest_mapped_bytes();
         const uint32_t out[3] = {status, (uint32_t)bytes, (uint32_t)(bytes >> 32)};
         return reply(c, cmd, out, 3);

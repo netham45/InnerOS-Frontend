@@ -307,12 +307,7 @@ int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags
 	mapped_views++;
 	return *address ? 0 : -1;
 }
-/* What the title's flexible memory gives the heap (alloc_site.c ps5wl_host_heap_flexible_bytes): 768 MiB leaves the heap's direct part 256 MiB, and the host's share
- * of the direct pool 544 MiB. */
-#define FAKE_FLEXIBLE_MIB 768u
-#define HOST_SHARE_MIB (PS5WL_HOST_FIXED_MIB + PS5WL_HOST_HEAP_MIB - FAKE_FLEXIBLE_MIB)
-static uint64_t fake_flexible_bytes = (uint64_t)FAKE_FLEXIBLE_MIB << 20;
-uint64_t ps5wl_host_heap_flexible_bytes(void) { return fake_flexible_bytes; }
+#define HOST_SHARE_MIB PS5WL_HOST_FIXED_MIB
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB >= 1024 && PS5WL_DONATE_EXTENT_MIB == 1024
 /* The whole-GiB DMAP build donates the pool less the host's share (runtime.h): a pool of the build's size plus that share donates exactly the build's size. */
 static int64_t fake_pool_bytes = ((int64_t)PS5WL_DONATE_MIB + HOST_SHARE_MIB) << 20;
@@ -355,19 +350,20 @@ static atomic_bool pid1_exited;
  * before entering the guest. The real RAMMAP worker is tested separately. */
 static int fake_rammap_arm_rc, rammap_begin_calls, rammap_arm_calls;
 static int bridge_add_rc;
-static int dumb_begin_calls, fake_dumb_rc, stacks_calls, fake_stacks_rc, fake_heap_rc;
-static uint64_t held_heap_bytes;
-/* The host's fixed parts, taken right after the donation (gpud's thread stacks, the process heap's direct budget). */
+static int dumb_begin_calls, fake_dumb_rc, stacks_calls, fake_stacks_rc, fake_heap_rc, heap_begin_calls;
+static bool heap_on_guest_pages;
+/* The host's fixed part, taken right after the donation: gpud's thread stacks. */
 int ps5wl_gpud_reserve_stacks(void) {
 	stacks_calls++;
 	CHECK(donated_runs && core_state != LKL_STATE_RUNNING, "gpud's thread stacks are reserved after the donation, before BOOT");
 	return fake_stacks_rc;
 }
-int ps5wl_host_heap_hold(uint64_t bytes) {
-	held_heap_bytes = bytes;
-	CHECK(donated_runs && core_state != LKL_STATE_RUNNING, "the heap's direct budget is held after the donation, before BOOT");
+int ps5wl_host_heap_guest_begin(void) {
+	heap_begin_calls++;
+	CHECK(dumb_begin_calls && core_state != LKL_STATE_RUNNING, "the heap may use guest pages once they can be mapped, before BOOT");
 	return fake_heap_rc;
 }
+bool ps5wl_host_heap_on_guest_pages(void) { return heap_on_guest_pages; }
 /* gpud's guest-page mapping backend: bound with the donation table after every donation, before BOOT, with or without virgl. */
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes) {
 	dumb_begin_calls++;
@@ -1153,9 +1149,8 @@ static void reset(void) {
 	atomic_store(&boot_log_ready, false);
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
-	dumb_begin_calls = fake_dumb_rc = stacks_calls = fake_stacks_rc = fake_heap_rc = 0;
-	held_heap_bytes = 0;
-	fake_flexible_bytes = (uint64_t)FAKE_FLEXIBLE_MIB << 20;
+	dumb_begin_calls = fake_dumb_rc = stacks_calls = fake_stacks_rc = fake_heap_rc = heap_begin_calls = 0;
+	heap_on_guest_pages = false;
 	fake_free_start = 0;
 	fake_allocated_bytes = 0;
 	bridge_add_rc = 0;
@@ -1295,57 +1290,50 @@ int main(void) {
 	setenv("PS5WL_WL_DIR", dir, 1);
 	reset();
 	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0, "default runtime settings load");
-	for (unsigned mib = PS5WL_GUEST_RAM_MIN_GIB * 1024; mib <= ps5wl_donation_mib(UINT64_C(12280922112), UINT64_C(12280922112), 0); mib += 2)
+	for (unsigned mib = PS5WL_GUEST_RAM_MIN_GIB * 1024; mib <= ps5wl_donation_mib(UINT64_C(12683575296), UINT64_C(12683575296)); mib += 2)
 		CHECK(recipe_mib(mib) >= 1024, "the boot recipe accepts every donation up to the console's pool");
-	/* The guest gets the console's free 11712 MiB pool less the host's 544 MiB share: 11168 MiB (the built-in 5120 does not count); the heap holds what is then
-	 * free beyond the compositor and the slack. */
-	fake_pool_bytes = INT64_C(12280922112);
+	/* The guest gets the console's free 12096 MiB pool less the host's 104 MiB share: 11992 MiB (the built-in 5120 does not count). */
+	fake_pool_bytes = INT64_C(12683575296);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == 0, "default desktop starts");
-	CHECK(donated_bytes == (11168ull << 20) && boot_ram_mib_seen == recipe_mib(11168) &&
-		ps5wl_donated_mib == 11168 && ps5wl_boot_mib == recipe_mib(11168) &&
-		donated_flags == LKL_RAM_F_DMAP && donated_runs == 11 && last_donor_search_start == 0,
+	CHECK(donated_bytes == (11992ull << 20) && boot_ram_mib_seen == recipe_mib(11992) &&
+		ps5wl_donated_mib == 11992 && ps5wl_boot_mib == recipe_mib(11992) &&
+		donated_flags == LKL_RAM_F_DMAP && donated_runs == 12 && last_donor_search_start == 0,
 		"default desktop BOOT/donation capture: the whole pool but the host's share, searched over the whole pool");
 	CHECK(dumb_begin_calls == 1 && rammap_begin_calls == 0, "the guest-page mapping backend is bound before BOOT without virgl too");
-	CHECK(stacks_calls == 1 && held_heap_bytes == ((11712ull - 11168 - PS5WL_HOST_COMPOSITOR_MIB - PS5WL_HOST_SLACK_MIB) << 20) &&
-		held_heap_bytes >= (256ull << 20), "the stacks and the heap's budget (what is then free) are reserved before BOOT");
+	CHECK(stacks_calls == 1 && heap_begin_calls == 1, "the stacks are reserved and the heap may use guest pages before BOOT");
+	/* Blocks of the process heap that still lie in guest pages when the session ends keep the memory until the process ends. */
+	heap_on_guest_pages = true;
 	ps5wl_session_destroy(s);
-	/* Flexible memory gives the heap only 256 MiB: its direct part is 1024 - 256 = 768 MiB, the host's share 1056 MiB and the donation 10656 MiB. */
-	reset();
-	fake_pool_bytes = INT64_C(12280922112);
-	fake_flexible_bytes = 256ull << 20;
-	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(s && ps5wl_session_start(s) == 0 && donated_bytes == (10656ull << 20) &&
-		held_heap_bytes == ((11712ull - 10656 - PS5WL_HOST_COMPOSITOR_MIB - PS5WL_HOST_SLACK_MIB) << 20) && held_heap_bytes >= (768ull << 20),
-		"the heap's direct part is what flexible memory cannot give of the heap's total, and the guest gets the rest");
-	ps5wl_session_destroy(s);
-	/* The host already holds 1536 MiB at the bottom of the pool: the donation is sized from what is free (10176 MiB less the host's share: 9632 MiB) and placed
+	CHECK(allocated_extents == 12, "guest pages the heap still uses are not released under it");
+	allocated_extents = 0;
+	/* The host already holds 1536 MiB at the bottom of the pool: the donation is sized from what is free (10560 MiB less the host's share: 10456 MiB) and placed
 	 * in the largest free run, which starts at 1536 MiB. */
 	reset();
-	fake_pool_bytes = INT64_C(12280922112);
+	fake_pool_bytes = INT64_C(12683575296);
 	fake_free_start = 1536ll << 20;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(s && ps5wl_session_start(s) == 0 && donated_bytes == (9632ull << 20) && donated_runs == 10 && last_donor_search_start == (1536ll << 20),
+	CHECK(s && ps5wl_session_start(s) == 0 && donated_bytes == (10456ull << 20) && donated_runs == 11 && last_donor_search_start == (1536ll << 20),
 		"the donation is sized from the free pool and placed in its largest run");
 	ps5wl_session_destroy(s);
 	/* Refusals before BOOT reach the session result with a reason. */
 	reset();
-	fake_pool_bytes = INT64_C(12280922112);
+	fake_pool_bytes = INT64_C(12683575296);
 	fake_stacks_rc = -ENOMEM;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == -ENOMEM && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&
 		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU server's threads"), "unreserved thread stacks refuse BOOT with a reason");
 	ps5wl_session_destroy(s);
 	reset();
-	fake_pool_bytes = INT64_C(12280922112);
+	fake_pool_bytes = INT64_C(12683575296);
 	fake_heap_rc = -ENOMEM;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == -ENOMEM && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&
-		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU server's heap"), "an unheld heap budget refuses BOOT with a reason");
+		ps5wl_boot_errno == ENOMEM && strstr(ps5wl_boot_error, "GPU could not be given access"), "a heap that cannot use guest pages refuses BOOT with a reason");
 	ps5wl_session_destroy(s);
 	/* A refused mapping backend refuses BOOT: no guest GPU memory could be mapped. */
 	reset();
-	fake_pool_bytes = INT64_C(12280922112);
+	fake_pool_bytes = INT64_C(12683575296);
 	fake_dumb_rc = -ENOMEM;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s && ps5wl_session_start(s) == -ENOMEM && dumb_begin_calls == 1 && strstr(trace, "BOOT") == NULL && allocated_extents == 0 &&

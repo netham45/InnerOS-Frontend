@@ -23,7 +23,10 @@
 
 #include "../../../../common/bigheap/ps5wl_bigheap.h"
 #include "../../../../common/bigheap/ps5wl_heap_route.h"
+#include "ps5wl_gpu_guest.h"
+#include "ps5wl_gpud.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -35,48 +38,85 @@ extern const char __ehdr_start;
 void *__real_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset);
 int __real_munmap(void *address, size_t size);
 
-/* The executable's heap is common/bigheap/ps5wl_heap_route.c (the slab, then the page heaps: direct memory, then flexible memory; never the SDK allocator, whose
+/* The executable's heap is common/bigheap/ps5wl_heap_route.c (the slab, then the page heaps: flexible memory, then guest pages; never the SDK allocator, whose
  * pages are wired from the console's small VM domain 0); these wrappers add the census on top, and the Mesa DSOs call the same ps5wl_* entry points through the
  * dynamic exports (deps/mesa/ps5_alloc_dso_wrap.c).
  *
- * The heap is runtime.h PS5WL_HOST_HEAP_MIB in all, over flexible and direct memory as one bank.  The direct heap's range covers the largest budget it can be
- * given; its budget is 0 until the guest's donation is known, then the session holds its whole share (ps5wl_host_heap_hold): until then blocks come from flexible
- * memory.  Flexible memory is the title's 1 GiB pool (param.json kernel.flexibleMemorySize); the flexible heap takes at most PS5WL_HOST_HEAP_FLEXIBLE_MIB of it, and
- * what it can actually get (ps5wl_host_heap_flexible_bytes, read before the donation) is what the direct part does not have to hold.  The slab's spans may hold
- * 640 MiB in all (the highest seen was 513): small blocks cannot take the last of it. */
-#define SLAB_CAP_MIB 640u
+ * Flexible memory is the title's PS5WL_HOST_FLEXIBLE_MIB (runtime.h; param.json kernel.flexibleMemorySize).  The heap takes what it needs of it and leaves
+ * PS5WL_HOST_FLEXIBLE_FLOOR_MIB to the system, which maps loaded modules, libc's own heap, default thread stacks and shared memory there.  Beyond that a block
+ * lies in pages Linux gave the GPU server, once there is a guest (ps5wl_host_heap_guest_begin); the host memory of Venus devices lies there from the first
+ * block on, as a game's own memory does on a PC. */
+#define SLAB_CAP_MIB 640u          /* the highest seen was 513 */
+#define DEVICE_SLAB_CAP_MIB 1024u
+
+extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
 
 static void *slab_span_alloc(size_t bytes) {
-	void *span = ps5wl_bigheap_alloc(ps5wl_bigheap_direct, bytes, bytes);
-	return span ? span : ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, bytes, bytes);
+	void *span = ps5wl_bigheap_alloc(ps5wl_bigheap_flexible, bytes, bytes);
+	return span ? span : ps5wl_bigheap_alloc(ps5wl_bigheap_guest, bytes, bytes);
 }
 
 static void slab_span_free(void *span) {
-	if (!ps5wl_bigheap_free(ps5wl_bigheap_direct, span))
-		(void)ps5wl_bigheap_free(ps5wl_bigheap_flexible, span);
+	if (!ps5wl_bigheap_free(ps5wl_bigheap_flexible, span))
+		(void)ps5wl_bigheap_free(ps5wl_bigheap_guest, span);
 }
 
 static const struct ps5wl_slab_spans slab_spans = { slab_span_alloc, slab_span_free };
 
+static int flexible_commit(void *at, size_t len, uint64_t *cookie) {
+	size_t available = 0;
+	if (sceKernelAvailableFlexibleMemorySize(&available) != 0 || available < len + ((size_t)PS5WL_HOST_FLEXIBLE_FLOOR_MIB << 20))
+		return -1;
+	return ps5wl_bigheap_ps5_flexible_backend.commit(at, len, cookie);
+}
+
 void ps5wl_heap_route_start(void) {
-	(void)ps5wl_bigheap_init(ps5wl_bigheap_direct, &ps5wl_bigheap_ps5_direct_backend, PS5WL_BIGHEAP_MAX_RANGE, 0);
-	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &ps5wl_bigheap_ps5_flexible_backend, (uint64_t)PS5WL_HOST_HEAP_FLEXIBLE_MIB << 20, (uint64_t)PS5WL_HOST_HEAP_FLEXIBLE_MIB << 20);
+	static struct ps5wl_bigheap_backend flexible;
+	flexible = ps5wl_bigheap_ps5_flexible_backend;
+	flexible.commit = flexible_commit;
+	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &flexible, (uint64_t)PS5WL_HOST_FLEXIBLE_MIB << 20, (uint64_t)PS5WL_HOST_FLEXIBLE_MIB << 20);
 	(void)ps5wl_slab_init((uint64_t)SLAB_CAP_MIB << 20, &slab_spans);
 }
 
-int ps5wl_host_heap_hold(uint64_t bytes) {
-	return ps5wl_bigheap_hold(ps5wl_bigheap_direct, bytes);
+static int guest_reserve(size_t len, void **base) { return ps5wl_gpud_heap_range(len, base); }
+static void *guest_place(size_t len) { return ps5wl_gpud_heap_place(len, true); }
+static int guest_decommit(void *at, size_t len, uint64_t cookie) {
+	(void)cookie;
+	ps5wl_gpud_heap_give_back(at, len, true);
+	return 0;
+}
+static const struct ps5wl_bigheap_backend guest_backend = { .reserve = guest_reserve, .decommit = guest_decommit, .place = guest_place };
+
+static void *device_place(size_t len) { return ps5wl_gpud_heap_place(len, false); }
+static int device_decommit(void *at, size_t len, uint64_t cookie) {
+	(void)cookie;
+	ps5wl_gpud_heap_give_back(at, len, false);
+	return 0;
+}
+static const struct ps5wl_bigheap_backend device_backend = { .reserve = guest_reserve, .decommit = device_decommit, .place = device_place };
+static void *device_span_alloc(size_t bytes) { return ps5wl_bigheap_alloc(ps5wl_bigheap_device, bytes, bytes); }
+static void device_span_free(void *span) { (void)ps5wl_bigheap_free(ps5wl_bigheap_device, span); }
+static const struct ps5wl_slab_spans device_spans = { device_span_alloc, device_span_free };
+
+int ps5wl_host_heap_guest_begin(void) {
+	if ((!ps5wl_bigheap_enabled(ps5wl_bigheap_guest) &&
+			!ps5wl_bigheap_init(ps5wl_bigheap_guest, &guest_backend, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE)) ||
+			(!ps5wl_bigheap_enabled(ps5wl_bigheap_device) &&
+			!ps5wl_bigheap_init(ps5wl_bigheap_device, &device_backend, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE)))
+		return -ENOMEM;
+	(void)ps5wl_slab_device_init((uint64_t)DEVICE_SLAB_CAP_MIB << 20, &device_spans);
+	return 0;
 }
 
-extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
+/* RADV's buffers for the compositor's device and the queue when direct memory has no room (Mesa 0219). */
+__attribute__((visibility("default"))) void *ps5wl_guest_block_alloc(uint64_t bytes) { return ps5wl_bigheap_alloc(ps5wl_bigheap_guest, bytes, 64u << 10); }
+__attribute__((visibility("default"))) void ps5wl_guest_block_free(void *block) { (void)ps5wl_bigheap_free(ps5wl_bigheap_guest, block); }
 
-uint64_t ps5wl_host_heap_flexible_bytes(void) {
-	struct ps5wl_bigheap_stats held;
-	size_t available = 0;
-	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &held);
-	if (sceKernelAvailableFlexibleMemorySize(&available) != 0)
-		available = 0;
-	return held.mapped_bytes + available;
+bool ps5wl_host_heap_on_guest_pages(void) {
+	struct ps5wl_bigheap_stats own, device;
+	ps5wl_bigheap_stats(ps5wl_bigheap_guest, &own);
+	ps5wl_bigheap_stats(ps5wl_bigheap_device, &device);
+	return own.units || device.units;
 }
 
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
@@ -211,15 +251,17 @@ void ps5wl_alloc_site_report(void) {
 	}
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
-	struct ps5wl_bigheap_stats heap_stats[2];
-	ps5wl_bigheap_stats(ps5wl_bigheap_direct, &heap_stats[0]);
-	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &heap_stats[1]);
+	static const char *const heap_names[3] = { "flexible", "guest", "device" };
+	struct ps5wl_bigheap_stats heap_stats[3];
+	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &heap_stats[0]);
+	ps5wl_bigheap_stats(ps5wl_bigheap_guest, &heap_stats[1]);
+	ps5wl_bigheap_stats(ps5wl_bigheap_device, &heap_stats[2]);
 	char line[768];
-	for (unsigned h = 0; h < 2; h++) {
+	for (unsigned h = 0; h < 3; h++) {
 		const struct ps5wl_bigheap_stats b = heap_stats[h];
 		snprintf(line, sizeof(line),
 		"heap-big: heap=%s units=%llu peak_units=%llu mapped=%llu live=%llu live_peak=%llu allocs=%llu frees=%llu maps=%llu unmaps=%llu map_failed=%llu unmap_failed=%llu "
-		"fb_cap=%llu fb_map=%llu fb_busy=%llu fb_full=%llu budget=%llu", h ? "flexible" : "direct",
+		"fb_cap=%llu fb_map=%llu fb_busy=%llu fb_full=%llu budget=%llu", heap_names[h],
 		(unsigned long long)b.units, (unsigned long long)b.units_peak, (unsigned long long)b.mapped_bytes, (unsigned long long)b.live_bytes,
 		(unsigned long long)b.live_peak, (unsigned long long)b.alloc_n, (unsigned long long)b.free_n, (unsigned long long)b.map_n,
 		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.unmap_failed, (unsigned long long)b.fallback_cap,
@@ -312,7 +354,7 @@ void ps5wl_alloc_site_report(void) {
 	}
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
-	for (unsigned h = 0; h < 2; h++) {
+	for (unsigned h = 0; h < 3; h++) {
 	const struct ps5wl_bigheap_stats b = heap_stats[h];
 	char site[96] = "-";
 	Dl_info info;
@@ -323,7 +365,7 @@ void ps5wl_alloc_site_report(void) {
 		snprintf(site, sizeof(site), "0x%llx", (unsigned long long)b.poison_site);
 	snprintf(line, sizeof(line),
 		"heap-big-uaf: heap=%s quarantine_pages=%llu poison_hits=%llu first_addr=0x%llx first_val=0x%llx free_site=%s double_frees=%llu",
-		h ? "flexible" : "direct", (unsigned long long)b.quarantine_pages, (unsigned long long)b.poison_hits, (unsigned long long)b.poison_addr,
+		heap_names[h], (unsigned long long)b.quarantine_pages, (unsigned long long)b.poison_hits, (unsigned long long)b.poison_addr,
 		(unsigned long long)b.poison_val, site, (unsigned long long)b.double_frees);
 	emit(NULL, line);
 	}

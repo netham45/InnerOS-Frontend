@@ -71,6 +71,10 @@ uint32_t gpud_guest_pool_wait_wanted(uint32_t seen, unsigned timeout_ms, bool *s
  * or command thread), never one other clients wait on. */
 void gpud_guest_arena_wait_scope(bool enter);
 
+/* The guest is stopped, no context and no renderer is left (GUEST_PAGES_RELEASE): the chunks in which only blocks of this process's heap still lie may be taken
+ * back now.  The heap keeps their pages, mapped as they are, until the process ends: the direct memory is the process's own and is not released before. */
+void gpud_guest_heap_keep(void);
+
 /* Guest-RAM bytes gpud has mapped for any reason (GUEST_PAGES_RELEASE); counted before the first page of a mapping is placed. */
 uint64_t gpud_guest_mapped_bytes(void);
 /* A mapping is being placed right now. */
@@ -107,8 +111,9 @@ void gpud_guest_scanout_scope(bool enter);
 #endif
 /* Devices created on a thread inside this scope allocate from the arena (ps5wl_arena_device). */
 void gpud_guest_device_scope(bool enter);
-/* The host memory of a Venus device (its VkAllocationCallbacks): blocks of 64 KiB or more from the arena, smaller ones from the heap; NULL when
- * the arena cannot give a large block (never a heap fallback for one).  free and realloc take only pointers these returned. */
+/* The host memory of a Venus device (its VkAllocationCallbacks): blocks of 64 KiB or more from the arena, smaller ones from the devices' own slab over
+ * guest pages (common/bigheap, ps5wl_device_malloc), or the heap when that has no room; NULL when the arena cannot give a large block (never a heap
+ * fallback for one).  free and realloc take only pointers these returned. */
 void *gpud_guest_host_alloc(size_t size, size_t align);
 void *gpud_guest_host_realloc(void *ptr, size_t size, size_t align);
 void gpud_guest_host_free(void *ptr);

@@ -12,19 +12,10 @@
 
 #define DEFAULTS { 0 }
 
-unsigned ps5wl_heap_direct_mib(uint64_t flexible_bytes) {
-	const uint64_t flexible = (flexible_bytes >> 20) & ~UINT64_C(1);
-	return PS5WL_HOST_HEAP_MIB - (unsigned)(flexible < PS5WL_HOST_HEAP_FLEXIBLE_MIB ? flexible : PS5WL_HOST_HEAP_FLEXIBLE_MIB);
-}
-unsigned ps5wl_donation_mib(uint64_t free_bytes, uint64_t contiguous_bytes, unsigned heap_direct_mib) {
-	const uint64_t host = (uint64_t)(PS5WL_HOST_FIXED_MIB + heap_direct_mib) << 20;
+unsigned ps5wl_donation_mib(uint64_t free_bytes, uint64_t contiguous_bytes) {
+	const uint64_t host = (uint64_t)PS5WL_HOST_FIXED_MIB << 20;
 	const uint64_t beside_host = free_bytes > host ? (free_bytes - host) >> 20 : 0, contiguous = contiguous_bytes >> 20;
 	return (unsigned)(beside_host < contiguous ? beside_host : contiguous) & ~1u;
-}
-uint64_t ps5wl_host_heap_bytes(uint64_t free_bytes, unsigned heap_direct_mib) {
-	const uint64_t others = (uint64_t)(PS5WL_HOST_COMPOSITOR_MIB + PS5WL_HOST_SLACK_MIB) << 20, floor = (uint64_t)heap_direct_mib << 20;
-	const uint64_t left = free_bytes > others ? free_bytes - others : 0;
-	return (left > floor ? left : floor) & ~((UINT64_C(2) << 20) - 1);
 }
 unsigned ps5wl_donated_mib, ps5wl_boot_mib;
 struct ps5wl_runtime_config ps5wl_runtime = DEFAULTS;

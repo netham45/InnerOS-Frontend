@@ -18,9 +18,11 @@ void *ps5wl_memalign(size_t alignment, size_t size);
 size_t ps5wl_malloc_usable_size(void *ptr);
 void *ps5wl_cxx_new(size_t size);        /* a block of ours like malloc's; NULL when both page heaps are full */
 bool ps5wl_free_owned(void *ptr);        /* frees a block of ours; false (nothing done) for any other pointer */
+void *ps5wl_device_malloc(size_t size);  /* a Venus device's block (up to PS5WL_SLAB_MAX): from guest pages, else like malloc's; freed with ps5wl_free */
+void ps5wl_device_heap_idle(void);       /* called every fraction of a second by one thread: guest pages of ended devices go back to Linux */
 
-/* Supplied by the embedder (the compositor's alloc_site.c, the host tests): enable the page heaps and the slab.  Called once, by the first allocation, before it is
- * served; it must not allocate. */
+/* Supplied by the embedder (the compositor's alloc_site.c, the host tests): enable flexible memory's page heap and the slab.  Called once, by the first
+ * allocation, before it is served; it must not allocate.  The guest's page heap and the devices' slab follow once there is a guest. */
 void ps5wl_heap_route_start(void);
 
 /* What reached the SDK allocator (its one mspace mutex) and how long the calls took: only frees of blocks it made (bucket 5); buckets 0-4 (by request size: up to 2 KiB,

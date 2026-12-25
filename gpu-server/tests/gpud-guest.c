@@ -278,6 +278,24 @@ static void *give_later(void *arg)
     return NULL;
 }
 
+/* the renderer's lock, as vtest.c lets it go for a wait */
+static bool renderer_held;
+static unsigned renderer_waits;
+void *ps5wl_gpud_renderer_wait_begin(void);
+void ps5wl_gpud_renderer_wait_end(void *token);
+void *ps5wl_gpud_renderer_wait_begin(void)
+{
+    if (!renderer_held) return NULL;
+    renderer_held = false;
+    renderer_waits++;
+    return &renderer_held;
+}
+void ps5wl_gpud_renderer_wait_end(void *token)
+{
+    assert(token == &renderer_held);
+    renderer_held = true;
+}
+
 static void test_arena(void)
 {
     void *va;
@@ -318,6 +336,14 @@ static void test_arena(void)
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);
     gpud_guest_arena_wait_scope(false);
     pthread_join(giver, NULL);
+    ps5wl_arena_free(b, 300 * MIB);
+    for (uint32_t i = 4; i < 12; i++) assert(gpud_guest_pool_take(i) == 0);
+    /* an OpenGL client's, under the renderer's lock: lets it go, waits, and has it again */
+    renderer_held = true;
+    assert(!pthread_create(&giver, NULL, give_later, NULL));
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0 && renderer_held && renderer_waits == 1);
+    pthread_join(giver, NULL);
+    renderer_held = false;
     ps5wl_arena_free(b, 300 * MIB);
     ps5wl_arena_free(a, 1);
     assert(gpud_guest_pool_wanted() == 4);

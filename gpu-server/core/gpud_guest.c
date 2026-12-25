@@ -599,7 +599,18 @@ static uint32_t arena_wanted = ARENA_INITIAL;
 static uint32_t arena_demand;        /* chunks a failed request needs beyond the present ones, until an allocation succeeds */
 static uint64_t arena_bits[ARENA_WORDS];
 static uint32_t chunk_used[ARENA_CHUNKS];   /* granules allocated in each chunk */
+static uint32_t chunk_heap[ARENA_CHUNKS];   /* of those, the process heap's */
+static uint32_t chunk_own[ARENA_CHUNKS];    /* of those, the process's own blocks, which may stay when the guest's programs are gone */
 static uint64_t arena_used;                  /* granules allocated */
+static uint32_t heap_chunks;                 /* the chunks the process heap may lie in: the first of the arena */
+static bool heap_kept;                       /* gpud_guest_heap_keep */
+
+/* common/bigheap/ps5wl_heap_route.h; absent where the heap is libc's (host tests, the test bed) */
+extern void *ps5wl_device_malloc(size_t size) __attribute__((weak));
+extern void ps5wl_device_heap_idle(void) __attribute__((weak));
+
+/* The process heap takes and gives back memory here from inside malloc and free (ps5wl_gpud_heap_place), so nothing may allocate, free or log while
+ * arena_lock is held, and no lock may be taken under it that is held around an allocation elsewhere (claims_lock, imports_lock). */
 
 /* Called with arena_lock held.  Raising follows the need at once; lowering only by more than one chunk, so one allocation at a chunk's
  * edge does not give and take a chunk on every call. */
@@ -617,7 +628,7 @@ static void arena_update_wanted(void)
     }
 }
 
-/* Called with arena_lock held. */
+/* Called with arena_changing set by this thread, without the lock. */
 static int arena_reserve(void)
 {
     if (arena_base) return 0;
@@ -648,6 +659,7 @@ static struct timespec deadline_in(unsigned ms)
 
 uint32_t gpud_guest_pool_wait_wanted(uint32_t seen, unsigned timeout_ms, bool *settled)
 {
+    if (ps5wl_device_heap_idle) ps5wl_device_heap_idle();   /* the pages of devices that ended go back first */
     const struct timespec until = deadline_in(timeout_ms);
     pthread_mutex_lock(&arena_lock);
     int rc = 0;
@@ -668,15 +680,23 @@ int gpud_guest_pool_give(uint32_t index, const struct gpud_guest_run *runs, uint
     memcpy(copy, runs, nruns * sizeof(*copy));
     qsort(copy, nruns, sizeof(*copy), run_order);   /* the claims and their release take the runs in address order */
     pthread_mutex_lock(&arena_lock);
-    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : chunk_present[index] ? EINVAL : arena_reserve();
-    if (!rc) rc = claims_add(copy, nruns);
+    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : chunk_present[index] || chunk_used[index] ? EINVAL : 0;
     if (!rc) arena_changing = true;
-    uint8_t *at = arena_base + (uint64_t)index * GPUD_GUEST_CHUNK;
     pthread_mutex_unlock(&arena_lock);
     if (rc) {
         free(copy);
         return rc;
     }
+    rc = arena_reserve();
+    if (!rc) rc = claims_add(copy, nruns);
+    if (rc) {
+        pthread_mutex_lock(&arena_lock);
+        arena_changing = false;
+        pthread_mutex_unlock(&arena_lock);
+        free(copy);
+        return rc;
+    }
+    uint8_t *at = arena_base + (uint64_t)index * GPUD_GUEST_CHUNK;
     atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
     atomic_fetch_add_explicit(&mapped_bytes, GPUD_GUEST_CHUNK, memory_order_relaxed);   /* before the first page is placed */
     rc = place_runs(at, runs, nruns);
@@ -707,7 +727,9 @@ int gpud_guest_pool_take(uint32_t index)
 {
     if (index >= ARENA_CHUNKS) return EINVAL;
     pthread_mutex_lock(&arena_lock);
-    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : !chunk_present[index] ? EINVAL : chunk_used[index] ? EBUSY : 0;
+    /* kept: only the process heap's blocks are left in it, and they stay where they are (gpud_guest_heap_keep) */
+    const bool kept = heap_kept && chunk_used[index] && chunk_used[index] == chunk_heap[index];
+    int rc = arena_stuck ? EIO : arena_changing ? EBUSY : !chunk_present[index] ? EINVAL : chunk_used[index] && !kept ? EBUSY : 0;
     if (!rc) {
         chunk_present[index] = false;     /* no allocation can reach it any more */
         arena_present--;
@@ -716,19 +738,19 @@ int gpud_guest_pool_take(uint32_t index)
     uint8_t *at = arena_base + (uint64_t)index * GPUD_GUEST_CHUNK;
     pthread_mutex_unlock(&arena_lock);
     if (rc) return rc;
-    rc = be_unmap(at, GPUD_GUEST_CHUNK, true) ? EIO : 0;
-    pthread_mutex_lock(&arena_lock);
-    arena_changing = false;
-    if (rc) {
-        arena_stuck = true;   /* the chunk stays mapped (out of the arena) */
-    } else {
+    rc = !kept && be_unmap(at, GPUD_GUEST_CHUNK, true) ? EIO : 0;
+    struct gpud_guest_run *const runs = chunk_runs[index];   /* arena_changing: this thread's alone */
+    if (!rc) {
         atomic_fetch_sub_explicit(&mapped_bytes, GPUD_GUEST_CHUNK, memory_order_relaxed);
-        claims_remove(chunk_runs[index], chunk_nruns[index]);
-        free(chunk_runs[index]);
+        claims_remove(runs, chunk_nruns[index]);
         chunk_runs[index] = NULL;
     }
+    pthread_mutex_lock(&arena_lock);
+    arena_changing = false;
+    if (rc) arena_stuck = true;   /* the chunk stays mapped (out of the arena) */
     arena_update_wanted();
     pthread_mutex_unlock(&arena_lock);
+    if (!rc) free(runs);
     return rc;
 }
 
@@ -766,10 +788,32 @@ static void arena_mark(uint64_t first, uint64_t count, bool used)
     else arena_used -= count;
 }
 
-/* Called with arena_lock held: the first fit, or UINT64_MAX. */
-static uint64_t arena_fit(uint64_t need, uint64_t step)
+/* Called with arena_lock held.  Whether [g, g + need) lies in chunks of the wanted kind alone: with blocks of the process in them, or without. */
+static bool arena_kind(uint64_t g, uint64_t need, bool own, uint64_t *bad)
 {
-    const uint64_t limit = (uint64_t)ARENA_CHUNKS * CHUNK_GRANULES;
+    for (uint64_t c = g / CHUNK_GRANULES; c <= (g + need - 1) / CHUNK_GRANULES; c++)
+        if ((chunk_own[c] != 0) != own) {
+            *bad = (c + 1) * CHUNK_GRANULES - 1;
+            return false;
+        }
+    return true;
+}
+
+/* Called with arena_lock held: the first fit in the first `chunks` chunks, or UINT64_MAX.  The process's own blocks (own) go where others of them are,
+ * everything else goes where none are, and either goes anywhere before the guest is asked for more. */
+static uint64_t arena_fit(uint64_t need, uint64_t step, uint32_t chunks, bool own)
+{
+    const uint64_t limit = (uint64_t)chunks * CHUNK_GRANULES;
+    uint64_t bad;
+    for (uint64_t g = 0; g + need <= limit; ) {
+        if (!arena_kind(g, need, own, &bad)) {
+            g = (bad + step) / step * step;
+            continue;
+        }
+        const uint64_t blocked = arena_last_blocked(g, g + need);
+        if (blocked == g + need) return g;
+        g = (blocked + step) / step * step;
+    }
     for (uint64_t g = 0; g + need <= limit; ) {
         const uint64_t blocked = arena_last_blocked(g, g + need);
         if (blocked == g + need) return g;
@@ -778,12 +822,91 @@ static uint64_t arena_fit(uint64_t need, uint64_t step)
     return UINT64_MAX;
 }
 
+/* Called with arena_lock held.  The guest is asked for enough new chunks for a request nothing had room for (and one for alignment and holes), now. */
+static void arena_ask(uint64_t need)
+{
+    const uint32_t more = (uint32_t)((need + CHUNK_GRANULES - 1) / CHUNK_GRANULES) + 1;
+    if (more > arena_demand) arena_demand = more;
+    arena_update_wanted();
+}
+
+/* ---- the process heap's part ---- */
+int ps5wl_gpud_heap_range(uint64_t bytes, void **base)
+{
+    if (!bytes || bytes % GPUD_GUEST_CHUNK || bytes > ARENA_CHUNKS * GPUD_GUEST_CHUNK) return EINVAL;
+    pthread_mutex_lock(&arena_lock);
+    int rc = arena_changing ? EBUSY : heap_chunks && heap_chunks != bytes / GPUD_GUEST_CHUNK ? EINVAL : 0;
+    if (!rc) arena_changing = true;
+    pthread_mutex_unlock(&arena_lock);
+    if (rc) return rc;
+    rc = arena_reserve();
+    pthread_mutex_lock(&arena_lock);
+    arena_changing = false;
+    if (!rc) {
+        heap_chunks = (uint32_t)(bytes / GPUD_GUEST_CHUNK);
+        *base = arena_base;
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return rc;
+}
+
+#define HEAP_UNIT (UINT64_C(2) << 20)
+
+/* Called with arena_lock held. */
+static void heap_mark(uint64_t first, uint64_t count, bool used, bool own)
+{
+    arena_mark(first, count, used);
+    for (uint64_t g = first; g < first + count; g++) {
+        chunk_heap[g / CHUNK_GRANULES] += used ? 1u : -1u;
+        if (own) chunk_own[g / CHUNK_GRANULES] += used ? 1u : -1u;
+    }
+}
+
+void *ps5wl_gpud_heap_place(size_t bytes, bool own)
+{
+    const uint64_t need = bytes / ARENA_GRANULE;
+    void *va = NULL;
+    pthread_mutex_lock(&arena_lock);
+    if (!heap_kept) {
+        const uint64_t found = arena_fit(need, HEAP_UNIT / ARENA_GRANULE, heap_chunks, own);
+        if (found == UINT64_MAX) {
+            arena_ask(need);
+        } else {
+            heap_mark(found, need, true, own);
+            va = arena_base + found * ARENA_GRANULE;
+            arena_demand = 0;
+            arena_update_wanted();
+        }
+    }
+    pthread_mutex_unlock(&arena_lock);
+    return va;
+}
+
+void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own)
+{
+    pthread_mutex_lock(&arena_lock);
+    heap_mark((uint64_t)((uint8_t *)at - arena_base) / ARENA_GRANULE, bytes / ARENA_GRANULE, false, own);
+    arena_update_wanted();
+    pthread_mutex_unlock(&arena_lock);
+}
+
+void gpud_guest_heap_keep(void)
+{
+    pthread_mutex_lock(&arena_lock);
+    heap_kept = true;
+    pthread_mutex_unlock(&arena_lock);
+}
+
 static _Thread_local unsigned arena_wait_scope;
 
 void gpud_guest_arena_wait_scope(bool enter)
 {
     arena_wait_scope += enter ? 1u : -1u;
 }
+
+/* The renderer's lock let go around a wait (vtest.c): NULL when this thread does not hold it or may not let go here.  Never called with arena_lock held. */
+extern void *ps5wl_gpud_renderer_wait_begin(void) __attribute__((weak));
+extern void ps5wl_gpud_renderer_wait_end(void *token) __attribute__((weak));
 
 EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
 {
@@ -794,17 +917,23 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
     const uint64_t need = (size + ARENA_GRANULE - 1) / ARENA_GRANULE, step = align / ARENA_GRANULE;
     const struct timespec until = deadline_in(ARENA_WAIT_MS);
     pthread_mutex_lock(&arena_lock);
-    uint64_t found = arena_fit(need, step);
+    uint64_t found = arena_fit(need, step, ARENA_CHUNKS, false);
     int rc = 0;
+    void *renderer = NULL;
     while (found == UINT64_MAX && !rc) {
-        /* The guest is asked for enough new chunks for this request (and one for alignment and holes), now. */
-        const uint32_t more = (uint32_t)((need + CHUNK_GRANULES - 1) / CHUNK_GRANULES) + 1;
-        if (more > arena_demand) arena_demand = more;
-        arena_update_wanted();
-        /* Only a client's own thread waits for them (gpud_guest_arena_wait_scope), bounded; a shared thread fails at once. */
-        if (!arena_wait_scope) break;
+        arena_ask(need);
+        /* A client's own thread waits for them (gpud_guest_arena_wait_scope), bounded.  An OpenGL client's request runs under the renderer's lock: it
+         * waits too, with that lock let go; where it cannot be, the others would wait along, and it fails at once. */
+        if (!arena_wait_scope && !renderer) {
+            if (!ps5wl_gpud_renderer_wait_begin || !ps5wl_gpud_renderer_wait_end) break;
+            pthread_mutex_unlock(&arena_lock);
+            renderer = ps5wl_gpud_renderer_wait_begin();
+            pthread_mutex_lock(&arena_lock);
+            found = arena_fit(need, step, ARENA_CHUNKS, false);
+            if (found != UINT64_MAX || !renderer) break;
+        }
         rc = pthread_cond_timedwait(&arena_grown_cond, &arena_lock, &until);
-        found = arena_fit(need, step);
+        found = arena_fit(need, step, ARENA_CHUNKS, false);
     }
     if (found != UINT64_MAX) {
         arena_mark(found, need, true);
@@ -813,6 +942,7 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
     }
     arena_update_wanted();
     pthread_mutex_unlock(&arena_lock);
+    if (renderer) ps5wl_gpud_renderer_wait_end(renderer);
     return found == UINT64_MAX ? ENOMEM : 0;
 }
 
@@ -830,8 +960,9 @@ EXPORT void ps5wl_arena_free(void *va, uint64_t size)
 }
 
 /* ---- a Venus device's own memory ----
- * Blocks of HOST_LARGE or more come from the arena (guest pages, charged to the guest while the game holds them), smaller ones from the heap.
- * A large block the arena cannot give fails: there is no heap fallback for one.  Each block has a header just below it. */
+ * All of it is guest pages, charged to the guest while the game holds them: blocks of HOST_LARGE or more straight from the arena, smaller ones from the
+ * devices' slab over the heap's part of it (common/bigheap).  A small block that has no room there comes from the heap; a large block the arena cannot
+ * give fails, there is no heap fallback for one.  Each block has a header just below it. */
 #define HOST_LARGE (UINT64_C(64) << 10)
 struct host_block {
     void *base;        /* what was allocated */
@@ -857,7 +988,7 @@ void *gpud_guest_host_alloc(size_t size, size_t align)
         void *va;
         return ps5wl_arena_alloc(total, align, &va) ? NULL : host_place(va, total, size, align, true);
     }
-    void *base = malloc((size_t)total);
+    void *base = ps5wl_device_malloc ? ps5wl_device_malloc((size_t)total) : malloc((size_t)total);
     return base ? host_place(base, total, size, align, false) : NULL;
 }
 

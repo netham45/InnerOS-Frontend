@@ -29,6 +29,10 @@ void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes);
  * each mapping it makes at an address of its own (32-bit window and capture/replay aliases of arena buffers). */
 int ps5wl_gpu_map_room(uint64_t bytes);
 void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes);
+/* RADV, for a buffer of a device outside the arena that direct memory has no room for (Mesa 0219): a block of the process heap's guest pages, 64 KiB
+ * aligned, or NULL; RADV maps it for the GPU at an address of its own.  In the compositor's executable (alloc_site.c). */
+void *ps5wl_guest_block_alloc(uint64_t bytes);
+void ps5wl_guest_block_free(void *block);
 /* Mesa's state tracker, for every OpenGL context it creates: `trim` makes the calling thread's current context let go of textures another
  * context deleted and of batches the GPU has finished, without waiting.  gpud calls it while a freed texture's pages stay mapped. */
 void ps5wl_gl_trim_register(void (*trim)(void));
