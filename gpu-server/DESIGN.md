@@ -833,10 +833,14 @@ fences; PS5 hardware behavior still needs its own run.
 
 There is no fixed split between guest RAM and a host GPU pool: the console's memory is donated to the guest whole, and every GPU allocation is
 guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contract; the PS5 backend is `compositor/src/session_ps5_dumb.c`).
-- **Mapping.**  The core sends the runs of the guest's pages; gpud reserves one VA range (64 KiB aligned, 2 MiB from 2 MiB up, so large
+- **Mapping.**  The core sends the runs of the guest's pages; gpud takes one VA range (64 KiB aligned, 2 MiB from 2 MiB up, so large
   blocks map with 2 MiB leaves) and places the runs back to back (`sceKernelMapDirectMemory` FIXED on the PS5, `/dev/mem` or
   `GPUD_GUEST_MEM` on the test bed).  A page handed to the GPU twice while mapped is refused.  A mapping refused for lack of page-table room
   (the core's `LKL_RAM_MAP_ROOM`) is ENOMEM.
+- **No holes.**  Games read memory they just freed and past the end of an allocation.  Linux amdgpu answers from a dummy page; on the PS5 it
+  stops the GPU for good.  So gpud places its mappings in slabs of its own (`core/gpud_guest_va.h`) where a 2 MiB spare block of direct
+  memory stands behind every address without guest pages, up to one 2 MiB block past the highest mapping: freed ranges, the rest of a mapping's
+  last 64 KiB, and the arena's chunks that went back.  (Mesa 0094 and 0095 do this for the memory RADV places itself.)
 - **Users.**  Venus memory: RESOURCE_CREATE_BLOB_PAGES blobs, imported by host pointer (patch 0199), shared with other Venus contexts and with
   virgl contexts by id (RESOURCE_IMPORT [id, size, 0, 1], patch 0201).  OpenGL textures and buffers: CREATE_GLOBAL_STORAGE, Zink binds the
   pages (ps5wl_storage_take); SIZE_3D asks the driver what a shape needs, with the same scanout hint as the creation.  2D scanouts: windows

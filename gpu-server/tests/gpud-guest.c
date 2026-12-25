@@ -1,6 +1,6 @@
 /* Guest pages for the GPU (core/gpud_guest.c) on the host backend: a file stands for the guest's physical memory (GPUD_GUEST_MEM), so a
  * mapping is checked to be the guest's own pages (no copy), the run wire chunk by chunk, the alignment of mappings, refused overlapping
- * hand-overs, the GPU-import holds (RADV's retired call), and the arena over pool chunks: give and take of any index, holes, the wanted
+ * hand-overs, memory behind every address near a mapping, the GPU-import holds (RADV's retired call), and the arena over pool chunks: give and take of any index, holes, the wanted
  * count, busy chunks, a request larger than any free run, and the bounded wait of a client's own thread. */
 #define _GNU_SOURCE
 #include "gpud_guest.h"
@@ -131,6 +131,51 @@ static void test_alignment(void)
     *(volatile uint32_t *)gpud_guest_map_va(m) = 0x77;
     assert(guest_word(off.addr) == 0x77);
     assert(gpud_guest_map_drop(m) == 0);
+}
+
+/* A game reads memory it freed and past the end of what it allocated, which on the PS5 must never find a hole.  Around, behind and after a
+ * mapping there is always memory, and it is never the guest's pages; then a random load against a model of what each address must hold. */
+static void test_stray_reads(void)
+{
+    const struct gpud_guest_run run = {350 * MIB, 704 << 10};
+    struct gpud_guest_map *map, *next;
+    assert(gpud_guest_map_create(&run, 1, true, &map) == 0);
+    volatile uint32_t *const va = gpud_guest_map_va(map);
+    va[0] = 0x704;
+    (void)va[0xFF000 / 4];                                               /* SotTR: 316 KiB past the end */
+    (void)*(volatile uint32_t *)((uintptr_t)va + 2 * MIB);
+    (void)*(volatile uint32_t *)((uintptr_t)va - 4);
+    assert(gpud_guest_map_drop(map) == 0);
+    assert(va[0] != 0x704);
+    va[0] = 0xbad;
+    assert(guest_word(run.addr) == 0x704);                               /* a stale write does not reach the guest's page */
+    assert(gpud_guest_map_create(&run, 1, true, &next) == 0);            /* the first fit: the same addresses, the guest's page again */
+    assert(gpud_guest_map_va(next) == (void *)va && va[0] == 0x704);
+    assert(gpud_guest_map_drop(next) == 0);
+
+    enum { SLOTS = 96, STEPS = 20000, SLOT_BYTES = 5 << 20 };
+    static struct { struct gpud_guest_map *map; volatile uint32_t *va; uint64_t bytes; uint32_t mark; } slot[SLOTS];
+    uint64_t seed = 1;
+    for (uint32_t step = 1; step <= STEPS; step++) {
+        seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+        const unsigned i = (unsigned)(seed >> 33) % SLOTS;
+        if (slot[i].map) {
+            assert(slot[i].va[0] == slot[i].mark && slot[i].va[slot[i].bytes / 4 - 1] == slot[i].mark);
+            assert(gpud_guest_map_drop(slot[i].map) == 0);
+            slot[i].map = NULL;
+            assert(slot[i].va[0] != slot[i].mark && slot[i].va[slot[i].bytes / 4 - 1] != slot[i].mark);
+            continue;
+        }
+        const uint64_t pages = (seed >> 40) % 3 ? 1 + (seed >> 42) % 40 : 1 + (seed >> 42) % 300;
+        const struct gpud_guest_run r = {512 * MIB + (uint64_t)i * SLOT_BYTES + ((seed >> 50) & 3) * GPUD_GUEST_PAGE, pages * GPUD_GUEST_PAGE};
+        assert(gpud_guest_map_create(&r, 1, true, &slot[i].map) == 0);
+        slot[i].va = gpud_guest_map_va(slot[i].map);
+        slot[i].bytes = r.length;
+        slot[i].mark = step;
+        slot[i].va[0] = slot[i].va[r.length / 4 - 1] = step;
+        (void)*(volatile uint8_t *)((uintptr_t)slot[i].va + r.length + 2 * MIB - 1);
+    }
+    for (unsigned i = 0; i < SLOTS; i++) if (slot[i].map) assert(gpud_guest_map_drop(slot[i].map) == 0);
 }
 
 /* A page handed over to the GPU is refused a second time while mapped, within one set or across sets; a window (a dumb scanout) is not
@@ -343,6 +388,7 @@ int main(void)
     test_maps();
     test_many_runs();
     test_alignment();
+    test_stray_reads();
     test_claims();
     test_gpu_imports();
     test_arena();

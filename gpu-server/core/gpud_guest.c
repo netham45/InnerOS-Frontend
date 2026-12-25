@@ -103,7 +103,8 @@ static int be_map(void *va, uint64_t addr, uint64_t bytes)
 static int be_unmap(void *va, uint64_t bytes, bool keep)
 {
     if (!keep) return munmap(va, (size_t)bytes) ? errno : 0;
-    void *at = mmap(va, (size_t)bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    /* zero pages stand for the PS5's spare block */
+    void *at = mmap(va, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     return at == va ? 0 : errno;
 }
 
@@ -114,8 +115,10 @@ EXPORT int ps5wl_gpu_map_room(uint64_t bytes)
 }
 #endif
 
+#include "gpud_guest_va.h"
+
 /* Runs back to back from va.  On failure everything placed is unmapped again, the failing run included (the backend may have placed part
- * of it: a run can cross donated extents), and the range stays reserved; EIO = that failed too. */
+ * of it: a run can cross donated extents), and the range stays the caller's; EIO = that failed too. */
 static int place_runs(uint8_t *va, const struct gpud_guest_run *runs, uint32_t nruns)
 {
     uint64_t at = 0;
@@ -258,7 +261,7 @@ struct gpud_guest_map {
     struct gpud_guest_map *parent;   /* a child view (gpud_guest_map_child): no mapping of its own */
     void *va;
     uint64_t bytes;
-    void *base;           /* the reservation va lies in, and its size (va - base: the first run's offset into its 2 MiB block) */
+    void *base;           /* the range va lies in (va_take), and its size (va - base: the first run's offset into its 2 MiB block) */
     uint64_t reserved;
     struct gpud_guest_run *claimed;  /* the runs handed over (claims_add), in address order, released when the pages are unmapped; NULL: a window */
     uint32_t nclaimed;
@@ -384,9 +387,6 @@ EXPORT void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes)
 /* Maps of 2 MiB or more lie at a VA congruent to their first run's guest offset modulo 2 MiB: the guest's large blocks are 2 MiB aligned, so
  * VA and memory line up and the GPU and the console's page tables use 2 MiB leaves (one table page per 2 MiB otherwise, from the system's
  * fixed pool).  Smaller ones at 64 KiB, the alignment of every tiled image layout of this GPU. */
-#define MAP_ALIGN_LARGE (UINT64_C(2) << 20)
-#define MAP_ALIGN (UINT64_C(64) << 10)
-
 int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, struct gpud_guest_map **out)
 {
     *out = NULL;
@@ -411,10 +411,10 @@ int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, boo
         return rc;
     }
     atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
-    const bool large = bytes >= MAP_ALIGN_LARGE;
-    const uint64_t lead = large ? runs[0].addr & (MAP_ALIGN_LARGE - 1) : 0;
+    const bool large = bytes >= VA_BLOCK;
+    const uint64_t lead = large ? runs[0].addr & (VA_BLOCK - 1) : 0;
     map->reserved = bytes + lead;
-    rc = be_reserve(map->reserved, large ? MAP_ALIGN_LARGE : MAP_ALIGN, &map->base);
+    rc = va_take(map->reserved, large ? VA_BLOCK : VA_UNIT, &map->base);
     if (rc) {
         rc = rc == ENODEV ? ENODEV : ENOMEM;
     } else {
@@ -423,12 +423,12 @@ int gpud_guest_map_create(const struct gpud_guest_run *runs, uint32_t nruns, boo
         atomic_fetch_add_explicit(&mapped_bytes, bytes, memory_order_relaxed);
         rc = place_runs(map->va, runs, nruns);
         if (rc && rc != EIO) {
-            if (be_unmap(map->base, map->reserved, false)) rc = EIO;
+            if (va_give(map->base, map->reserved)) rc = EIO;
             else atomic_fetch_sub_explicit(&mapped_bytes, bytes, memory_order_relaxed);
         }
         map->bytes = bytes;
         if (!rc && !live_add(map)) {
-            rc = be_unmap(map->base, map->reserved, false) ? EIO : ENOMEM;
+            rc = va_give(map->base, map->reserved) ? EIO : ENOMEM;
             if (rc == ENOMEM) atomic_fetch_sub_explicit(&mapped_bytes, bytes, memory_order_relaxed);
         }
     }
@@ -503,7 +503,7 @@ int gpud_guest_map_drop(struct gpud_guest_map *map)
         unmapped = !gpud_guest_map_drop(map->parent);
     } else {
         live_remove(map);
-        unmapped = !be_unmap(map->base, map->reserved, false);
+        unmapped = !va_give(map->base, map->reserved);
         if (unmapped) {
             atomic_fetch_sub_explicit(&mapped_bytes, map->bytes, memory_order_relaxed);
             if (map->gl) atomic_fetch_sub_explicit(&gl_bytes, map->bytes, memory_order_relaxed);

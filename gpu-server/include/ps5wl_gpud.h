@@ -99,7 +99,8 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
  * into guest RAM (the concatenation of the donated extents in donation order), lengths and VAs multiples of 16 KiB.
  * reserve: a VA range of `bytes` with no pages, aligned to `alignment` (a power of two, at least 16 KiB).  map: guest RAM [offset, offset + bytes) at va (inside a reservation), CPU and GPU
  * read/write, FIXED; -ENOMEM while the system's page-table pool is too low for it.  unmap: the pages at [va, va + bytes) go; keep = the
- * range stays reserved without ever being free in between, else the reservation goes too.  All return 0 or -errno and never wait for
+ * range stays the caller's without ever being free in between, and CPU and GPU accesses to it reach a spare block of no meaning (a hole would stop the
+ * GPU), else the reservation goes too.  All return 0 or -errno and never wait for
  * memory.  Used for every guest-page mapping: dumb (2D) scanouts, guest-page textures and
  * buffers, Venus guest memory and the arena's pool chunks.  Bound after RAM donation, before guest BOOT; no staging, no copy. */
 struct ps5wl_gpud_guest_ops {

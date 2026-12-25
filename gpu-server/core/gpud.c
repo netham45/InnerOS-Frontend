@@ -97,6 +97,8 @@ bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **wh
  * SHM per context whose u32 per ring the server advances when a fence signals, and a socket pair whose write end the server writes
  * to whenever a timeline moved.  The vtest layer above keeps its gpud_core_* interface. */
 #define RING_COUNT 64u
+/* A game's every VkDeviceMemory is a guest-page blob: thousands per context, each looked up when it is made, freed and proved.  Ids are given out in sequence, so the low bits spread them evenly. */
+#define RESOURCE_BUCKETS 1024u
 struct resource {
     uint32_t id;
     uint64_t backing_bytes; /* zero for an imported alias */
@@ -127,7 +129,7 @@ struct context {
     atomic_uint *timeline;
     uint32_t next_seqno[RING_COUNT];
     struct fence *fences, **fences_tail;
-    struct resource *resources;
+    struct resource *resources[RESOURCE_BUCKETS];   /* by id */
     bool devices_dropped;       /* CONTEXT_CLOSING: the render context was removed, the connection stays for its UNREFs */
     atomic_uint users; /* Registry pins, independent of the fence thread's join. */
     pthread_t thread;
@@ -183,14 +185,37 @@ struct guest_blob {
     struct guest_blob *next;
 };
 static pthread_mutex_t guest_blob_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct guest_blob *guest_blobs;
+static struct guest_blob *guest_blobs[RESOURCE_BUCKETS];   /* by id */
 static void (*reap_retired)(void);   /* RADV: retire what the GPU queues finished (ps5wl_host_pointer_retired), without waiting */
+
+/* The link that holds blob `id`, or the empty one at the end of its bucket.  Called with guest_blob_lock held. */
+static struct guest_blob **guest_blob_link(uint32_t id)
+{
+    struct guest_blob **p = &guest_blobs[id % RESOURCE_BUCKETS];
+    while (*p && (*p)->id != id) p = &(*p)->next;
+    return p;
+}
+
+/* The same for a context's resource.  Called with its io_lock held. */
+static struct resource **resource_link(struct context *c, uint32_t id)
+{
+    struct resource **p = &c->resources[id % RESOURCE_BUCKETS];
+    while (*p && (*p)->id != id) p = &(*p)->next;
+    return p;
+}
+
+static void resource_add(struct context *c, struct resource *entry)
+{
+    struct resource **bucket = &c->resources[entry->id % RESOURCE_BUCKETS];
+    entry->next = *bucket;
+    *bucket = entry;
+    atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
+}
 
 static void guest_blob_retire(uint32_t id)
 {
     pthread_mutex_lock(&guest_blob_lock);
-    struct guest_blob *b = guest_blobs;
-    while (b && b->id != id) b = b->next;
+    struct guest_blob *b = *guest_blob_link(id);
     if (b) b->retired = true;
     pthread_mutex_unlock(&guest_blob_lock);
 }
@@ -198,8 +223,7 @@ static void guest_blob_retire(uint32_t id)
 struct gpud_guest_map *gpud_core_guest_blob(uint32_t res)
 {
     pthread_mutex_lock(&guest_blob_lock);
-    struct guest_blob *b = guest_blobs;
-    while (b && b->id != res) b = b->next;
+    struct guest_blob *b = *guest_blob_link(res);
     struct gpud_guest_map *map = b && !b->retired && gpud_guest_map_try_hold(b->map) ? b->map : NULL;
     pthread_mutex_unlock(&guest_blob_lock);
     return map;
@@ -233,8 +257,7 @@ int gpud_core_release_pages(struct gpud_guest_map *map)
 unsigned gpud_core_retire_blob(uint32_t res)
 {
     pthread_mutex_lock(&guest_blob_lock);
-    struct guest_blob **p = &guest_blobs, *b;
-    while ((b = *p) && b->id != res) p = &b->next;
+    struct guest_blob **p = guest_blob_link(res), *b = *p;
     unsigned status = GPUD_GUEST_RETIRE_REFUSED;
     if (b) {
         status = gpud_core_pages_released(b->map);
@@ -758,7 +781,8 @@ void gpud_core_context_destroy(uint32_t id)
     ps5wl_thread_join(c->thread, NULL);
     if (!c->devices_dropped) render_context_remove(id);
     unsigned resources = 0;
-    while (c->resources) { struct resource *r = c->resources; c->resources = r->next; drop_resource(r); resources++; }
+    for (unsigned i = 0; i < RESOURCE_BUCKETS; i++)
+        while (c->resources[i]) { struct resource *r = c->resources[i]; c->resources[i] = r->next; drop_resource(r); resources++; }
     while (c->fences) { struct fence *f = c->fences; c->fences = f->next; atomic_fetch_sub_explicit(&fe_fence_live, 1, memory_order_relaxed); free(f); }
     close(c->sock); close(c->wake_r); close(c->stop_r); close(c->stop_w);
     munmap((void *)c->timeline, sizeof(atomic_uint) * RING_COUNT);
@@ -912,8 +936,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     const uint64_t locked = venus_tick();
     uint64_t phase_start = locked;
     phases[VENUS_BLOB_LOCK] = locked - begin;
-    struct resource *entry = c ? c->resources : NULL;
-    while (entry && entry->id != res) entry = entry->next;
+    struct resource *entry = c ? *resource_link(c, res) : NULL;
     bool ok = false;
     if (!context_live(c) || entry || atomic_load(&stopping)) goto out;
     failure = "resource-record";
@@ -956,8 +979,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         entry->serial = atomic_fetch_add_explicit(&next_blob_serial, 1, memory_order_relaxed);
         entry->backing_bytes = backing_size;
         atomic_fetch_add_explicit(&venus_backing, backing_size, memory_order_relaxed);
-        entry->next = c->resources; c->resources = entry;
-        atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
+        resource_add(c, entry);
         if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u blob_id=%llu size=%llu flags=0x%x", ctx, res, (unsigned long long)blob, (unsigned long long)size, flags);
     }
     if (!ok) { if (fd >= 0) close(fd); fd = -1; free(entry); }
@@ -986,8 +1008,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     struct context *c = context_acquire(ctx);
     if (atomic_load(&stopping)) { error = EBUSY; goto out; }
     if (!context_live(c)) goto out;
-    struct resource *entry = c->resources;
-    while (entry && entry->id != res) entry = entry->next;
+    struct resource *entry = *resource_link(c, res);
     if (entry) { error = EEXIST; goto out; }
     entry = calloc(1, sizeof(*entry));
     if (!entry) { error = ENOMEM; goto out; }
@@ -1002,8 +1023,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
         goto out;
     }
     entry->id = res;
-    entry->next = c->resources; c->resources = entry;
-    atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
+    resource_add(c, entry);
     error = 0;
 out:
     context_release(c);
@@ -1018,8 +1038,7 @@ int gpud_core_scanout_blob(uint32_t ctx, uint32_t res, struct gpud_scanout_blob 
         context_release(c);
         return ENOENT;
     }
-    struct resource *entry = c->resources;
-    while (entry && entry->id != res) entry = entry->next;
+    struct resource *entry = *resource_link(c, res);
     int error = ENOTSUP;
     if (entry && entry->guest) {
         error = gpud_guest_map_try_hold(entry->guest) ? 0 : ENOENT;
@@ -1044,9 +1063,7 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
     if (gpud_is_wedged()) return true;
     struct context *c = context_acquire(ctx);
     if (!c || atomic_load(&c->closing)) { context_release(c); return false; }
-    struct resource **p = &c->resources;
-    while (*p && (*p)->id != res) p = &(*p)->next;
-    struct resource *entry = *p;
+    struct resource **p = resource_link(c, res), *entry = *p;
     if (entry) *p = entry->next;
     if (entry && context_live(c)) {
         const struct render_context_op_destroy_resource_request req = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
@@ -1065,8 +1082,7 @@ int gpud_core_blob_pages(uint32_t ctx, uint32_t res, uint64_t size, struct gpud_
     int error = ENOENT;
     struct context *c = context_acquire(ctx);
     if (!context_live(c) || atomic_load(&stopping)) goto out;
-    struct resource *entry = c->resources;
-    while (entry && entry->id != res) entry = entry->next;
+    struct resource *entry = *resource_link(c, res);
     error = EEXIST;
     if (entry) goto out;
     error = ENOMEM;
@@ -1101,17 +1117,16 @@ int gpud_core_blob_pages(uint32_t ctx, uint32_t res, uint64_t size, struct gpud_
     entry->serial = atomic_fetch_add_explicit(&next_blob_serial, 1, memory_order_relaxed);
     entry->guest = map;
     gpud_guest_map_observe(map);
-    entry->next = c->resources;
-    c->resources = entry;
-    atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
+    resource_add(c, entry);
     if (named) {
         entry->named = true;
         named->id = res;
         named->map = map;
         gpud_guest_map_observe(map);
         pthread_mutex_lock(&guest_blob_lock);
-        named->next = guest_blobs;
-        guest_blobs = named;
+        struct guest_blob **bucket = &guest_blobs[res % RESOURCE_BUCKETS];
+        named->next = *bucket;
+        *bucket = named;
         pthread_mutex_unlock(&guest_blob_lock);
     }
     error = 0;
