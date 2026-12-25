@@ -510,6 +510,7 @@ struct gpud_virgl_resource {
     bool inplace_renderer_attached, inplace_orphaned;
 #endif
     bool backing_attached, backing_busy;
+    bool storage_listed;    /* `storage` is on virgl_released already */
     /* A high-bit Venus resource imported into vrend owns its own SHM fd;
      * these fields are separate from the host3d blob's blob_size. */
     struct virgl_venus_alias *venus_import;
@@ -954,7 +955,7 @@ static unsigned virgl_decodes_inflight; /* includes producer fence spans while t
 #endif
 static size_t virgl_backing_bytes;
 static uint64_t virgl_resource_serial;           /* under virgl_lock */
-enum { VR_PROOF_REF = 1, VR_PROOF_BACKING, VR_PROOF_OWNER, VR_PROOF_CLOSE, VR_PROOF_DUMB, VR_PROOF_GUEST_BLOB, VR_PROOF_PAGES };
+enum { VR_PROOF_REF = 1, VR_PROOF_BACKING, VR_PROOF_OWNER, VR_PROOF_CLOSE, VR_PROOF_DUMB, VR_PROOF_GUEST_BLOB, VR_PROOF_PAGES, VR_PROOF_LOST };
 enum { VR_PROOF_DONE = 0, VR_PROOF_PENDING, VR_PROOF_REFUSED };
 static pthread_mutex_t virgl_proof_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t virgl_proof_cond = PTHREAD_COND_INITIALIZER;
@@ -979,13 +980,15 @@ static bool virgl_cleanup_started, virgl_cleanup_done;
 /* Guest storage of resources released without a proof that the GPU finished with them (legacy UNREF, a peer that closed busy): mapped
  * until the renderer is torn down (GUEST_PAGES_RELEASE, gpud stop), so the GPU never reads unmapped pages. */
 struct virgl_parked_storage {
+    uint32_t id;
     struct gpud_guest_map *map;
     struct virgl_parked_storage *next;
 };
 static pthread_mutex_t virgl_parked_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct virgl_parked_storage *virgl_parked;
-/* Guest storage of resources whose last reference is gone (OWNER, CLOSE), by resource id: listed (and observed) until its pages are
- * unmapped, for good when they cannot be.  PAGES asks for one id, so one that something still uses keeps no other waiting. */
+static atomic_bool virgl_storage_unlisted;    /* no memory for a record of either list: LOST can prove no id any more */
+/* Guest storage of resources whose last reference is gone (OWNER, CLOSE, a connection that closed), by resource id: listed (and observed) until
+ * its pages are unmapped, for good when they cannot be.  PAGES and LOST ask for one id, so one that something still uses keeps no other waiting. */
 struct virgl_released_pages {
     struct gpud_guest_map *map;
     struct virgl_released_pages *next;
@@ -2110,6 +2113,8 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
  * neither bit = pending.  Offered by GET_PARAM(VCMD_PARAM_RETIRE_LIST) = [1, VIRGL_RETIRE_LIST_MAX]. */
 #define VCMD_PARAM_RETIRE_LIST 0x10a8u
 #define VCMD_RETIRE_LIST 0x129u
+/* [1, 1]: the proof kind LOST (virgl_lost_status), by itself or in a RETIRE_LIST. */
+#define VCMD_PARAM_RETIRE_LOST 0x10a9u
 /* Guest pages for the GPU (gpud_guest.h). */
 #define VCMD_PARAM_GUEST_GPU 0x10a7u
 #define VCMD_SET_LIMITS 0x120u
@@ -4560,6 +4565,22 @@ static void virgl_release_native_storage(struct client *c, struct gpud_virgl_res
     virgl_signal_native_waiters(virgl_access_waiters(resource));
 }
 
+/* Lists the pages of guest storage about to be let go (virgl_released).  False: no memory. */
+static bool virgl_list_released(uint32_t id, struct gpud_guest_map *map)
+{
+    struct virgl_released_pages *pages = calloc(1, sizeof(*pages));
+    if (!pages) return false;
+    pages->map = map;
+    pages->id = id;
+    pages->trim_at = now_ms() + VIRGL_TRIM_FIRST_MS;
+    gpud_guest_map_observe(map);
+    pthread_mutex_lock(&virgl_released_lock);
+    pages->next = virgl_released;
+    virgl_released = pages;
+    pthread_mutex_unlock(&virgl_released_lock);
+    return true;
+}
+
 /* A resource's guest storage after its last reference left the renderer: unmapped at once when the GPU work that could use it is proven
  * done (native_idle), parked otherwise.  EIO: the pages could not be unmapped. */
 static int virgl_release_storage(struct gpud_virgl_resource *resource, bool native_idle)
@@ -4567,9 +4588,18 @@ static int virgl_release_storage(struct gpud_virgl_resource *resource, bool nati
     struct gpud_guest_map *map = resource->storage;
     resource->storage = NULL;
     if (!map) return 0;
-    if (native_idle) return gpud_guest_map_drop(map);
+    if (native_idle) {
+        /* the driver's import can outlive the reference (a Venus blob's pages have a proof of their own) */
+        if (!resource->storage_listed && !resource->venus_guest && !virgl_list_released(resource->id, map))
+            atomic_store(&virgl_storage_unlisted, true);
+        return gpud_guest_map_drop(map);
+    }
     struct virgl_parked_storage *parked = malloc(sizeof(*parked));
-    if (!parked) return EIO;        /* nothing may unmap it now: the pages stay mapped for the rest of the process */
+    if (!parked) {                  /* nothing may unmap it now: the pages stay mapped for the rest of the process */
+        atomic_store(&virgl_storage_unlisted, true);
+        return EIO;
+    }
+    parked->id = resource->id;
     parked->map = map;
     pthread_mutex_lock(&virgl_parked_lock);
     parked->next = virgl_parked;
@@ -7154,17 +7184,9 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
     /* The work started before the proof request retired: a last reference lets go of the guest storage now.  The pages are the guest's
      * again only once the driver's import let go too, which PAGES proves.  A Venus blob's pages have a proof of their own (GUEST_BLOB). */
     if (storage && r->storage && !r->venus_guest) {
-        struct virgl_released_pages *pages = calloc(1, sizeof(*pages));
-        if (!pages)
+        if (!virgl_list_released(r->id, r->storage))
             return VR_PROOF_PENDING;
-        pages->map = r->storage;
-        pages->id = r->id;
-        pages->trim_at = now_ms() + VIRGL_TRIM_FIRST_MS;
-        gpud_guest_map_observe(pages->map);
-        pthread_mutex_lock(&virgl_released_lock);
-        pages->next = virgl_released;
-        virgl_released = pages;
-        pthread_mutex_unlock(&virgl_released_lock);
+        r->storage_listed = true;
         (void)virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE, true);   /* pages that cannot be unmapped: PAGES says so */
         return VR_PROOF_DONE;
     }
@@ -7184,6 +7206,26 @@ static uint32_t virgl_pages_status(uint32_t id)
         }
     pthread_mutex_unlock(&virgl_released_lock);
     return status;
+}
+
+/* LOST [8, id, nonce], on any connection, for a resource of the core's whose creating connection is gone without an OWNER proof: DONE = its last
+ * reference is gone and nothing maps its storage or its backing.  REFUSED: a connection that closed with GPU work left them mapped for good. */
+static uint32_t virgl_lost_status(uint32_t id)
+{
+    if (virgl_registry_trylock()) return VR_PROOF_PENDING;
+    const struct gpud_virgl_resource *r = virgl_resources ? util_hash_table_get(virgl_resources, virgl_key(id)) : NULL;
+    uint32_t status = r ? VR_PROOF_PENDING : atomic_load(&virgl_storage_unlisted) ? VR_PROOF_REFUSED : VR_PROOF_DONE;
+#ifdef PS5WL_GPUD_INPLACE
+    if (r && r->inplace_orphaned) status = VR_PROOF_REFUSED;
+#endif
+    if (!r) {
+        pthread_mutex_lock(&virgl_parked_lock);
+        for (const struct virgl_parked_storage *p = virgl_parked; p; p = p->next)
+            if (p->id == id) status = VR_PROOF_REFUSED;
+        pthread_mutex_unlock(&virgl_parked_lock);
+    }
+    virgl_registry_unlock();
+    return status == VR_PROOF_DONE ? virgl_pages_status(id) : status;
 }
 
 __attribute__((visibility("default"))) void ps5wl_gl_trim_register(void (*trim)(void))
@@ -7541,13 +7583,13 @@ static uint64_t virgl_rlist_position(const struct client *c, uint32_t frame)
 
 /* The list as the core has it now: entries it had before keep their snapshot and their answer, new ones take theirs from the frame they name (the stream is ordered:
  * the work before that frame has run), those it no longer names are forgotten.  Numbers rise within a list and from one list's new entries to the next's.  Answered at once, like RESOURCE_RETIRE.
- * GUEST_BLOB and PAGES ask about pages, not about this stream: any connection, nothing is kept. */
+ * GUEST_BLOB, PAGES and LOST ask about pages, not about this stream: any connection, nothing is kept. */
 static bool virgl_rlist_command(struct client *c, const uint32_t *p, uint32_t n)
 {
     if (n < 6 || !p[0] || p[0] > VIRGL_RETIRE_LIST_MAX || n != 3 + 3 * p[0])
         return false;
     const uint32_t kind = p[2];
-    const bool pages = kind == VR_PROOF_GUEST_BLOB || kind == VR_PROOF_PAGES;
+    const bool pages = kind == VR_PROOF_GUEST_BLOB || kind == VR_PROOF_PAGES || kind == VR_PROOF_LOST;
     if (!pages && ((kind != VR_PROOF_REF && kind != VR_PROOF_OWNER) || !c->virgl_retire_enabled || !c->virgl_ctx))
         return false;
     struct virgl_rlist_entry list[VIRGL_RETIRE_LIST_MAX];
@@ -7557,7 +7599,8 @@ static bool virgl_rlist_command(struct client *c, const uint32_t *p, uint32_t n)
         if (!p[3 + 3 * i] || !p[4 + 3 * i] || (i && p[4 + 3 * i] <= p[1 + 3 * i])) return false;
     if (pages) {
         for (unsigned i = 0; i < p[0]; i++) {
-            const uint32_t id = p[3 + 3 * i], status = kind == VR_PROOF_PAGES ? virgl_pages_status(id) : gpud_core_retire_blob(id);
+            const uint32_t id = p[3 + 3 * i], status = kind == VR_PROOF_PAGES ? virgl_pages_status(id) :
+                                                       kind == VR_PROOF_LOST ? virgl_lost_status(id) : gpud_core_retire_blob(id);
             done |= (uint64_t)(status == VR_PROOF_DONE) << i;
             refused |= (uint64_t)(status == VR_PROOF_REFUSED) << i;
         }
@@ -7806,7 +7849,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             r[0] = c->transfer_status_enabled = true;
         if (p[0] == VCMD_PARAM_RETIRE_PROOF)
             r[0] = c->virgl_retire_enabled = virgl_proof_enable();
-        r[0] |= p[0] == VCMD_PARAM_RETIRE_LIST;
+        r[0] |= p[0] == VCMD_PARAM_RETIRE_LIST || p[0] == VCMD_PARAM_RETIRE_LOST;
 #ifdef PS5WL_GPUD_INPLACE
         if (p[0] == VCMD_PARAM_ATTACH_RUNS)
             r[0] = atomic_load_explicit(&virgl_rammap_ready, memory_order_acquire) &&
@@ -8279,6 +8322,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (n == 4 && p[0] == VR_PROOF_PAGES) {
             const uint32_t status = p[1] && u64(p + 2) ? virgl_pages_status(p[1]) : VR_PROOF_REFUSED;
+            return reply(c, cmd, (const uint32_t[]){status, p[0], p[1], p[2], p[3]}, 5);
+        }
+        if (n == 4 && p[0] == VR_PROOF_LOST) {
+            const uint32_t status = p[1] && u64(p + 2) ? virgl_lost_status(p[1]) : VR_PROOF_REFUSED;
             return reply(c, cmd, (const uint32_t[]){status, p[0], p[1], p[2], p[3]}, 5);
         }
         if (c->virgl_ctx || !c->ctx) return virgl_retire_command(c, p, n);
@@ -9110,6 +9157,10 @@ static void *client_main(void *opaque)
         virgl_end();
         virgl_owner_leave(c);
         virgl_renderer_thread_gl_release();
+        pthread_mutex_lock(&virgl_proof_lock);
+        virgl_released_watch = true;       /* its storage may be listed (virgl_release_storage) */
+        pthread_cond_broadcast(&virgl_proof_cond);
+        pthread_mutex_unlock(&virgl_proof_lock);
     }
 #ifdef PS5WL_GPUD_SCANOUT_REG
     else {

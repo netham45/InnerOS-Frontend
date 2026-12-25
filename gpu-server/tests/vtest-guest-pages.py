@@ -235,6 +235,46 @@ def main():
             gl.send(PING)
             check('alive_virgl', gl.recv(PING, 0) == ())
 
+            # LOST: the connection that created a texture closes without a proof, while another one has the texture
+            anchor.send(GET_PARAM, [0x10A9])
+            check('lost_offered', anchor.recv(GET_PARAM, 2) == (1, 1))
+            lost = Conn(tmp / 'vtest', 'lost', capset=2)
+            lost.send(GET_PARAM, [0x10A5])
+            check('lost_proofs', lost.recv(GET_PARAM, 2) == (1, 3))
+            taken = []
+            for i, ident in enumerate((8, 9)):
+                taken += run_chunks(lost, CREATE_STORAGE, [ident] + args[1:], [((801 + i) * MIB, 256 * 1024)])
+            if taken == [(0,), (0,)]:
+                def lost_proof(ident, seconds):
+                    until = time.monotonic() + seconds
+                    while True:
+                        anchor.send(RETIRE, [8, ident, 1, 0])
+                        answer = anchor.recv(RETIRE, 5)[0]
+                        if answer != 1 or time.monotonic() > until:
+                            return ('done', 'pending', 'refused')[answer]
+                        time.sleep(0.01)
+
+                importer = Conn(tmp / 'vtest', 'importer', capset=2)
+                importer.send(GET_PARAM, [0x10A5])
+                importer.recv(GET_PARAM, 2)
+                importer.send(0x101, [8])
+                check('lost_attach', importer.recv(0x101, 1) == (0,))
+                check('lost_waits_for_its_connection', lost_proof(9, 0.2) == 'pending')
+                lost.s.close()
+                outcome = lost_proof(9, 5)
+                check('lost_storage_proved', outcome == 'done', outcome)
+                outcome = lost_proof(8, 0.3)
+                check('lost_waits_for_the_importer', outcome == 'pending', outcome)
+                anchor.send(RETIRE_LIST, [2, 1, 8, 8, 1, 0, 9, 2, 0])
+                outcome = anchor.recv(RETIRE_LIST, 6)
+                check('lost_in_a_list', outcome == (2, 1, 2, 0, 0, 0), outcome)
+                importer.s.close()
+                outcome = lost_proof(8, 5)
+                check('lost_imported_storage_proved', outcome == 'done', outcome)
+                anchor.send(PAGES_RELEASE)
+                status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
+                check('lost_storage_unmapped', (lo | hi << 32) - 4 * CHUNK == mapped, (lo | hi << 32) - 4 * CHUNK)
+
         for i in (0, 3, 1, 2):
             anchor.send(POOL_TAKE, [i])
             check('take_chunk_%d' % i, anchor.recv(POOL_TAKE, 1) == (0,))

@@ -1089,6 +1089,8 @@ The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
 `GET_PARAM(0x10A8)` = `[1, 64]` offers `RETIRE_LIST(0x129)`: up to 64 proofs of one kind (importer detach, final owner release, or the pages of
 blobs and textures) in one exchange, each with its own snapshot and answer (`virgl_rlist_command`). One that must wait holds up no other. It is
 optional in both directions: a core that does not know it asks for each proof by itself.
+`GET_PARAM(0x10A9)` = `[1, 1]` offers the kind LOST, by resource id on any connection: when the connection that created the core's 3D resources is
+lost, no OWNER proof can come. DONE then says that the last reference went and nothing maps the resource's storage or backing (`virgl_lost_status`).
 
 Two proof workers share one request record per connection. A worker takes the
 connection owner before checking its native fence, attached and retained

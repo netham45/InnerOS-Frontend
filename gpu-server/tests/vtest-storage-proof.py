@@ -9,6 +9,8 @@ sent earlier gives the guest pages it hands out again at once, and gpud refuses 
 - a texture is freed while another context's copies run: PAGES is DONE only once its pages are unmapped;
 - the same pages are then accepted for a new texture, every time;
 - a connection that closes its context (CLOSE) proves no page early either;
+- a connection that is lost without any proof (the core's creating connection): LOST is pending while another context has the texture, proves no
+  page early, and then every texture and buffer it made comes back;
 - a texture that a context sampled, and then dropped, comes back although nothing else is ever bound to that texture unit, whether the
   context goes on submitting or goes idle (pf296: KWin's effect textures never came back), and when it was another GL context of the same
   connection that sampled it and only the connection's current one goes on (a program with several);
@@ -36,7 +38,8 @@ gl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gl)
 SUBMIT_CMD, ATTACH_GLOBAL, CREATE_GLOBAL, GET_STATUS = 6, 0x101, 0x102, 0x109
 PARAM_RETIRE_PROOF = 0x10A5
-REF, OWNER, CLOSE, PAGES, DONE, PENDING = 1, 3, 4, 7, 0, 1
+PARAM_RETIRE_LOST = 0x10A9
+REF, OWNER, CLOSE, PAGES, LOST, DONE, PENDING = 1, 3, 4, 7, 8, 0, 1
 RESOURCE_COPY_REGION, SET_INDEX_BUFFER, SET_SHADER_BUFFERS, SET_SHADER_IMAGES = 17, 11, 34, 35
 LAYOUT, VERTICES = 5, 921      # vertex layout and buffer that `busy` draws with
 MIB = 1 << 20
@@ -109,11 +112,11 @@ def main():
                     return answer, time.monotonic() - start
                 time.sleep(0.001)
 
-        def released(ident, seconds=20, work=None):
+        def released(ident, seconds=20, work=None, kind=PAGES):
             """Seconds until the pages are proved unmapped after the reference went; None: not in time."""
             start = time.monotonic()
             while True:
-                pool.send(gp.RETIRE, [PAGES, ident, 1, 0])
+                pool.send(gp.RETIRE, [kind, ident, 1, 0])
                 answer = pool.recv(gp.RETIRE, 5)[0]
                 if answer != PENDING or time.monotonic() - start > seconds:
                     return time.monotonic() - start if answer == DONE else None
@@ -156,6 +159,27 @@ def main():
         assert retire(closing, CLOSE, 0)[0] == DONE
         seconds = released(900)
         gp.check('a closed context\'s texture is unmapped at DONE', seconds is not None and mapped() == base, 'after %s s' % seconds)
+
+        time.sleep(0.2)
+        base = mapped()
+        pool.send(gp.GET_PARAM, [PARAM_RETIRE_LOST])
+        assert pool.recv(gp.GET_PARAM, 2) == (1, 1)
+        losing = context('losing')
+        assert create(losing, 901, 3) == 0 and create(losing, 902, 4) == 0
+        importer = context('importer')
+        importer.send(ATTACH_GLOBAL, [901])
+        assert importer.recv(ATTACH_GLOBAL, 1) == (0,)
+        busy.send(SUBMIT_CMD, copy * 8)
+        busy.send(GET_STATUS)
+        assert busy.recv(GET_STATUS, 1) == (0,)
+        losing.s.close()
+        seconds = released(902, 5, kind=LOST)
+        gp.check('a lost connection\'s texture is unmapped at DONE', seconds is not None and mapped() - base <= size, 'after %s s' % seconds)
+        gp.check('one that another context has is not', released(901, 0.3, kind=LOST) is None and mapped() > base)
+        importer.s.close()
+        seconds = released(901, 5, kind=LOST)
+        gp.check('it comes back once that one\'s connection is gone too', seconds is not None and mapped() == base, 'after %s s' % seconds)
+        assert create(anchor, 903, 3) == 0 and retire(anchor, OWNER, 903)[0] == DONE and released(903) is not None
 
         def submit(words):
             busy.send(SUBMIT_CMD, words)
