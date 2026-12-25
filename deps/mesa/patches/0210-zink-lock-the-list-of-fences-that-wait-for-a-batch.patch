@@ -1,0 +1,33 @@
+A batch's list of the fences that wait for it has a lock.
+
+Upstream d849eadd1579 ("zink: lock access to the batch state's tc fence list").  The thread that flushes adds a fence to the list, and whichever
+thread drops the last reference to a fence takes it off, in the GPU server often another one: both change the same array.
+
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4646,7 +4646,9 @@
+       mfence->sem = export_sem;
+       if (bs) {
+          mfence->submit_count = bs->usage.submit_count;
++         mtx_lock(&bs->usage.mtx);
+          util_dynarray_append(&bs->fence.mfences, mfence);
++         mtx_unlock(&bs->usage.mtx);
+       }
+       if (export_sem) {
+          pipe_reference(NULL, &mfence->reference);
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -40,8 +40,12 @@
+ static void
+ destroy_fence(struct zink_screen *screen, struct zink_tc_fence *mfence)
+ {
+-   if (mfence->fence)
++   if (mfence->fence) {
++      struct zink_batch_state *bs = zink_batch_state(mfence->fence);
++      mtx_lock(&bs->usage.mtx);
+       util_dynarray_delete_unordered(&mfence->fence->mfences, struct zink_tc_fence *, mfence);
++      mtx_unlock(&bs->usage.mtx);
++   }
+    mfence->fence = NULL;
+    tc_unflushed_batch_token_reference(&mfence->tc_token, NULL);
+    if (mfence->sem)
