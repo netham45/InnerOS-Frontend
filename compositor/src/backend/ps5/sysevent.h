@@ -34,7 +34,7 @@ struct ps5_sysevent_api {
  int (*receive)(void *ctx, void *event);       /* sceSystemServiceReceiveEvent */
  void (*log)(void *ctx, const char *line);
  /* Optional, on the polling thread: */
- void (*background)(void *ctx);                /* the app went to the background and goes on running */
+ void (*background)(void *ctx);                /* the app went to the background and goes on running; not between pre_suspend and resumed */
  void (*pre_suspend)(void *ctx);               /* the app is suspended, and maybe killed, once this answered */
  void (*resumed)(void *ctx);                   /* it runs on after pre_suspend */
  void (*stopped)(void *ctx);                   /* the polling ended */

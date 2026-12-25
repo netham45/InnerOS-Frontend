@@ -71,7 +71,7 @@ void ps5_sysevent_poll(struct ps5_sysevent_state *s, const struct ps5_sysevent_a
  }
  if (!first && (overlaid != s->overlaid || background != s->background)) out->ui_changed = true;
  if (s->suspending && ++s->suspending_polls >= PS5_SYSEVENT_UNSUSPENDED_POLLS) resumed(s, api, ctx);
- if (background && !s->background && api->background) api->background(ctx);
+ if (background && !s->background && !s->suspending && api->background) api->background(ctx);
  s->overlaid = overlaid; s->background = background;
  s->have_status = true;
  unsigned n = count > 0 ? (unsigned)count : 0;

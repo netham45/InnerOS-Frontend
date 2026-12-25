@@ -180,6 +180,23 @@ static void test_lifecycle(void) {
  assert(resumes == 2);
  for (unsigned i = 0; i < PS5_SYSEVENT_UNSUSPENDED_POLLS; ++i) poll_event(s, 0);
  assert(resumes == 2);
+
+ /* a second warning is answered too and starts the wait again; one resume ends both */
+ poll_event(s, PS5_SYSEVENT_PRE_SUSPEND);
+ for (unsigned i = 0; i < PS5_SYSEVENT_UNSUSPENDED_POLLS / 2; ++i) poll_event(s, 0);
+ poll_event(s, PS5_SYSEVENT_PRE_SUSPEND);
+ for (unsigned i = 0; i < PS5_SYSEVENT_UNSUSPENDED_POLLS - 1; ++i) poll_event(s, 0);
+ assert(pre_suspends == 4 && resumes == 2);
+ poll_event(s, PS5_SYSEVENT_RESUME);
+ poll_event(s, 0);
+ assert(resumes == 3);
+
+ /* the warning comes before the background flag: the flag must not undo what pre_suspend did */
+ poll_event(s, PS5_SYSEVENT_PRE_SUSPEND);
+ sc.background = 1; poll_event(s, 0);
+ assert(pre_suspends == 5 && backgrounds == 2 && resumes == 3);
+ poll_event(s, PS5_SYSEVENT_RESUME);
+ assert(backgrounds == 2 && resumes == 4);
  free(s);
  puts("PASS sysevent lifecycle: background, pre-suspend, resume by event and by running on");
 }

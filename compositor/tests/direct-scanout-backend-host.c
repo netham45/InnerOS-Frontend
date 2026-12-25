@@ -234,11 +234,70 @@ static bool was_unmapped(const void *a) {
 
 /* ---- the rest of the console ---- */
 int sceSystemServiceHideSplashScreen(void) { return 0; }
-int sceSystemServiceGetStatus(void *s) { (void)s; return -1; }
-int sceSystemServiceEnableSuspendNotification(void) { return 0; }
-int sceSystemServiceDisableSuspendNotification(void) { return 0; }
-int sceSystemServiceDeclareReadyForSuspend(void) { return 0; }
-int sceSystemServiceReceiveEvent(void *e) { (void)e; return -1; }
+/* SceShellCore 10.60's side of a suspension (waitReadyForSuspend 0x5d39d0, declareReadyForSuspend 0x5d7bb0): the ready flag is cleared, the event is queued, the flag is
+ * looked at every 100 ms, and an app that has not set it within 15 s is crashed. */
+#define SHELL_READY_MS 15000
+static struct {
+	pthread_mutex_t mu;
+	bool on, enabled, ready, background;
+	int32_t events[8];
+	unsigned n;
+} shell = { .mu = PTHREAD_MUTEX_INITIALIZER };
+int sceSystemServiceGetStatus(void *s) {
+	pthread_mutex_lock(&shell.mu);
+	const int rc = shell.on ? 0 : -1;
+	const int32_t n = (int32_t)shell.n;
+	if (!rc) { memcpy(s, &n, sizeof(n)); ((uint8_t *)s)[5] = shell.background; }
+	pthread_mutex_unlock(&shell.mu);
+	return rc;
+}
+int sceSystemServiceReceiveEvent(void *e) {
+	pthread_mutex_lock(&shell.mu);
+	const int rc = shell.n ? 0 : -1;
+	if (!rc) { memcpy(e, shell.events, 4); memmove(shell.events, shell.events + 1, sizeof(shell.events) - 4); shell.n--; }
+	pthread_mutex_unlock(&shell.mu);
+	return rc;
+}
+int sceSystemServiceEnableSuspendNotification(void) { pthread_mutex_lock(&shell.mu); shell.enabled = true; pthread_mutex_unlock(&shell.mu); return 0; }
+int sceSystemServiceDisableSuspendNotification(void) { pthread_mutex_lock(&shell.mu); shell.enabled = false; pthread_mutex_unlock(&shell.mu); return 0; }
+int sceSystemServiceDeclareReadyForSuspend(void) {
+	pthread_mutex_lock(&shell.mu);
+	const bool invalid = shell.ready;
+	shell.ready = true;
+	pthread_mutex_unlock(&shell.mu);
+	return invalid ? (int)0x80940019u : 0;
+}
+static void shell_event(int32_t type) { pthread_mutex_lock(&shell.mu); CHECK(shell.n < 8); shell.events[shell.n++] = type; pthread_mutex_unlock(&shell.mu); }
+static bool shell_enabled(void) { pthread_mutex_lock(&shell.mu); const bool e = shell.enabled; pthread_mutex_unlock(&shell.mu); return e; }
+/* ms until the app may be suspended, or -1: crashed */
+static int shell_suspend(void) {
+	pthread_mutex_lock(&shell.mu); shell.ready = false; pthread_mutex_unlock(&shell.mu);
+	shell_event(0x20001000);
+	for (int ms = 0; ms <= SHELL_READY_MS; ms += 100) {
+		pthread_mutex_lock(&shell.mu);
+		const bool ready = shell.ready;
+		pthread_mutex_unlock(&shell.mu);
+		if (ready) return ms;
+		sleep_ms(100);
+	}
+	return -1;
+}
+static void *shell_suspend_main(void *ms) { *(int *)ms = shell_suspend(); return NULL; }
+
+/* The guest's disks behind the storage hook: a freeze takes `freeze_ms`, or the caller's whole bound when that is shorter. */
+static atomic_uint storage_syncs, storage_freezes, storage_freeze_ms, storage_bound;
+static atomic_bool storage_frozen;
+static void storage(void *data, bool freeze, unsigned timeout_ms) {
+	(void)data;
+	if (!freeze) { CHECK(timeout_ms == 0); atomic_store(&storage_frozen, false); atomic_fetch_add(&storage_syncs, 1); return; }
+	atomic_store(&storage_bound, timeout_ms);
+	if (!atomic_load(&storage_frozen)) {
+		const unsigned need = atomic_load(&storage_freeze_ms);
+		sleep_ms(need < timeout_ms ? need : timeout_ms);
+		atomic_store(&storage_frozen, need <= timeout_ms);
+	}
+	atomic_fetch_add(&storage_freezes, 1);
+}
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 7; }
 int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; info->app_id = 7; return 0; }
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
@@ -515,6 +574,54 @@ static void paint(struct cimage *c, uint32_t color) {
 	for (size_t i = 0; i < W * H; i++) p[i] = color;
 }
 
+static void console_lifecycle(void) {
+	pthread_t first;
+	int first_ms = 0, ms;
+
+	RUN_UNTIL(shell_enabled());
+	shell.on = true;
+	sleep_ms(250);
+	CHECK(!atomic_load(&storage_syncs) && !atomic_load(&storage_freezes));
+	/* the PS button: a sync, no answer owed */
+	pthread_mutex_lock(&shell.mu); shell.background = true; pthread_mutex_unlock(&shell.mu);
+	RUN_UNTIL(atomic_load(&storage_syncs) == 1);
+	CHECK(!atomic_load(&storage_freezes));
+	/* rest mode: answered only once the disks are frozen; the resume event thaws them */
+	atomic_store(&storage_freeze_ms, 700);
+	ms = shell_suspend();
+	CHECK(ms >= 700 && ms < 2000 && atomic_load(&storage_frozen));
+	shell_event(0x10000000);
+	RUN_UNTIL(!atomic_load(&storage_frozen) && atomic_load(&storage_syncs) == 2);
+	/* the background flag may follow the warning: the disks stay frozen */
+	pthread_mutex_lock(&shell.mu); shell.background = false; pthread_mutex_unlock(&shell.mu);
+	sleep_ms(300);
+	CHECK(shell_suspend() >= 0 && atomic_load(&storage_frozen));
+	pthread_mutex_lock(&shell.mu); shell.background = true; pthread_mutex_unlock(&shell.mu);
+	sleep_ms(300);
+	CHECK(atomic_load(&storage_frozen) && atomic_load(&storage_syncs) == 2);
+	shell_event(0x10000000);
+	RUN_UNTIL(atomic_load(&storage_syncs) == 3);
+	printf("PASS rest mode: the disks are frozen before the answer and thawed after the resume\n");
+	/* close, and a power off during it: both waits get their answer */
+	atomic_store(&storage_freeze_ms, 1500);
+	CHECK(!pthread_create(&first, NULL, shell_suspend_main, &first_ms));
+	sleep_ms(500);
+	ms = shell_suspend();
+	CHECK(!pthread_join(first, NULL));
+	CHECK(first_ms > 0 && first_ms < 3000 && ms >= 0 && ms < 3000 && atomic_load(&storage_frozen));
+	RUN_UNTIL(atomic_load(&storage_freezes) == 4);
+	shell_event(0x10000000);
+	RUN_UNTIL(!atomic_load(&storage_frozen));
+	printf("PASS a second warning during the first: both are answered, the disks stay frozen\n");
+	/* a freeze that hangs: the answer still comes before the console crashes the app */
+	atomic_store(&storage_freeze_ms, 60000);
+	ms = shell_suspend();
+	CHECK(ms > 0 && ms < SHELL_READY_MS - 1000 && atomic_load(&storage_bound) < SHELL_READY_MS - 1000);
+	shell_event(0x10000000);
+	RUN_UNTIL(atomic_load(&storage_syncs) == 5);
+	printf("PASS a freeze that hangs: answered after %d ms\n", ms);
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	wlr_log_init(WLR_ERROR, NULL);
@@ -535,6 +642,7 @@ int main(void) {
 	CHECK(wlr_renderer_init_wl_shm(renderer, display));
 	backend = ps5_backend_create(display);
 	CHECK(backend);
+	ps5_backend_set_storage_hook(storage, NULL);
 	ps5_backend_set_render(backend, renderer, render_done, NULL);
 	new_output.notify = on_new_output;
 	wl_signal_add(&backend->events.new_output, &new_output);
@@ -687,6 +795,8 @@ int main(void) {
 	drain();
 	CHECK(show(b, 204) && displayed_address() == b->memory);
 	printf("PASS direct scanout survives a VideoOut recovery\n");
+
+	console_lifecycle();
 
 	on_server(stop_cb, NULL);
 	CHECK(!pthread_join(server, NULL));

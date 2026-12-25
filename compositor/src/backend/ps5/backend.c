@@ -817,8 +817,12 @@ static void sysevent_pre_suspend(void *ctx) {
  guest_storage(true, PRE_SUSPEND_STORAGE_MS);
  (void)sceSystemServiceDeclareReadyForSuspend();
 }
-/* Nobody answers the notification any more. */
-static void sysevent_stopped(void *ctx) { (void)ctx; (void)sceSystemServiceDisableSuspendNotification(); }
+/* Nobody answers the notification any more, nor one that came since the last poll. */
+static void sysevent_stopped(void *ctx) {
+ (void)ctx;
+ (void)sceSystemServiceDisableSuspendNotification();
+ (void)sceSystemServiceDeclareReadyForSuspend();
+}
 static const struct ps5_sysevent_api sysevent_sdk = {
  .get_status = sysevent_get_status, .receive = sysevent_receive, .log = recover_log,
  .background = sysevent_background, .pre_suspend = sysevent_pre_suspend, .resumed = sysevent_background,
