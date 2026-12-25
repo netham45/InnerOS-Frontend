@@ -57,10 +57,17 @@ submission offsets and whether flips reached the next vblank.
 
 A zero-copy guest image that fills the screen is registered with VideoOut and
 flipped itself, with no composite (`direct_scanout.h`). The image must be a
-tiled GPU image of the display mode's size, its memory 2 MiB aligned and at
-least as large as the compositor's own scanouts. Everything else is
-composited: a visible cursor, a prompt or other window over the guest, a
-linear (dumb or Venus blob) image, a `wl_shm` surface. A frame that is
+tiled GPU image in one piece of memory, 64 KiB aligned, of the display mode's
+size or of a smaller 16:9 size VideoOut has buffers of (1080p to 2070p; the
+display scales it). Everything else is composited: a prompt or other window
+over the guest, a linear (dumb or Venus blob) image, a `wl_shm` surface.
+
+The pointer is no reason to composite: the display thread draws it with the CPU
+into the picture that is on screen, a guest image or a composite of ours
+(`shown_pointer.h`), and puts back what it covered before that picture goes back
+to its owner. Moving it takes no commit and no flip, so it can tear.
+
+A frame that is
 scanned out, or that replaces one, is reported done to the guest when its
 flip completes. The log names the path whenever it changes
 (`scanout path=direct`, `scanout path=composited reason=...`), and the flip

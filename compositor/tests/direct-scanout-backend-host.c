@@ -25,6 +25,7 @@
 #include <wayland-server-core.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/color.h>
 #include <wlr/render/vulkan.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -39,11 +40,14 @@
 #include "zc_scanout.h"
 #include "zc_desc.h"
 #include "video_mode.h"
+#include "tiling.h"
 
 #define W 1920u
 #define H 1080u
 /* The guest image's memory as the PS5 RADV allocates it: rounded to 2 MiB, the size of the compositor's own scanout buffers. */
 #define EXTENT ((size_t)10u << 20)
+/* The display's mode: the guest's size, or larger. */
+static unsigned display_height = H;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 static void sleep_ms(unsigned ms) { struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000 }; nanosleep(&t, NULL); }
@@ -78,6 +82,7 @@ static struct {
 	int set_of[PS5_VO_SLOTS];
 	bool set[PS5_VO_SETS];
 	uint64_t attr_format[PS5_VO_SETS];
+	uint32_t width[PS5_VO_SETS];
 	int pending;                    /* slot of the submitted flip, -1 none */
 	int displayed;                  /* slot on screen, -1 none */
 	unsigned events;                /* completed flips the waiter has not taken */
@@ -141,7 +146,7 @@ static void close_handle(void) {
 }
 int sceVideoOutGetResolutionStatus(int v, struct ps5_video_resolution_status *s) {
 	(void)v;
-	*s = (struct ps5_video_resolution_status){ .full_width = W, .full_height = H };
+	*s = (struct ps5_video_resolution_status){ .full_width = display_height * 16 / 9, .full_height = display_height };
 	return 0;
 }
 int sceVideoOutAddFlipEvent(struct kevent *q, int v, void *u) { (void)q; (void)v; (void)u; return 0; }
@@ -150,8 +155,9 @@ int sceVideoOutGetFlipStatus(int v, void *status) { (void)v; memset(status, 0, 1
 int sceVideoOutGetHdmiRawEdid_(void *edid, size_t size) { (void)edid; (void)size; return -1; }
 void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *attr, uint64_t format, uint32_t tiling, uint32_t width, uint32_t height, uint64_t a, uint32_t b, uint64_t c) {
 	(void)a; (void)b; (void)c;
-	CHECK(tiling == 0 && width == W && height == H);
+	CHECK(tiling == 0 && ((width == W && height == H) || (width == display_height * 16 / 9 && height == display_height)));
 	memcpy(attr->reserved, &format, sizeof(format));
+	memcpy(attr->reserved + 8, &width, sizeof(width));
 }
 int sceVideoOutRegisterBuffers2(int v, int set, int first, struct ps5_video_buffer *buffers, int n, struct ps5_video_attr *attr, int category, void *option) {
 	(void)v; (void)category; (void)option;
@@ -170,6 +176,7 @@ int sceVideoOutRegisterBuffers2(int v, int set, int first, struct ps5_video_buff
 	}
 	vo.set[set] = true;
 	memcpy(&vo.attr_format[set], attr->reserved, sizeof(uint64_t));
+	memcpy(&vo.width[set], attr->reserved + 8, sizeof(uint32_t));
 	pthread_mutex_unlock(&vo.mu);
 	return 0;
 }
@@ -375,7 +382,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (!wlr_scene_output_needs_frame(scene_output)) return;
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
-	CHECK(wlr_scene_output_build_state(scene_output, &state, NULL));
+	/* as ps5wl.c does: the sRGB output must not rule direct scanout out */
+	static struct wlr_scene_output_state_options options;
+	if (!options.color_transform) options.color_transform = wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
+	CHECK(options.color_transform && wlr_scene_output_build_state(scene_output, &state, &options));
 	CHECK(wlr_output_commit_state(wlr_out, &state));
 	wlr_output_state_finish(&state);
 }
@@ -429,7 +439,7 @@ static void *server_main(void *unused) {
 }
 static void stop_cb(void *unused) { (void)unused; server_stop = true; }
 
-/* An overlay (the quit prompt) and a software cursor: each forces composition. */
+/* An overlay (the quit prompt) forces composition; so does a cursor whose pixels wlroots does not hand over (a large one). */
 static struct wlr_scene_rect *overlay;
 static void overlay_cb(void *show) {
 	if (*(bool *)show) {
@@ -441,25 +451,26 @@ static void overlay_cb(void *show) {
 		overlay = NULL;
 	}
 }
-struct pixels { struct wlr_buffer base; uint32_t data[16 * 16]; };
+#define LARGE 200
+struct pixels { struct wlr_buffer base; uint32_t data[LARGE * LARGE]; };
 static void pixels_destroy(struct wlr_buffer *b) { wlr_buffer_finish(b); free(b); }
 static bool pixels_begin(struct wlr_buffer *b, uint32_t flags, void **data, uint32_t *format, size_t *stride) {
 	(void)flags;
 	struct pixels *p = wl_container_of(b, p, base);
-	*data = p->data; *format = DRM_FORMAT_ARGB8888; *stride = 16 * 4;
+	*data = p->data; *format = DRM_FORMAT_ARGB8888; *stride = (size_t)b->width * 4;
 	return true;
 }
 static void pixels_end(struct wlr_buffer *b) { (void)b; }
 static const struct wlr_buffer_impl pixels_impl = { .destroy = pixels_destroy, .begin_data_ptr_access = pixels_begin, .end_data_ptr_access = pixels_end };
 static struct wlr_output_cursor *cursor;
-static void cursor_cb(void *show) {
-	if (*(bool *)show) {
+static void cursor_cb(void *size) {
+	if (*(int *)size) {
 		struct pixels *p = calloc(1, sizeof(*p));
 		memset(p->data, 0xff, sizeof(p->data));
-		wlr_buffer_init(&p->base, &pixels_impl, 16, 16);
+		wlr_buffer_init(&p->base, &pixels_impl, *(int *)size, *(int *)size);
 		cursor = wlr_output_cursor_create(wlr_out);
 		CHECK(wlr_output_cursor_set_buffer(cursor, &p->base, 0, 0));
-		wlr_output_cursor_move(cursor, 100, 100);
+		wlr_output_cursor_move(cursor, 100 * (display_height / H), 100 * (display_height / H));      /* (100, 100) of a 1080p guest */
 		wlr_buffer_drop(&p->base);
 	} else {
 		wlr_output_cursor_destroy(cursor);
@@ -467,6 +478,8 @@ static void cursor_cb(void *show) {
 	}
 	wlr_output_schedule_frame(wlr_out);
 }
+static void cursor_move_cb(void *at) { wlr_output_cursor_move(cursor, ((int *)at)[0], ((int *)at)[1]); }
+static void commits_cb(void *out) { *(uint32_t *)out = wlr_out->commit_seq; }
 
 /* ---- client side ---- */
 static struct wl_display *client;
@@ -557,9 +570,21 @@ static bool show(struct cimage *c, uint32_t seq) {
 }
 
 /* The render waits of the backend can be held: a composite that is slow, as the compositor sees it. */
-static _Atomic bool hold_renders;
+static _Atomic bool hold_renders, check_clean;
+static atomic_uint cleans_checked;
+/* A guest image holds what create_image filled it with. */
+static bool guest_clean(const uint8_t *memory) { return memory[0] == 0x30 && !memcmp(memory, memory + 1, EXTENT - 1); }
+/* The pixel of a picture in VideoOut's layout that is shown at (x, y) of a 1080p screen. */
+static uint32_t shown_at(unsigned x, unsigned y) {
+	const uint32_t *p = displayed_address();
+	const unsigned scale = displayed_slot() < (int)PS5_VO_FIRST_SLOT ? display_height / H : 1, width = W * scale;
+	x *= scale; y *= scale;
+	return p[(y / 128) * (128 * width) + (x / 512) * 65536 + tile_offset(x % 512, y % 128)] & 0xffffff;
+}
 bool __real_wlr_vk_renderer_host_wait(struct wlr_renderer *renderer, uint64_t point, uint64_t timeout_ns);
 bool __wrap_wlr_vk_renderer_host_wait(struct wlr_renderer *r, uint64_t point, uint64_t timeout_ns) {
+	/* The composite that reads the guest's images has been submitted: none of them may have the pointer in it. */
+	if (atomic_load(&check_clean)) { for (unsigned i = 0; i < table_n; i++) CHECK(guest_clean(table[i].memory)); atomic_fetch_add(&cleans_checked, 1); }
 	for (unsigned ms = 0; atomic_load(&hold_renders) && ms < 1500; ms += 2) sleep_ms(2);
 	return __real_wlr_vk_renderer_host_wait(r, point, timeout_ns);
 }
@@ -625,6 +650,7 @@ static void console_lifecycle(void) {
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	wlr_log_init(WLR_ERROR, NULL);
+	if (getenv("PS5WL_TEST_DISPLAY_HEIGHT")) display_height = (unsigned)atoi(getenv("PS5WL_TEST_DISPLAY_HEIGHT"));
 	void *library = dlopen(getenv("PS5WL_VULKAN_LIBRARY"), RTLD_NOW | RTLD_LOCAL);
 	CHECK(library);
 	icd_proc = (PFN_vkGetInstanceProcAddr)dlsym(library, "vk_icdGetInstanceProcAddr");
@@ -698,14 +724,52 @@ int main(void) {
 	drain();
 	CHECK(show(b, 7));
 	drain();
-	log_clear();
-	on_server(cursor_cb, &show_it);
-	/* b on screen, a composited under the cursor: the display reads b until the composite flips. */
-	RUN_UNTIL(displayed_slot() < (int)PS5_VO_FIRST_SLOT);
-	CHECK(logged("scanout path=composited reason=cursor"));
-	on_server(cursor_cb, &hide_it);
-	RUN_UNTIL(displayed_address() == b->memory);
-	drain();
+	{
+		/* The guest's pointer: drawn into the image on screen.  Showing and moving it takes no commit, and the image never stops being scanned out. */
+		int none = 0, small = 16, large = LARGE;
+		const unsigned scale = display_height / H;
+		uint32_t before = 0, after = 0;
+		on_server(cursor_cb, &small);
+		drain();
+		CHECK(displayed_address() == b->memory && shown_at(104, 104) == 0xffffff && shown_at(140, 140) == 0x303030);
+		log_clear();
+		on_server(commits_cb, &before);
+		for (int i = 1; i <= 50; i++) {
+			int to[2] = { (int)scale * (100 + 4 * i), (int)scale * (100 + 2 * i) };
+			on_server(cursor_move_cb, to);
+			if (i % 5 == 0) vblank();
+		}
+		SETTLE(shown_at(304, 204) == 0xffffff);
+		CHECK(shown_at(104, 104) == 0x303030 && shown_at(290, 190) == 0x303030);
+		on_server(commits_cb, &after);
+		CHECK(before == after && displayed_address() == b->memory);
+		/* The next frame has it from its first vblank; the image that left the screen is the guest's own again when the guest is told. */
+		CHECK(show(a, 20) && displayed_address() == a->memory && shown_at(304, 204) == 0xffffff && guest_clean(b->memory));
+		CHECK(show(b, 21) && shown_at(304, 204) == 0xffffff && guest_clean(a->memory));
+		CHECK(!logged("path=composited"));
+		/* A prompt opens: the composite is made of the image on screen, without the pointer in it, and gets it on top. */
+		atomic_store(&check_clean, true);
+		on_server(overlay_cb, &show_it);
+		RUN_UNTIL(displayed_slot() < (int)PS5_VO_FIRST_SLOT);
+		CHECK(atomic_load(&cleans_checked) > 0 && shown_at(304, 204) == 0xffffff && guest_clean(b->memory));
+		drain();
+		on_server(overlay_cb, &hide_it);
+		RUN_UNTIL(displayed_address() == b->memory);
+		atomic_store(&check_clean, false);
+		drain();
+		CHECK(shown_at(304, 204) == 0xffffff);
+		on_server(cursor_cb, &none);
+		SETTLE(guest_clean(b->memory));
+		/* A cursor the backend does not get the pixels of. */
+		log_clear();
+		on_server(cursor_cb, &large);
+		RUN_UNTIL(displayed_slot() < (int)PS5_VO_FIRST_SLOT);
+		CHECK(logged("scanout path=composited reason=cursor"));
+		on_server(cursor_cb, &none);
+		RUN_UNTIL(displayed_address() == b->memory);
+		drain();
+		printf("PASS the pointer is drawn into the shown image, %u moves without a commit\n", 50u);
+	}
 	/* A frame that has to be composited (a linear image) while b is on screen: its render finishes at once on lavapipe, its flip waits for our vblank. */
 	struct cimage *dumb = create_image(true);
 	{

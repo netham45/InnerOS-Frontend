@@ -80,7 +80,7 @@ if meson.is_cross_build()
     command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   sources += [zc_server_header, zc_protocol_code]
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
-    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/direct_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c', 'src/backend/ps5/guest_lane.c',
+    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/direct_scanout.c', 'src/backend/ps5/shown_pointer.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c', 'src/backend/ps5/guest_lane.c',
     'src/backend/ps5/sysevent.c', 'src/backend/ps5/video_recover.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c', 'src/backend/ps5/display_thread.c', 'src/backend/ps5/import_service.c', 'src/backend/ps5/dmabuf_ready.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
@@ -352,6 +352,9 @@ if not meson.is_cross_build()
   direct_scanout_test = executable('direct-scanout-test', ['tests/direct-scanout-host.c', 'src/backend/ps5/direct_scanout.c'],
     include_directories: include_directories('src/backend/ps5'))
   test('ps5-direct-scanout', direct_scanout_test, timeout: 30)
+  shown_pointer_test = executable('shown-pointer-test', ['tests/shown-pointer.c', 'src/backend/ps5/shown_pointer.c'],
+    include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
+  test('ps5-shown-pointer', shown_pointer_test, timeout: 30)
   import_service_test = executable('import-service-test', ['tests/import-service-host.c', 'src/backend/ps5/import_service.c', 'src/thread_hb.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
   test('ps5-import-service', import_service_test, timeout: 30)

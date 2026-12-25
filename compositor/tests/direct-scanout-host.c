@@ -7,10 +7,10 @@
 
 #include "direct_scanout.h"
 
-static struct { void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next; const void *on_screen; } vo;
+static struct { uint32_t width[PS5_VO_SETS]; void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next; const void *on_screen; } vo;
 
-static int fake_register(void *ctx, unsigned set, unsigned first, void *const *data, unsigned n, enum ps5_vo_format format) {
-	(void)ctx; (void)format;
+static int fake_register(void *ctx, unsigned set, unsigned first, void *const *data, unsigned n, const struct ps5_scanout_image *like) {
+	(void)ctx;
 	if (vo.fail_next) { vo.fail_next--; return -1; }
 	assert(set >= 1 && set < PS5_VO_SETS && !vo.set[set]);
 	if (n < 2) return (int)0x80290001;      /* libSceVideoOut: INVALID_VALUE */
@@ -21,6 +21,7 @@ static int fake_register(void *ctx, unsigned set, unsigned first, void *const *d
 		vo.set_of[first + i] = (int)set;
 	}
 	vo.set[set] = true;
+	vo.width[set] = like->width;
 	vo.registers++;
 	return 0;
 }
@@ -39,8 +40,10 @@ static int fake_unregister(void *ctx, unsigned set) {
 
 static struct ps5_direct direct;
 static char memory[PS5_VO_GUESTS + 2];
+static bool two_sizes;
 static struct ps5_scanout_image image_of(unsigned i) {
-	return (struct ps5_scanout_image){ .data = &memory[i], .bytes = 10u << 20, .width = 1920, .height = 1080, .format = PS5_VO_RGBA8 };
+	const bool small = two_sizes && i & 1;
+	return (struct ps5_scanout_image){ .data = &memory[i], .bytes = 32u << 20, .width = small ? 1920 : 3840, .height = small ? 1080 : 2160, .format = PS5_VO_RGBA8 };
 }
 static void reset(void) {
 	memset(&vo, 0, sizeof(vo));
@@ -64,26 +67,38 @@ static int show(unsigned i, uint32_t in_use) {
 static void flip(int e, unsigned i) {
 	assert(ps5_direct_slot(&direct, e) >= 0);
 	assert(vo.slot[ps5_direct_slot(&direct, e)] == &memory[i]);
+	assert(vo.width[vo.set_of[ps5_direct_slot(&direct, e)]] == image_of(i).width);      /* a set has one size */
 	vo.on_screen = &memory[i];
 	ps5_direct_touch(&direct, e);
 }
 
+static enum ps5_scanout_path qualify(struct ps5_scanout_image image, uint32_t w, uint32_t h) { return ps5_scanout_qualify(&image, w, h); }
 static void test_qualify(void) {
-	struct ps5_scanout_image image = { .data = (void *)(uintptr_t)(4 * PS5_VO_ALIGNMENT), .bytes = 32u << 20, .width = 3840, .height = 2160 };
-	const size_t buffer = 32u << 20;
-	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_DIRECT);
+	const struct ps5_scanout_image whole = { .data = (void *)(uintptr_t)(4u << 20), .bytes = 33423360, .width = 3840, .height = 2160 };
+	struct ps5_scanout_image image = whole;
+	assert(ps5_vo_image_bytes(3840, 2160) == 33423360 && ps5_vo_image_bytes(1920, 1080) == 135 * 65536);
+	assert(qualify(whole, 3840, 2160) == PS5_PATH_DIRECT);
 	image.linear = true;
-	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_LINEAR);
-	image.linear = false;
-	assert(ps5_scanout_qualify(&image, 1920, 1080, buffer) == PS5_PATH_SIZE);
-	image.data = (void *)(uintptr_t)(4 * PS5_VO_ALIGNMENT + 0x10000);        /* 64 KiB aligned only */
-	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_ALIGNMENT);
-	image.data = (void *)(uintptr_t)PS5_VO_ALIGNMENT;
-	image.scattered = true;
-	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_EXTENT);
-	image.scattered = false;
-	image.bytes = 33423360;                                                  /* the image alone, not a whole scanout */
-	assert(ps5_scanout_qualify(&image, 3840, 2160, buffer) == PS5_PATH_EXTENT);
+	assert(qualify(image, 3840, 2160) == PS5_PATH_LINEAR);
+	image = whole; image.data = (void *)(uintptr_t)((4u << 20) + 0x10000);          /* one of VideoOut's tiles is enough */
+	assert(qualify(image, 3840, 2160) == PS5_PATH_DIRECT);
+	image.data = (void *)(uintptr_t)((4u << 20) + 0x4000);
+	assert(qualify(image, 3840, 2160) == PS5_PATH_ALIGNMENT);
+	image = whole; image.scattered = true;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_EXTENT);
+	image = whole; image.bytes -= 0x4000;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_EXTENT);
+	/* a smaller guest mode: shown by the display's own scaler where VideoOut has such buffers and they have the display's shape */
+	image = whole; image.width = 1920; image.height = 1080;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_DIRECT && qualify(image, 1920, 1080) == PS5_PATH_DIRECT);
+	image.width = 2560; image.height = 1440;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_DIRECT && qualify(image, 1920, 1080) == PS5_PATH_SIZE);
+	image.width = 1280; image.height = 720;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE && qualify(image, 1280, 720) == PS5_PATH_DIRECT);
+	image.width = 1600; image.height = 900;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE);
+	image.width = 1920; image.height = 1200;
+	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE);
 	assert(ps5_vo_pixel_format(PS5_VO_RGBA8) == 0x8000000022000000ULL);
 	assert(ps5_vo_pixel_format(PS5_VO_BGRA8) == 0x8000000000000000ULL);
 }
@@ -142,6 +157,55 @@ static void test_slots(void) {
 	}
 }
 
+/* The desktop at the display's size and a game at another one: never in one set, and every image is still shown. */
+static void test_two_sizes(void) {
+	reset();
+	two_sizes = true;
+	uint32_t shown = 0;
+	for (unsigned round = 0; round < 4; round++)
+		for (unsigned i = 0; i < 6; i++) {
+			const int e = show(i, shown);
+			if (ps5_direct_state(&direct, e) != PS5_GUEST_REGISTERED) continue;
+			flip(e, i);
+			shown = 1u << e;
+		}
+	for (unsigned i = 1; i < 12; i += 2) {                  /* the game alone: settled, nothing registered again */
+		const int e = show(i % 6, shown);
+		if (ps5_direct_state(&direct, e) != PS5_GUEST_REGISTERED) continue;
+		flip(e, i % 6);
+		shown = 1u << e;
+	}
+	const unsigned registers = vo.registers;
+	for (unsigned i = 1; i < 12; i += 2) {
+		const int e = show(i % 6, shown);
+		assert(ps5_direct_state(&direct, e) == PS5_GUEST_REGISTERED);
+		flip(e, i % 6);
+		shown = 1u << e;
+	}
+	assert(vo.registers == registers);
+	two_sizes = false;
+}
+
+/* One entry stays free for the next new image; what is on screen or on its way is never given up for it. */
+static void test_spare_slot(void) {
+	reset();
+	for (unsigned i = 0; i + 1 < PS5_VO_GUESTS; i++) {
+		(void)show(i, 0);
+		assert(ps5_direct_oldest(&direct, NULL, NULL, NULL) < 0);
+	}
+	(void)show(PS5_VO_GUESTS - 1, 0);
+	const int oldest = ps5_direct_oldest(&direct, &memory[0], &memory[1], &memory[PS5_VO_GUESTS - 1]);
+	assert(oldest >= 0 && oldest == ps5_direct_find(&direct, &memory[2]));
+	direct.guest[oldest].forgetting = true;
+	assert(ps5_direct_oldest(&direct, NULL, NULL, NULL) < 0);          /* one is on its way */
+	ps5_direct_remove(&direct, oldest);
+	(void)ps5_direct_collect(&direct, 0);
+	assert(ps5_direct_state(&direct, oldest) == PS5_GUEST_RELEASED);
+	ps5_direct_free(&direct, oldest);
+	const struct ps5_scanout_image image = image_of(PS5_VO_GUESTS);
+	assert(ps5_direct_claim(&direct, &memory[PS5_VO_GUESTS], &image) == oldest);
+}
+
 static void test_register_failure(void) {
 	reset();
 	vo.fail_next = 1;
@@ -191,6 +255,8 @@ static void test_path_log(void) {
 int main(void) {
 	test_qualify();
 	test_slots();
+	test_two_sizes();
+	test_spare_slot();
 	test_register_failure();
 	test_done();
 	test_path_log();

@@ -1,0 +1,297 @@
+wlroots: the backend draws the pointer into the picture on screen; the sRGB output does not stop direct scanout
+
+A software cursor made every frame a composite. A backend with set_cursor_pixels gets the cursor's pixels (kept beside
+the texture of a cursor-sized ARGB8888 image) and draws them itself: moving the cursor then asks for no frame, and a
+visible cursor does not rule direct scanout out. composite_begin tells it that the renderer is about to read the buffers
+that are on screen.
+
+The compositor passes an sRGB output transform to have one render pass instead of two. The scene took any transform as a
+reason to composite, though an sRGB buffer shown as is already has the pixels the composite would give it.
+
+--- a/include/wlr/interfaces/wlr_output.h
++++ b/include/wlr/interfaces/wlr_output.h
+@@ -29,6 +29,17 @@ struct wlr_output_cursor_size {
+ 	int width, height;
+ };
+ 
++/**
++ * ps5wl: the image of a cursor the backend draws itself.
++ */
++struct wlr_output_cursor_pixels {
++	const uint32_t *argb; // DRM_FORMAT_ARGB8888, premultiplied, width per row
++	uint32_t width, height;
++	struct wlr_fbox src_box; // the part that is shown ...
++	int dst_width, dst_height; // ... this large, in output pixels
++	int hotspot_x, hotspot_y; // in output pixels
++};
++
+ /**
+  * A backend implementation of struct wlr_output.
+  *
+@@ -53,6 +64,19 @@ struct wlr_output_impl {
+ 	 * The position is relative to the cursor hotspot, see set_cursor.
+ 	 */
+ 	bool (*move_cursor)(struct wlr_output *output, int x, int y);
++	/**
++	 * ps5wl: the backend draws the cursor into the picture on screen itself.
++	 * Used instead of set_cursor; NULL hides the cursor. Neither this nor
++	 * move_cursor then asks for a frame. The pixels are only valid during the
++	 * call.
++	 */
++	bool (*set_cursor_pixels)(struct wlr_output *output,
++		const struct wlr_output_cursor_pixels *cursor);
++	/**
++	 * ps5wl: a frame is about to be composited (not scanned out directly): from
++	 * here on the renderer may read the buffers on screen.
++	 */
++	void (*composite_begin)(struct wlr_output *output);
+ 	/**
+ 	 * Cleanup backend-specific resources tied to the output.
+ 	 */
+--- a/include/wlr/render/wlr_texture.h
++++ b/include/wlr/render/wlr_texture.h
+@@ -24,6 +24,10 @@ struct wlr_texture {
+ 	uint32_t width, height;
+ 
+ 	struct wlr_renderer *renderer;
++
++	/* ps5wl: a copy of a cursor-sized DRM_FORMAT_ARGB8888 image's pixels, width
++	 * per row, for a backend that draws the cursor itself; NULL otherwise. */
++	uint32_t *pixels;
+ };
+ 
+ struct wlr_texture_read_pixels_options {
+--- a/render/wlr_texture.c
++++ b/render/wlr_texture.c
+@@ -20,7 +20,43 @@ void wlr_texture_init(struct wlr_texture *texture, struct wlr_renderer *renderer
+ 	};
+ }
+ 
++/* The largest side of an image whose pixels are kept (struct wlr_texture.pixels). */
++#define TEXTURE_KEEP_PIXELS_MAX 128
++
++static void texture_keep_pixels(struct wlr_texture *texture, struct wlr_buffer *buffer) {
++	if (texture->width > TEXTURE_KEEP_PIXELS_MAX || texture->height > TEXTURE_KEEP_PIXELS_MAX) {
++		return;
++	}
++
++	void *data;
++	uint32_t format;
++	size_t stride;
++	bool kept = false;
++	if (wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
++			&data, &format, &stride)) {
++		const size_t row = (size_t)texture->width * 4;
++		if (format == DRM_FORMAT_ARGB8888 && texture->pixels == NULL) {
++			texture->pixels = malloc(row * texture->height);
++		}
++		if (format == DRM_FORMAT_ARGB8888 && texture->pixels != NULL) {
++			for (uint32_t y = 0; y < texture->height; y++) {
++				memcpy((char *)texture->pixels + y * row, (const char *)data + y * stride, row);
++			}
++			kept = true;
++		}
++		wlr_buffer_end_data_ptr_access(buffer);
++	}
++	if (!kept) {
++		free(texture->pixels);
++		texture->pixels = NULL;
++	}
++}
++
+ void wlr_texture_destroy(struct wlr_texture *texture) {
++	if (texture) {
++		free(texture->pixels);
++		texture->pixels = NULL;
++	}
+ 	if (texture && texture->impl && texture->impl->destroy) {
+ 		texture->impl->destroy(texture);
+ 	} else {
+@@ -116,7 +152,11 @@ struct wlr_texture *wlr_texture_from_buffer(struct wlr_renderer *renderer,
+ 	if (!renderer->impl->texture_from_buffer) {
+ 		return NULL;
+ 	}
+-	return renderer->impl->texture_from_buffer(renderer, buffer);
++	struct wlr_texture *texture = renderer->impl->texture_from_buffer(renderer, buffer);
++	if (texture != NULL) {
++		texture_keep_pixels(texture, buffer);
++	}
++	return texture;
+ }
+ 
+ bool wlr_texture_update_from_buffer(struct wlr_texture *texture,
+@@ -133,5 +173,9 @@ bool wlr_texture_update_from_buffer(struct wlr_texture *texture,
+ 			extents->y2 > buffer->height) {
+ 		return false;
+ 	}
+-	return texture->impl->update_from_buffer(texture, buffer, damage);
++	if (!texture->impl->update_from_buffer(texture, buffer, damage)) {
++		return false;
++	}
++	texture_keep_pixels(texture, buffer);
++	return true;
+ }
+--- a/types/output/cursor.c
++++ b/types/output/cursor.c
+@@ -16,6 +16,10 @@
+ 
+ static bool output_set_hardware_cursor(struct wlr_output *output,
+ 		struct wlr_buffer *buffer, int hotspot_x, int hotspot_y) {
++	if (output->impl->set_cursor_pixels) {
++		assert(buffer == NULL);
++		return output->impl->set_cursor_pixels(output, NULL);
++	}
+ 	if (!output->impl->set_cursor) {
+ 		return false;
+ 	}
+@@ -41,6 +45,9 @@ static bool output_move_hardware_cursor(struct wlr_output *output, int x, int y)
+ 	if (!output->impl->move_cursor(output, x, y)) {
+ 		return false;
+ 	}
++	if (output->impl->set_cursor_pixels) {
++		return true; // the backend has drawn it
++	}
+ 	wlr_output_update_needs_frame(output);
+ 	return true;
+ }
+@@ -289,9 +296,49 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
+ 	return buffer;
+ }
+ 
++static bool output_cursor_attempt_pixels(struct wlr_output_cursor *cursor) {
++	struct wlr_output *output = cursor->output;
++	struct wlr_texture *texture = cursor->texture;
++
++	if (output->software_cursor_locks > 0) {
++		return false;
++	}
++	if (texture != NULL && (texture->pixels == NULL || cursor->color_transform != NULL ||
++			cursor->transform != WL_OUTPUT_TRANSFORM_NORMAL ||
++			output->transform != WL_OUTPUT_TRANSFORM_NORMAL)) {
++		return false;
++	}
++
++	if (!output_move_hardware_cursor(output, (int)cursor->x, (int)cursor->y)) {
++		return false;
++	}
++	struct wlr_output_cursor_pixels pixels;
++	if (texture != NULL) {
++		pixels = (struct wlr_output_cursor_pixels){
++			.argb = texture->pixels,
++			.width = texture->width,
++			.height = texture->height,
++			.src_box = cursor->src_box,
++			.dst_width = cursor->width,
++			.dst_height = cursor->height,
++			.hotspot_x = cursor->hotspot_x,
++			.hotspot_y = cursor->hotspot_y,
++		};
++	}
++	if (!output->impl->set_cursor_pixels(output, texture != NULL ? &pixels : NULL)) {
++		return false;
++	}
++	output->hardware_cursor = cursor;
++	return true;
++}
++
+ static bool output_cursor_attempt_hardware(struct wlr_output_cursor *cursor) {
+ 	struct wlr_output *output = cursor->output;
+ 
++	if (output->impl->set_cursor_pixels) {
++		return output_cursor_attempt_pixels(cursor);
++	}
++
+ 	if (!output->impl->set_cursor || output->software_cursor_locks > 0) {
+ 		return false;
+ 	}
+--- a/types/output/output.c
++++ b/types/output/output.c
+@@ -343,8 +343,8 @@ void wlr_output_init(struct wlr_output *output, struct wlr_backend *backend,
+ 		const struct wlr_output_impl *impl, struct wl_event_loop *event_loop,
+ 		const struct wlr_output_state *state) {
+ 	assert(impl->commit);
+-	if (impl->set_cursor || impl->move_cursor) {
+-		assert(impl->set_cursor && impl->move_cursor);
++	if (impl->set_cursor || impl->set_cursor_pixels || impl->move_cursor) {
++		assert((impl->set_cursor || impl->set_cursor_pixels) && impl->move_cursor);
+ 	}
+ 
+ 	*output = (struct wlr_output){
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -2,6 +2,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
++#include <wlr/interfaces/wlr_output.h>
+ #include <wlr/render/swapchain.h>
+ #include <wlr/render/drm_syncobj.h>
+ #include <wlr/render/wlr_renderer.h>
+@@ -2045,6 +2046,22 @@ static bool color_management_is_scanout_allowed(const struct wlr_output_image_de
+ 			buffer->primaries == WLR_COLOR_NAMED_PRIMARIES_SRGB;
+ }
+ 
++// ps5wl: the output is asked for in sRGB. Buffers without a color description, or
++// described as SDR sRGB, are composited to an sRGB output unchanged: shown as is,
++// they look the same.
++static bool color_transform_is_srgb(const struct wlr_color_transform *transform) {
++	return transform->type == COLOR_TRANSFORM_INVERSE_EOTF &&
++		wlr_color_transform_inverse_eotf_from_base((struct wlr_color_transform *)transform)->tf ==
++			WLR_COLOR_TRANSFER_FUNCTION_SRGB;
++}
++
++static bool color_buffer_is_srgb(const struct wlr_scene_buffer *buffer) {
++	return (buffer->transfer_function == 0 ||
++			buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_SRGB ||
++			buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22) &&
++		(buffer->primaries == 0 || buffer->primaries == WLR_COLOR_NAMED_PRIMARIES_SRGB);
++}
++
+ enum scene_direct_scanout_result {
+ 	// This scene node is not a candidate for scanout
+ 	SCANOUT_INELIGIBLE,
+@@ -2060,7 +2077,7 @@ enum scene_direct_scanout_result {
+ 
+ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 		struct render_list_entry *entry, struct wlr_output_state *state,
+-		const struct render_data *data) {
++		const struct render_data *data, bool srgb_output) {
+ 	struct wlr_scene_output *scene_output = data->output;
+ 	struct wlr_scene_node *node = entry->node;
+ 
+@@ -2102,7 +2119,8 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
+ 	}
+ 
+ 	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
+-	if (!color_management_is_scanout_allowed(img_desc, buffer)) {
++	if (srgb_output ? img_desc != NULL || !color_buffer_is_srgb(buffer) :
++			!color_management_is_scanout_allowed(img_desc, buffer)) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
+@@ -2443,9 +2461,12 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 	// - There are no color transforms that need to be applied
+ 	// - Damage highlight debugging is not enabled
+ 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
+-	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
++	bool srgb_output = options->color_transform != NULL &&
++		color_transform_is_srgb(options->color_transform);
++	if ((options->color_transform == NULL || srgb_output) && !render_gamma_lut && list_len == 1
+ 			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+-		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
++		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data,
++			srgb_output);
+ 	}
+ 
+ 	if (scanout_result == SCANOUT_INELIGIBLE) {
+@@ -2478,6 +2499,10 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		return true;
+ 	}
+ 
++	if (output->impl->composite_begin) {
++		output->impl->composite_begin(output);
++	}
++
+ 	struct wlr_swapchain *swapchain = options->swapchain;
+ 	if (!swapchain) {
+ 		if (!wlr_output_configure_primary_swapchain(output, state, &output->swapchain)) {

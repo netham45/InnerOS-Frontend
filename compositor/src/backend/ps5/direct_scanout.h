@@ -21,19 +21,28 @@
 #define PS5_VO_GUESTS (PS5_VO_SLOTS - PS5_VO_FIRST_SLOT)
 /* The fewest buffers VideoOut takes in one set from a PS5 process: libSceVideoOut 10.60 answers RegisterBuffers2 with INVALID_VALUE (0x80290001) for fewer. */
 #define PS5_VO_SET_MIN 2u
-/* Address alignment of a registered buffer: what the compositor's own scanouts have. */
-#define PS5_VO_ALIGNMENT (2u * 1024 * 1024)
+/* Address alignment of a registered buffer: one of VideoOut's tiles (libSceVideoOut 10.60 answers INVALID_ADDRESS, 0x80290015, for less). */
+#define PS5_VO_ALIGNMENT (64u * 1024)
 
-/* Why the frame on screen was, or was not, the guest's own image. */
+/* Why the frame on screen was, or was not, the guest's own image.  What a fullscreen game meets is DIRECT, after REGISTERING once per image; the others are:
+ *   CURSOR           a pointer whose pixels the backend does not get (shown_pointer.h draws every other one into the shown image): not the guest's, which is 64x64 ARGB in wl_shm
+ *   OVERLAY          the compositor's own prompt is open over the guest, or the guest's mode is not the display's shape
+ *   NOT_IMAGE        the core presents GPU images only
+ *   LINEAR           the guest's text console and boot picture (dumb buffers), and a window image a program writes with the CPU; gpud makes the others in this layout
+ *   SIZE             a guest mode VideoOut has no buffers of (720p, 1600x900): the desktop's own choice of resolution
+ *   ALIGNMENT/EXTENT an image that did not get one piece of memory: the guest kernel gives screen images one
+ *   REGISTER_FAILED  VideoOut's own refusal of an image that meets its rules
+ *   NO_SLOT          more live fullscreen images than VideoOut has slots, all shown in turn: a spare slot is kept free
+ *   UNPROVEN         a render of ours did not complete in 2 s (a hung GPU) */
 enum ps5_scanout_path {
 	PS5_PATH_DIRECT,
-	PS5_PATH_CURSOR,          /* composited: a software cursor is visible */
+	PS5_PATH_CURSOR,          /* composited: a cursor wlroots draws itself is visible */
 	PS5_PATH_OVERLAY,         /* composited: something else is on screen (prompt, window) or the image does not fill it */
 	PS5_PATH_NOT_IMAGE,       /* composited: the guest's frame is wl_shm, not a GPU image */
 	PS5_PATH_LINEAR,          /* composited: linear image (dumb or Venus blob); VideoOut's buffers are tiled */
-	PS5_PATH_SIZE,            /* composited: not the display mode's size */
+	PS5_PATH_SIZE,            /* composited: not a size VideoOut shows over the whole screen */
 	PS5_PATH_ALIGNMENT,       /* composited: address not aligned for VideoOut */
-	PS5_PATH_EXTENT,          /* composited: not one physical extent, or smaller than a VideoOut buffer of this mode */
+	PS5_PATH_EXTENT,          /* composited: not one physical extent, or smaller than a VideoOut buffer of its size */
 	PS5_PATH_REGISTERING,     /* composited: first sight, its VideoOut registration is in progress */
 	PS5_PATH_REGISTER_FAILED, /* composited: VideoOut refused to register it */
 	PS5_PATH_NO_SLOT,         /* composited: every VideoOut slot holds another live image */
@@ -56,8 +65,12 @@ struct ps5_scanout_image {
 	bool linear;
 	bool scattered;          /* guest pages that are not one physical extent */
 };
-/* PS5_PATH_DIRECT when VideoOut can display the image in a mode of this size whose buffers are buffer_bytes. */
-enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height, size_t buffer_bytes);
+/* The memory VideoOut reads for a buffer of this size: whole tiles of 128x128 pixels. */
+static inline size_t ps5_vo_image_bytes(uint32_t width, uint32_t height) {
+	return (size_t)((width + 127) / 128) * ((height + 127) / 128) * 65536;
+}
+/* PS5_PATH_DIRECT when VideoOut can display the image over the whole screen in a mode of this size. */
+enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height);
 
 /* ---- the guest images' VideoOut registrations ------------------------------------------------------------------------------------------- */
 enum ps5_guest_state {
@@ -71,7 +84,7 @@ enum ps5_guest_state {
 struct ps5_direct_ops {
 	void *ctx;
 	/* The SDK calls, display thread.  Return 0 on success. */
-	int (*register_set)(void *ctx, unsigned set, unsigned first_slot, void *const *data, unsigned n, enum ps5_vo_format format);
+	int (*register_set)(void *ctx, unsigned set, unsigned first_slot, void *const *data, unsigned n, const struct ps5_scanout_image *like);
 	int (*unregister_set)(void *ctx, unsigned set);
 };
 struct ps5_direct_guest {
@@ -91,7 +104,7 @@ struct ps5_direct_guest {
 struct ps5_direct {
 	struct ps5_direct_ops ops;
 	struct ps5_direct_guest guest[PS5_VO_GUESTS];
-	struct { unsigned n, first; enum ps5_vo_format format; } set[PS5_VO_SETS];
+	struct { unsigned n, first; } set[PS5_VO_SETS];
 	uint64_t tick_w, tick_d;
 };
 void ps5_direct_init(struct ps5_direct *d, const struct ps5_direct_ops *ops);
@@ -99,7 +112,8 @@ void ps5_direct_init(struct ps5_direct *d, const struct ps5_direct_ops *ops);
 /* W */
 int ps5_direct_find(struct ps5_direct *d, const void *key);                                     /* -1: none */
 int ps5_direct_claim(struct ps5_direct *d, void *key, const struct ps5_scanout_image *image);   /* a free entry, state WANTED; -1: none */
-int ps5_direct_oldest(const struct ps5_direct *d, const void *keep_a, const void *keep_b);      /* the entry to give up when none is free; -1: none */
+/* The entry to give up so that the next new image finds a free one; -1: one is free, or on its way, or nothing can go. */
+int ps5_direct_oldest(struct ps5_direct *d, const void *keep_a, const void *keep_b, const void *keep_c);
 bool ps5_direct_want(struct ps5_direct *d, int i);                                              /* UNSET -> WANTED: the caller posts the add */
 enum ps5_guest_state ps5_direct_state(struct ps5_direct *d, int i);
 void ps5_direct_free(struct ps5_direct *d, int i);                                              /* a RELEASED entry */

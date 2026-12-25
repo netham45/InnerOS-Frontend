@@ -27,6 +27,7 @@
 #include "import_service.h"
 #include "guest_clock.h"
 #include "direct_scanout.h"
+#include "video_mode.h"
 
 /* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
  * Never trust it to name physical memory until gpud acquires a live ticket. */
@@ -358,9 +359,9 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
         const uint64_t physical = words64(desc + DESC_PHYS);
         const uint32_t alignment = desc[DESC_ALIGNMENT];
         PCOMP_START(pf_map);
-        /* VideoOut is given this address itself (direct scanout): map it as its own buffers are, where the memory allows it. */
-        rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0, (intptr_t)physical,
-            physical % PS5_VO_ALIGNMENT == 0 && alignment < PS5_VO_ALIGNMENT ? PS5_VO_ALIGNMENT : alignment);
+        /* VideoOut is given this address itself (direct scanout): map it as our own buffers are, or at least as VideoOut needs it, where the memory allows it. */
+        const uint32_t wanted = physical % PS5_SCANOUT_ALIGNMENT == 0 ? PS5_SCANOUT_ALIGNMENT : physical % PS5_VO_ALIGNMENT == 0 ? PS5_VO_ALIGNMENT : 0;
+        rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0, (intptr_t)physical, wanted > alignment ? wanted : alignment);
         PCOMP_END(COMP_ZC_MAP, pf_map, handle, extent, (uint32_t)(rc ? rc : !mapped ? ENOMEM : 0));
         if (rc || !mapped) {
             *error = rc ? EIO : ENOMEM;

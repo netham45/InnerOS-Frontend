@@ -20,6 +20,7 @@
 #include "display_pipe.h"
 #include "display_thread.h"
 #include "direct_scanout.h"
+#include "shown_pointer.h"
 #include "render_wait.h"
 #include "sysevent.h"
 #include "video_recover.h"
@@ -100,7 +101,11 @@ struct ps5_backend {
  struct ps5_done_gate done_gate;
  unsigned render_index;          /* display thread: the last buffer of ours it flipped */
  bool render_unproven;           /* a render wait failed and none has completed since */
- bool snapshot_bgra;             /* display thread writes, capture thread reads: the captured guest image's byte order */
+ bool snapshot_bgra;             /* display thread writes, capture thread reads: the captured picture's byte order and size */
+ int snapshot_width, snapshot_height;
+ /* The pointer, drawn into the picture on screen (shown_pointer.h). wlroots' thread moves it, the display thread draws it. */
+ struct ps5_pointer pointer;
+ atomic_bool pointer_posted;     /* a redraw is on its way to the display thread */
  struct kevent *queue;
  /* VideoOut recovery (video_recover.h), display thread. While the handle is down no flip is submitted: commits keep theirs queued,
   * and recovery resubmits it. */
@@ -284,23 +289,21 @@ static void guest_reap(struct ps5_backend *b) {
 /* Whether the display can show this guest image itself in this commit; asks for its VideoOut registration on first sight. */
 static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct wlr_output_state *s,
  const struct ps5_scanout_image *image) {
- const enum ps5_scanout_path path = ps5_scanout_qualify(image, b->mode.width, b->mode.height, b->mode.buffer_bytes);
+ const enum ps5_scanout_path path = ps5_scanout_qualify(image, b->mode.width, b->mode.height);
  if (path != PS5_PATH_DIRECT) return path;
  /* The whole image over the whole screen, or it is composited. */
  const struct wlr_box *dst = &s->buffer_dst_box;
  const struct wlr_fbox *src = &s->buffer_src_box;
  if ((!wlr_box_empty(dst) && (dst->x || dst->y || dst->width != b->mode.width || dst->height != b->mode.height)) ||
-     (!wlr_fbox_empty(src) && (src->x != 0 || src->y != 0 || src->width != b->mode.width || src->height != b->mode.height)))
+     (!wlr_fbox_empty(src) && (src->x != 0 || src->y != 0 || src->width != image->width || src->height != image->height)))
   return PS5_PATH_OVERLAY;
  if (b->render_unproven) return PS5_PATH_UNPROVEN;
  int i = ps5_direct_find(&b->direct, s->buffer);
  if (i < 0) {
   i = ps5_direct_claim(&b->direct, s->buffer, image);
-  if (i < 0) {
-   const int oldest = ps5_direct_oldest(&b->direct, b->current_buffer, b->pending_buffer);
-   if (oldest >= 0) guest_forget(b, oldest);
-   return PS5_PATH_NO_SLOT;
-  }
+  const int oldest = ps5_direct_oldest(&b->direct, b->current_buffer, b->pending_buffer, s->buffer);
+  if (oldest >= 0) guest_forget(b, oldest);
+  if (i < 0) return PS5_PATH_NO_SLOT;
   wlr_buffer_lock(s->buffer);
   if (!ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i])) {
    ps5_direct_free(&b->direct, i);
@@ -395,19 +398,29 @@ static struct ps5_flip_pacing __attribute__((unused)) d_pacing(const struct ps5_
  struct ps5_flip_pacing p = { .period_ns = ps5_display_period_ns(b->disp), .last_flip_ns = ps5_display_last_flip_ns(b->disp) };
  return p;
 }
+/* What VideoOut scans out for this flip index, for the pointer. */
+static struct ps5_pointer_picture d_picture(const struct ps5_backend *b, unsigned index) {
+ if (index < BUFFER_COUNT)
+  return (struct ps5_pointer_picture){ .id = index, .pixels = b->buffers[index].data,
+   .width = (uint32_t)b->mode.width, .height = (uint32_t)b->mode.height };
+ const struct ps5_scanout_image *image = &b->direct.guest[index - BUFFER_COUNT].image;
+ return (struct ps5_pointer_picture){ .id = index, .pixels = image->data, .width = image->width, .height = image->height,
+  .bgra = image->format == PS5_VO_BGRA8, .sampled = true };
+}
 /* ps5_display_ops.submit: display thread. */
 static int d_submit(void *ctx, unsigned index, uint64_t flip_id, uint32_t commit_seq, bool idle) {
  struct ps5_backend *b = ctx;
- (void)idle;
  if (atomic_load_explicit(&b->stopping, memory_order_acquire)) return -1;   /* teardown closed the handle: no recovery */
  unsigned slot = index;
  if (index < BUFFER_COUNT) {
   b->render_index = index;
  } else {
   const int guest = ps5_direct_slot(&b->direct, (int)index - BUFFER_COUNT);
-  if (guest < 0) ps5log("direct scanout image lost its registration: showing buffer %u instead", b->render_index);
+  if (guest < 0) { ps5log("direct scanout image lost its registration: showing buffer %u instead", b->render_index); index = b->render_index; }
   slot = guest < 0 ? b->render_index : (unsigned)guest;
  }
+ const struct ps5_pointer_picture picture = d_picture(b, index);
+ if (ps5_pointer_show(&b->pointer, &picture, !idle)) b->flight_baseline = false;
  return fl_submit(b, slot, flip_id, commit_seq);
 }
 /* fe: flip n/fail/us_max = SubmitFlip calls, failures, slowest call; pend/age_ms = a submitted flip whose VideoOut event has not arrived, and its age;
@@ -643,8 +656,45 @@ static void output_destroy(struct wlr_output *output) {
  PS5_SAFETY_MARK_CALLBACK("videoout_output_destroy");
  wlr_backend_destroy(&from_output(output)->base);
 }
+/* ---- the pointer: wlroots' thread says where it is and what it looks like, the display thread draws it ----------------------------------- */
+static void input_shown(struct ps5_backend *b, uint64_t when_ns) {
+ const uint64_t input_ms_plus1 = atomic_exchange_explicit(&input_first_ms_plus1, 0, memory_order_relaxed);
+ if (!input_ms_plus1) return;
+ const uint32_t input_age_ms = (uint32_t)(when_ns / 1000000) - (uint32_t)(input_ms_plus1 - 1);
+ if (input_age_ms < 60000) ps5wl_profile_add(&b->profile_input, (uint64_t)input_age_ms * 1000000);
+}
+static void d_pointer(void *arg) {
+ struct ps5_backend *b = arg;
+ atomic_store(&b->pointer_posted, false);
+ if (!ps5_pointer_redraw(&b->pointer)) return;
+ b->flight_baseline = false;        /* the picture on screen is not the one the flight recorder saw */
+ input_shown(b, mono_ns());
+}
+static void pointer_changed(struct ps5_backend *b) {
+ if (!b->disp) return;             /* wlroots takes its cursor away while the output is destroyed */
+ if (!atomic_exchange(&b->pointer_posted, true) && !ps5_display_run(b->disp, d_pointer, b)) atomic_store(&b->pointer_posted, false);
+}
+static bool output_move_cursor(struct wlr_output *output, int x, int y) {
+ struct ps5_backend *b = from_output(output);
+ ps5_pointer_move(&b->pointer, x, y);
+ pointer_changed(b);
+ return true;
+}
+static bool output_set_cursor_pixels(struct wlr_output *output, const struct wlr_output_cursor_pixels *cursor) {
+ struct ps5_backend *b = from_output(output);
+ struct ps5_pointer_image image;
+ if (cursor) image = (struct ps5_pointer_image){ .src = cursor->argb, .src_width = cursor->width, .src_height = cursor->height,
+  .sx = cursor->src_box.x, .sy = cursor->src_box.y, .sw = cursor->src_box.width, .sh = cursor->src_box.height,
+  .width = cursor->dst_width, .height = cursor->dst_height, .hot_x = cursor->hotspot_x, .hot_y = cursor->hotspot_y };
+ if (!ps5_pointer_set(&b->pointer, cursor ? &image : NULL)) return false;
+ pointer_changed(b);
+ return true;
+}
+/* The composite may sample the guest image that is on screen. */
+static void output_composite_begin(struct wlr_output *output) { ps5_pointer_lift(&from_output(output)->pointer); }
 static const struct wlr_output_impl output_impl = {
  .test = output_test, .commit = output_commit, .destroy = output_destroy,
+ .set_cursor_pixels = output_set_cursor_pixels, .move_cursor = output_move_cursor, .composite_begin = output_composite_begin,
 };
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
@@ -756,15 +806,15 @@ static int recover_register_buffers(void *ctx, int video) {
  return rc;
 }
 /* ---- direct scanout: the display thread's side (every VideoOut registration call) -------------------------------------------------------- */
-static int d_register_set(void *ctx, unsigned set, unsigned first_slot, void *const *data, unsigned n, enum ps5_vo_format format) {
+static int d_register_set(void *ctx, unsigned set, unsigned first_slot, void *const *data, unsigned n, const struct ps5_scanout_image *like) {
  struct ps5_backend *b = ctx;
  struct ps5_video_buffer buffers[PS5_VO_GUESTS] = {0};
  for (unsigned i = 0; i < n; i++) buffers[i].data = data[i];
  struct ps5_video_attr attr = {0};
- sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(format), 0, b->mode.width, b->mode.height, 0, 0, 0);
+ sceVideoOutSetBufferAttribute2(&attr, ps5_vo_pixel_format(like->format), 0, like->width, like->height, 0, 0, 0);
  const int rc = sceVideoOutRegisterBuffers2(b->video, (int)set, (int)first_slot, buffers, (int)n, &attr, 0, NULL);
- ps5log("VideoOut guest RegisterBuffers2 rc=%#x set=%u slot=%u n=%u format=%#llx address=%p", rc, set, first_slot, n,
-  (unsigned long long)ps5_vo_pixel_format(format), data[0]);
+ ps5log("VideoOut guest RegisterBuffers2 rc=%#x set=%u slot=%u n=%u %ux%u format=%#llx address=%p", rc, set, first_slot, n,
+  like->width, like->height, (unsigned long long)ps5_vo_pixel_format(like->format), data[0]);
  return rc;
 }
 static int d_unregister_set(void *ctx, unsigned set) {
@@ -1017,6 +1067,7 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
  (void)idle;
  b->flips = flips;
  const unsigned displayed = index;
+ ps5_pointer_shown(&b->pointer, index);              /* before W hands the previous picture back to its owner */
  if (displayed >= BUFFER_COUNT) {
   /* A guest image is on screen: its pixels are the guest's to change, and the recorder's three-frame history starts again after it. */
   memset(b->flight_samples, 0, sizeof(b->flight_samples));
@@ -1061,12 +1112,7 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
   }
   b->profile_prev_scene_ns = when_ns;
   b->late_prev_present_ns = b->late_present_ns;
-  const uint64_t input_ms_plus1 = atomic_exchange_explicit(&input_first_ms_plus1, 0, memory_order_relaxed);
-  if (input_ms_plus1) {
-   const uint32_t input_age_ms = (uint32_t)(when_ns / 1000000) - (uint32_t)(input_ms_plus1 - 1);
-   if (input_age_ms < 60000)
-    ps5wl_profile_add(&b->profile_input, (uint64_t)input_age_ms * 1000000);
-  }
+  input_shown(b, when_ns);
  }
  profile_report(b, when_ns);
  /* One cheap process-local peak sample per ~second only after the PS5's
@@ -1349,6 +1395,7 @@ static void backend_destroy(struct wlr_backend *base) {
  ps5_render_wait_destroy(b->render_wait);
  if (b->disp_source) wl_event_source_remove(b->disp_source);
  ps5_display_destroy(b->disp);      /* joins the display thread (the handle is closed, the render worker joined) */
+ b->disp = NULL;
  ps5_capture_destroy(b->capture);
  ps5_input_destroy(b->input);
  wlr_buffer_unlock(b->current_buffer);
@@ -1358,6 +1405,7 @@ static void backend_destroy(struct wlr_backend *base) {
   if (ps5_direct_state(&b->direct, i) != PS5_GUEST_FREE) wlr_buffer_unlock(b->direct.guest[i].key);
  wlr_output_finish(&b->output);
  wlr_backend_finish(base);
+ ps5_pointer_finish(&b->pointer);
  if (b->mapping) {
   int rc = sceKernelMunmap(b->mapping, b->memory_size);
   ps5log("direct munmap rc=%#x", rc); if (rc) ps5_process_exit(1);
@@ -1380,17 +1428,23 @@ static const struct wlr_backend_impl backend_impl = { .start = backend_start, .d
 static void scanout_snapshot(void *data, void *dst) {
  struct ps5_backend *b = data;
  const unsigned shown = ps5_display_displayed(b->disp);
- /* A guest image has our buffers' tiling and at least their size (ps5_scanout_qualify). */
+ /* A guest image has our buffers' tiling and is no larger than the mode (ps5_scanout_qualify). */
  const struct ps5_scanout_image *guest = shown >= BUFFER_COUNT ? &b->direct.guest[shown - BUFFER_COUNT].image : NULL;
  b->snapshot_bgra = guest && guest->format == PS5_VO_BGRA8;
+ b->snapshot_width = guest ? (int)guest->width : b->mode.width;
+ b->snapshot_height = guest ? (int)guest->height : b->mode.height;
+ const size_t bytes = guest ? ps5_vo_image_bytes(guest->width, guest->height) : b->mode.buffer_bytes;
  const volatile uint64_t *src = (const volatile uint64_t *)(guest ? guest->data : b->buffers[shown].data);
  uint64_t *out = dst;
- for (size_t i = 0; i < b->mode.buffer_bytes / 8; i++) out[i] = src[i];
+ for (size_t i = 0; i < bytes / 8; i++) out[i] = src[i];
 }
 static uint32_t scanout_snapshot_pixel(const void *snapshot, void *data, unsigned x, unsigned y) {
  struct ps5_backend *b = data;
  const uint32_t *pixels = snapshot;
- const uint32_t pixel = pixels[(y / 128) * (128 * b->mode.width) + (b->xoff[x] ^ b->yoff[y % 128])];
+ x = x * (unsigned)b->snapshot_width / (unsigned)b->mode.width;
+ y = y * (unsigned)b->snapshot_height / (unsigned)b->mode.height;
+ const unsigned pitch = ((unsigned)b->snapshot_width + 127) / 128 * 128;
+ const uint32_t pixel = pixels[(y / 128) * (128 * pitch) + (b->xoff[x] ^ b->yoff[y % 128])];
  return b->snapshot_bgra ? pixel : ps5_videoout_swap_red_blue(pixel);
 }
 struct wlr_backend *ps5_backend_create(struct wl_display *display) {
@@ -1426,6 +1480,8 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  atomic_init(&b->stopping, false);
  ps5_direct_init(&b->direct, &(struct ps5_direct_ops){ .ctx = b, .register_set = d_register_set, .unregister_set = d_unregister_set });
  for (int i = 0; i < (int)PS5_VO_GUESTS; i++) b->guest_ref[i] = (struct ps5_guest_ref){ b, i };
+ ps5_pointer_init(&b->pointer, (uint32_t)mode.width, (uint32_t)mode.height);
+ atomic_init(&b->pointer_posted, false);
  b->display = display; b->loop = wl_display_get_event_loop(display);
  PDISP_INIT(b->loop);
  b->video = video;

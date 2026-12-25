@@ -41,7 +41,7 @@ run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefin
     '-I' + str(ROOT / 'common/ps5log'), '-I' + str(prefix / 'include/wlroots-0.20'),
     '-I' + str(ROOT / 'build/host/sources/wlroots-0.20.2/include'),
     ROOT / 'compositor/tests/direct-scanout-backend-host.c',
-    *(ps5 / name for name in ('backend.c', 'zc_scanout.c', 'direct_scanout.c', 'display_thread.c', 'render_wait.c',
+    *(ps5 / name for name in ('backend.c', 'zc_scanout.c', 'direct_scanout.c', 'shown_pointer.c', 'display_thread.c', 'render_wait.c',
                               'guest_clock.c', 'video_recover.c', 'sysevent.c', 'profile_stats.c')),
     src / 'thread_hb.c', gen / 'ps5-zc-scanout-protocol.c',
     '-o', test, *shlex.split(flags), '-lvulkan', '-lm', '-ldl', '-lpthread', '-Wl,--export-dynamic', '-Wl,--wrap=wlr_vk_renderer_host_wait',
@@ -49,4 +49,7 @@ run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefin
 env.update(PS5WL_NO_EXTERNAL_FD='true', PS5WL_VULKAN_LIBRARY=str(icd),
            VK_ICD_FILENAMES=str(icd_json), LD_LIBRARY_PATH=str(prefix / 'lib'),
            ASAN_OPTIONS='detect_leaks=0:abort_on_error=1', UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
-run(test, timeout=300)
+# the guest at the display's size, then 1080p on a 2160p display
+for height in ('1080', '2160'):
+    env['PS5WL_TEST_DISPLAY_HEIGHT'] = height
+    run(test, timeout=300)

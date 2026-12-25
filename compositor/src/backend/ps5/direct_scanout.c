@@ -21,14 +21,24 @@ const char *ps5_scanout_path_name(enum ps5_scanout_path path) {
 	return (unsigned)path < PS5_PATH_COUNT ? names[path] : "?";
 }
 
-enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height, size_t buffer_bytes) {
+/* The buffer sizes libSceVideoOut 10.60 takes from a PS5 process whatever the display's mode is, each set of buffers its own (its table at 0x26fd0); the display scales them. */
+static bool takes_size(uint32_t width, uint32_t height) {
+	static const uint16_t widths[] = { 3840, 3680, 3520, 3360, 3200, 2880, 2560, 2240, 1920 };
+	for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); i++)
+		if (width == widths[i] && height * 16 == width * 9)
+			return true;
+	return false;
+}
+
+enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height) {
 	if (image->linear)
 		return PS5_PATH_LINEAR;
-	if (image->width != width || image->height != height)
+	if ((image->width != width || image->height != height) &&
+			(!takes_size(image->width, image->height) || width * 9 != height * 16 || image->width > width))
 		return PS5_PATH_SIZE;
 	if ((uintptr_t)image->data % PS5_VO_ALIGNMENT)
 		return PS5_PATH_ALIGNMENT;
-	if (image->scattered || image->bytes < buffer_bytes)
+	if (image->scattered || image->bytes < ps5_vo_image_bytes(image->width, image->height))
 		return PS5_PATH_EXTENT;
 	return PS5_PATH_DIRECT;
 }
@@ -67,11 +77,13 @@ int ps5_direct_claim(struct ps5_direct *d, void *key, const struct ps5_scanout_i
 	return -1;
 }
 
-int ps5_direct_oldest(const struct ps5_direct *d, const void *keep_a, const void *keep_b) {
+int ps5_direct_oldest(struct ps5_direct *d, const void *keep_a, const void *keep_b, const void *keep_c) {
 	int oldest = -1;
 	for (int i = 0; i < (int)PS5_VO_GUESTS; i++) {
 		const struct ps5_direct_guest *g = &d->guest[i];
-		if (g->forgetting || g->key == NULL || g->key == keep_a || g->key == keep_b)
+		if (g->forgetting || atomic_load_explicit(&g->state, memory_order_acquire) == PS5_GUEST_FREE)
+			return -1;
+		if (g->key == keep_a || g->key == keep_b || g->key == keep_c)
 			continue;
 		if (oldest < 0 || g->used_w < d->guest[oldest].used_w)
 			oldest = i;
@@ -128,15 +140,13 @@ static void register_group(struct ps5_direct *d, unsigned set, unsigned first, c
 	const unsigned slots = n < PS5_VO_SET_MIN ? PS5_VO_SET_MIN : n;
 	for (unsigned j = 0; j < slots; j++)
 		data[j] = d->guest[members[j < n ? j : 0]].image.data;
-	const enum ps5_vo_format format = d->guest[members[0]].image.format;
-	if (d->ops.register_set(d->ops.ctx, set, first, data, slots, format) != 0) {
+	if (d->ops.register_set(d->ops.ctx, set, first, data, slots, &d->guest[members[0]].image) != 0) {
 		for (unsigned j = 0; j < n; j++)
 			publish(&d->guest[members[j]], PS5_GUEST_FAILED);
 		return;
 	}
 	d->set[set].n = slots;
 	d->set[set].first = first;
-	d->set[set].format = format;
 	for (unsigned j = 0; j < n; j++) {
 		struct ps5_direct_guest *g = &d->guest[members[j]];
 		g->set = (int)set;
@@ -165,6 +175,11 @@ static bool drop_set(struct ps5_direct *d, unsigned set, int *members, unsigned 
 	return true;
 }
 
+/* One set holds buffers of one size and format. */
+static bool alike(const struct ps5_scanout_image *a, const struct ps5_scanout_image *b) {
+	return a->format == b->format && a->width == b->width && a->height == b->height;
+}
+
 void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use) {
 	struct ps5_direct_guest *g = &d->guest[i];
 	if (g->dead)
@@ -180,13 +195,16 @@ void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use) {
 			register_group(d, k, first, &i, 1);
 			return;
 		}
-	/* No set left: the images of every set not in use join this one in a single set, newest first. */
+	/* No set or no slots left: the images of every set not in use join this one in a single set, newest first. */
 	int members[PS5_VO_GUESTS];
 	unsigned n = 0, released = 0, target = 0;
 	members[n++] = i;
-	for (unsigned k = 1; k < PS5_VO_SETS; k++)
-		if (!set_in_use(d, k, in_use) && drop_set(d, k, members, &n, &released) && target == 0)
+	for (unsigned k = 1; k < PS5_VO_SETS; k++) {
+		if (d->set[k].n != 0 && (set_in_use(d, k, in_use) || !drop_set(d, k, members, &n, &released)))
+			continue;
+		if (target == 0)
 			target = k;
+	}
 	for (unsigned a = 2; a < n; a++) {          /* members[0] is the new image; the rest by last use */
 		const int m = members[a];
 		unsigned b = a;
@@ -194,11 +212,11 @@ void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use) {
 			members[b] = members[b - 1];
 		members[b] = m;
 	}
-	const unsigned room = target != 0 ? free_run(d, &first) : 0;
+	const unsigned run = free_run(d, &first), room = target != 0 && run >= PS5_VO_SET_MIN ? run : 0;
 	unsigned kept = 0;
 	for (unsigned a = 0; a < n; a++) {
 		struct ps5_direct_guest *m = &d->guest[members[a]];
-		if (kept < room && m->image.format == g->image.format)
+		if (kept < room && alike(&m->image, &g->image))
 			members[kept++] = members[a];
 		else
 			publish(m, PS5_GUEST_UNSET);        /* asks again when it is next shown */

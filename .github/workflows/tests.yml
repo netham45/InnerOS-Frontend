@@ -67,6 +67,8 @@ jobs:
           LKL_TREE: ${{ github.workspace }}/build/core-release
           PS5WL_ABI_DIR: ${{ github.workspace }}/build/core-release/include
         run: |
+          compositor/tests/direct-scanout-backend-host.py
+          compositor/tests/zc-scanout-host.py
           compositor/build.sh host
           env/run meson test -C build/host/compositor --print-errorlogs
           compositor/tests/smoke.sh
