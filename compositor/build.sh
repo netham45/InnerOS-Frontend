@@ -160,6 +160,7 @@ else
     args+=(--buildtype=debugoptimized)
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
     export LDFLAGS="-fuse-ld=lld -Wl,-rpath,$PREFIX/lib"
+    PKG_CONFIG_LIBDIR+=:/usr/lib/x86_64-linux-gnu/pkgconfig    # the image's Vulkan loader, as in deps/host/build.py: wlroots' Vulkan renderer names it
 fi
 option_schema=$(sha256sum "$ROOT/compositor/meson.options")
 if [[ -f "$OUT/meson-private/coredata.dat" ]]; then
