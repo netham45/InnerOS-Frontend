@@ -96,13 +96,16 @@ def main():
     env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
     env['GPUD_GUEST_MEM'] = str(guest)
     env.setdefault('PS5WL_GPUD_TEST_VIRGL', '1')
-    server = subprocess.Popen([str(exe), str(tmp / 'vtest'), str(tmp / 'render')], env=env, stderr=subprocess.PIPE, text=True)
+    log = tmp / 'gpud.log'
+    with open(log, 'wb') as f:
+        server = subprocess.Popen([str(exe), str(tmp / 'vtest'), str(tmp / 'render')], env=env, stderr=f)
+    passed = False
     try:
         for _ in range(100):
             if (tmp / 'vtest').exists():
                 break
             if server.poll() is not None:
-                raise RuntimeError('gpud-host exited: ' + server.stderr.read())
+                raise RuntimeError('gpud-host exited')
             time.sleep(0.05)
         anchor = Conn(tmp / 'vtest', 'anchor')
         anchor.send(GET_PARAM, [PARAM_GUEST_GPU])
@@ -327,12 +330,15 @@ def main():
             time.sleep(0.05)
         check('nothing_mapped', (status, lo | hi << 32) == (0, 0), (status, lo | hi << 32))
         sub.s.close()
+        passed = not failures
     finally:
         server.terminate()
         try:
             server.wait(10)
         except subprocess.TimeoutExpired:
             server.kill()
+        if not passed:
+            print(log.read_text(errors='replace')[-20000:], file=sys.stderr)
         for p in tmp.iterdir():
             p.unlink()
         tmp.rmdir()
