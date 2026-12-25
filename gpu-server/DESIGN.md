@@ -852,8 +852,10 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   proof waiting (each connection has one OWNER proof at a time).  A 2D scanout's window (DUMB) and a create that fails answer only once
   the pages are unmapped.  An earlier answer lets the guest hand the pages out again while they are still claimed, and the next create on
   them is refused.  Pages still mapped after 100 ms are usually held by a guest's OpenGL context that no longer needs them (a deleted
-  texture bound to one of its texture units, the finished batches of an idle one): a proof worker then makes every context that is not in
-  use let go (`virgl_released_tick`, Mesa patch 0206), and again less and less often.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
+  texture bound to one of its texture units, what an idle one drew with last and its finished batches): a proof worker then makes every
+  context let go (`virgl_released_tick`, Mesa patches 0206 and 0211), and again less and less often, at least every 2 s.  A guest program
+  can have several contexts on one connection, each is asked; a connection that is in a request does it itself at the end of that request.
+  gpud's own contexts (the pool's helpers, ctx0, the blitter's) are asked when nobody uses them.  None of it waits for the GPU.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).

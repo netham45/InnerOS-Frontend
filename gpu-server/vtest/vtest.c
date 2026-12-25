@@ -578,6 +578,7 @@ struct client {
     /* Connection dispatch and its asynchronous retirement worker are
      * alternate owners of this connection's resource table. */
     pthread_mutex_t virgl_owner_lock;
+    atomic_bool virgl_trim_wanted;     /* its contexts were busy when they were to let go of deleted textures: its owner does it (virgl_owner_leave) */
     int virgl_query_wake[2];
     uint32_t virgl_capset, last_submit_status;
     bool transfer_status_enabled; /* opt-in: a status word before each GET/PUT result */
@@ -949,7 +950,7 @@ static pthread_cond_t virgl_proof_cond = PTHREAD_COND_INITIALIZER;
  * still mapped after the first time (an active context has let go of it by itself long before), then after twice as long, up to the last. */
 #define VIRGL_RELEASED_TICK_MS 50u
 #define VIRGL_TRIM_FIRST_MS 100u
-#define VIRGL_TRIM_MAX_MS 5000u
+#define VIRGL_TRIM_MAX_MS 2000u
 static bool virgl_released_watch;      /* under virgl_proof_lock: virgl_released may have something to look at */
 static pthread_t virgl_proof_workers[VIRGL_PROOF_WORKERS];
 static unsigned virgl_proof_started, virgl_proof_done;
@@ -981,6 +982,7 @@ struct virgl_released_pages {
 };
 static pthread_mutex_t virgl_released_lock = PTHREAD_MUTEX_INITIALIZER;   /* a leaf for this file: only the driver's reap and gpud_guest.c run under it */
 static struct virgl_released_pages *virgl_released;
+static atomic_bool virgl_released_held;       /* some of virgl_released was still mapped at the last look (virgl_released_tick) */
 static void (*_Atomic virgl_gl_trim)(void);   /* Mesa: the current context lets go of deleted textures and finished batches (ps5wl_gl_trim_register) */
 #ifdef PS5WL_GPUD_SCANOUT_REG
 #define PS5WL_SCANOUT_DESC_WORDS 23u
@@ -3339,6 +3341,14 @@ static void virgl_unbind_current(void)
 #endif
     vrend_winsys_make_context_current(NULL);
 }
+/* All GL contexts of the connection let go of what they do not need (virgl_trim_contexts).  The caller holds virgl_owner_lock; none is
+ * current afterwards. */
+static void virgl_trim_owned(struct client *c)
+{
+    void (*trim)(void) = atomic_load(&virgl_gl_trim);
+    atomic_store(&c->virgl_trim_wanted, false);
+    if (trim && c->virgl_ctx && c->virgl_gl) virgl_renderer_trim_gl_handle(c->virgl_gl, trim);
+}
 /* Between virgl_owner_enter and virgl_owner_leave this thread owns the connection: its first guest lock section binds the connection's GL context before taking the lock. */
 static void virgl_owner_enter(struct client *c)
 {
@@ -3350,6 +3360,11 @@ static void virgl_owner_leave(struct client *c)
     if (virgl_prebound_gl) {
         virgl_prebound_gl = NULL;
         virgl_unbind_current();
+    }
+    /* between two requests, where the connection's context is unbound anyway; not when the texture went meanwhile */
+    if (atomic_load_explicit(&c->virgl_trim_wanted, memory_order_relaxed)) {
+        if (atomic_load(&virgl_released_held)) virgl_trim_owned(c);
+        else atomic_store(&c->virgl_trim_wanted, false);
     }
     virgl_owner_req = NULL;
     OWNER_UNLOCK(c);
@@ -7134,8 +7149,9 @@ __attribute__((visibility("default"))) void ps5wl_gl_trim_register(void (*trim)(
     atomic_store(&virgl_gl_trim, trim);
 }
 
-/* Every OpenGL context nobody uses right now lets go of what it does not need (virgl_gl_trim).  A deleted texture stays alive in each
- * context that has it bound to a texture unit, and in the finished batches of one that draws nothing more. */
+/* Every OpenGL context lets go of what it does not need (virgl_gl_trim): all of each guest connection's (a program can have several, one
+ * is used at a time), by its owner at the end of its request when it is in one, and the renderer's own that nobody uses right now.  A deleted texture stays alive in each context that has it bound to a
+ * texture unit, and in the finished batches of one that draws nothing more. */
 static void virgl_trim_contexts(void)
 {
     void (*trim)(void) = atomic_load(&virgl_gl_trim);
@@ -7145,17 +7161,21 @@ static void virgl_trim_contexts(void)
         for (unsigned i = 0; c && i < n; i++) c = c->next;
         if (!c) {
             pthread_mutex_unlock(&clients_lock);
-            return;
+            break;
         }
         /* with a context, the connection's teardown takes virgl_owner_lock before it leaves the list: it waits for us */
-        const bool ours = c->virgl_ctx && c->virgl_gl && !pthread_mutex_trylock(&c->virgl_owner_lock);
+        const bool has = c->virgl_ctx && c->virgl_gl, ours = has && !pthread_mutex_trylock(&c->virgl_owner_lock);
+        if (has && !ours) atomic_store(&c->virgl_trim_wanted, true);
         pthread_mutex_unlock(&clients_lock);
         if (!ours) continue;
-        if (c->virgl_gl && virgl_renderer_bind_gl_handle(c->virgl_gl)) {
-            trim();
-            virgl_unbind_current();
-        }
+        virgl_trim_owned(c);
         pthread_mutex_unlock(&c->virgl_owner_lock);
+    }
+    if (!trim) return;
+    virgl_renderer_trim_gl_helpers(trim);
+    if (virgl_enter(true, false)) {
+        virgl_renderer_trim_ctx0(trim);
+        virgl_end();
     }
 }
 
@@ -7185,6 +7205,7 @@ static bool virgl_released_tick(void)
         }
         at = &p->next;
     }
+    atomic_store(&virgl_released_held, pending);
     pthread_mutex_unlock(&virgl_released_lock);
     if (trim) virgl_trim_contexts();
     return pending;

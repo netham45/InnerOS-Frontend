@@ -1,0 +1,76 @@
+A GL context that goes idle lets go of the texture it drew with last.
+
+0206 made a context drop deleted textures when the GPU server asks. A context whose last draw sampled the texture still kept it, twice over:
+
+ - each texture unit has a second reference, to the texture the last draw used (_Current), which only the next draw's state update drops:
+   st_trim_current now drops it when the texture was deleted;
+ - what a context unbinds while the GPU may still use it is referenced by the context's current batch. In a context that draws nothing more
+   that batch has no work, so it is never submitted and never reset: zink_batch_release_completed now also takes off an empty current batch
+   what the GPU has finished with, without waiting for the rest.
+
+Either one alone keeps the texture's memory, which is guest RAM, until the context draws again.
+
+Host test: gpu-server/tests/vtest-storage-proof.py (a texture on an idle context's barrier list).
+
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -237,6 +237,36 @@
+    simple_mtx_unlock(&screen->active_batch_states_lock);
+ }
+ 
++/* What a context unbinds goes on its current batch as long as the GPU may still use it.  In a context that draws nothing more, that batch has
++ * no work, is never submitted and never reset: it lets go here of what the GPU has finished with.  (Memory of its own only: what shares a
++ * slab gives none back.) */
++static void
++release_finished_objs(struct zink_context *ctx)
++{
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++   struct zink_batch_state *bs = ctx->bs;
++   struct zink_batch_obj_list *list = &bs->real_objs;
++   unsigned kept = 0;
++
++   for (unsigned i = 0; i < list->num_buffers; i++) {
++      struct zink_resource_object *obj = list->objs[i];
++
++      if (zink_batch_usage_check_completion(ctx, obj->bo->reads.u) &&
++          zink_batch_usage_check_completion(ctx, obj->bo->writes.u)) {
++         bs->resource_size -= obj->size;
++         reset_obj(screen, bs, obj);
++      } else {
++         list->objs[kept++] = obj;
++      }
++   }
++   if (kept == list->num_buffers)
++      return;
++   list->num_buffers = kept;
++   /* the indices moved: a resource that stays is found again, or referenced twice, which is harmless */
++   memset(&bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
++   bs->last_added_obj = NULL;
++}
++
+ /* The batches of ctx the GPU has finished give up their resources now; otherwise they keep them until ctx starts enough new batches, which an
+  * idle context never does.  Does not wait for the GPU. */
+ void
+@@ -254,6 +284,8 @@
+       zink_reset_batch_state(ctx, bs);
+       zink_batch_state_append(&ctx->free_batch_states, &ctx->last_free_batch_state, bs);
+    }
++   if (!ctx->bs->has_work && !ctx->bs->has_reordered_work && !ctx->bs->has_unsync)
++      release_finished_objs(ctx);
+    reset_active_batch_states(screen);
+ }
+ 
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -105,6 +105,11 @@
+             unbound = true;
+          }
+       }
++      /* what the last draw used on this unit: the next one looks again */
++      if (unit->_Current && unit->_Current->DeletePending) {
++         _mesa_reference_texobj(&unit->_Current, NULL);
++         unbound = true;
++      }
+    }
+    if (unbound) {
+       ctx->NewState |= _NEW_TEXTURE_OBJECT;
