@@ -3311,6 +3311,15 @@ the churning IDs never meet a long-lived object, which is in `object_table`), an
 bench (`PIN=n`) cannot show it: its set IDs are a fixed range reused every frame, not a counter that grows; the table model is the measurement.  Left open: the stream join (op87) is the
 workers' time and the ring waits for it.
 
+### A heavy frame's descriptor commands on the main ring (vkr 0214, 0217)
+
+SotTR's heavy scene (pf286, 578 frames): 14,330 commands a frame, of which 8,455 updates of seven writes, 5,378 allocations of one set and 190 pool resets took 14.0 ms of the ring's 15.8.
+0214 reads an update in one pass; 0217 (`vkr_descriptor_run`) keeps up to eight updates between the read, the table lookup and the driver's call, so that the cache misses of several commands
+overlap.  Any command but an update or an allocation of one set finds them all done, and the ring's head stops before the oldest that is not.
+`FRAME=60 RESET_NS=8400 venus-ring-bench 1 0` plays that frame over a fake driver with RADV's memory accesses (the other commands are 1.6 ms of spinning); kvmhost: 10.47 ms before,
+7.10 with 0214, 6.25 with 0217.  The console was slower than that by about 1.6 on the descriptor part, so its frame should take about 9 ms [INFERENCE].
+Tried and dropped: a helper thread that makes the updates of large batches (8.9 ms against 5.5).
+
 ### Worker threads serve every Venus context (`core/venus_workers.c`, vkr 0216)
 
 A context's main ring hands command streams and pipeline compiles to other threads, up to three at once of each.  With threads of its own that was six per context: 78 in a game session with 13

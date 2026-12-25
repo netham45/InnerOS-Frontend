@@ -11,6 +11,8 @@
  *   PIN=3000 pins 3000 directory entries with long-lived objects.
  *   RESN=3000 updates name 3000 resources at random (default: 8), COLD=1 flushes their table lines from every cache before each update (the console's per-lookup miss).
  *   WIDE=1 makes every update one of seven writes (three buffers, four combined image samplers), the size a game's heavy scene sends.
+ *   FRAME=n sends n heavy frames of Shadow of the Tomb Raider instead, as recorded on the console (frame_commands), and prints what one takes; work_ns still paces the guest.
+ *   With it RESET_NS=9500 stands for the frame's other commands, 1.8 ms on the console.
  *   PS5WL_VENUS_LAZY_HEAD=0 switches lazy head publication off (vkr 0167, the default is on), PS5WL_VENUS_RING_INPLACE=1 decoding in place on (vkr 0168, off).  NATIVE=1 spins the fake driver calls (1800/70/60 ns).
  * Prints one line "RESULT key=value ..."; the ring's own "gpud venus ring" line (batches, busy time) goes to stderr when the ring stops. */
 #define _GNU_SOURCE
@@ -32,7 +34,7 @@
 #include "enc.h"
 
 enum { RING_BYTES = 128 * 1024, HEAD_OFF = 0, TAIL_OFF = 64, STATUS_OFF = 128, BUFFER_OFF = 192, EXTRA_BYTES = 64, REPLY_BYTES = 4096 };
-enum { POOLS = 306, SETS_PER_POOL = 14, UPD_PER_POOL = 22 };
+enum { POOLS = 306, ALL_POOLS = 570, SETS_PER_POOL = 14, UPD_PER_POOL = 22 };
 
 static double ns_per_tsc;
 static unsigned spin_reset, spin_alloc, spin_update;
@@ -164,12 +166,12 @@ static void *guest_thread(void *arg)
         for (unsigned p = 0; p < POOLS; p++) {
             if (now_tsc() >= end) goto done;
             uint64_t ids[SETS_PER_POOL];
-            size_t n = enc_reset(scratch, 513, 100 + p);
+            size_t n = enc_reset(scratch, 513, 1000 + p);
             spin_ns(g->work_ns);
             guest_submit(g, scratch, n);
             for (unsigned s = 0; s < SETS_PER_POOL; s++) {
                 ids[s] = next_id++;
-                n = enc_alloc(scratch, 513, 100 + p, 600, ids[s]);
+                n = enc_alloc(scratch, 513, 1000 + p, 900, ids[s]);
                 spin_ns(g->work_ns);
                 guest_submit(g, scratch, n);
             }
@@ -198,6 +200,154 @@ static void *guest_thread(void *arg)
 done:
     guest_wait_all(g, false);
     return NULL;
+}
+
+/* ---- a recorded frame ----
+ * Shadow of the Tomb Raider's heavy scene (console log of pf286, 20,079-20,094 s, 578 frames; the ring's sampled_ops, one command in 256): of 14,330 commands a frame 190 reset a
+ * descriptor pool, 5,378 allocate one set and 8,455 write one, 5.5 MB in all, which is seven writes an update.  The ring spent 14.0 ms on these; the other 300 commands
+ * (queue submits, streams for the workers, small command buffers), 1.8 ms, are the driver's and the workers' business and not in here.
+ * The fake driver below does what RADV does with these three commands, on objects of its size spread over more memory than the caches hold. */
+enum { FRAME_POOLS = 190, FRAME_SETS = 5378, FRAME_UPDATES = 8455, FRAMES_IN_FLIGHT = 3, FRAME_KINDS = 6, FRAME_RES = 19990, SET_BYTES = 768 };
+struct native_set { struct native_set *next; char base[56]; struct native_layout *layout; char mid[24]; uint8_t *ptr; char rest[56]; };
+struct native_layout { atomic_uint refs; char pad[60]; uint32_t offset[16]; };
+struct native_pool { struct native_set *live, *recycled; uint8_t *memory; size_t used; };
+static struct native_layout native_layout;
+static struct native_pool native_pools[FRAMES_IN_FLIGHT * FRAME_POOLS];
+static uint8_t *native_buffers, *native_samplers, *native_views;
+enum { BUFFER_STRIDE = 256, SAMPLER_STRIDE = 256, VIEW_STRIDE = 1024 };
+
+static VKAPI_ATTR VkResult VKAPI_CALL frame_alloc(VkDevice dev, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
+{
+    struct native_pool *pool = (struct native_pool *)(uintptr_t)info->descriptorPool;
+    struct native_layout *layout = (struct native_layout *)(uintptr_t)info->pSetLayouts[0];
+    struct native_set *set = pool->recycled;
+    pool->recycled = set->next;
+    memset(set, 0, sizeof(*set));
+    set->layout = layout;
+    set->ptr = pool->memory + pool->used;
+    pool->used += SET_BYTES;
+    set->next = pool->live;
+    pool->live = set;
+    atomic_fetch_add(&layout->refs, 1);
+    sets[0] = (VkDescriptorSet)(uintptr_t)set;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL frame_reset(VkDevice dev, VkDescriptorPool handle, VkDescriptorPoolResetFlags flags)
+{
+    struct native_pool *pool = (struct native_pool *)(uintptr_t)handle;
+    spin_ns(spin_reset);
+    for (struct native_set *set = pool->live, *next; set; set = next) {
+        next = set->next;
+        atomic_fetch_sub(&set->layout->refs, 1);
+        set->next = pool->recycled;
+        pool->recycled = set;
+    }
+    pool->live = NULL;
+    pool->used = 0;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL frame_update(VkDevice dev, uint32_t writes, const VkWriteDescriptorSet *w, uint32_t copies, const VkCopyDescriptorSet *c)
+{
+    for (; writes--; w++) {
+        const struct native_set *set = (const struct native_set *)(uintptr_t)w->dstSet;
+        uint8_t *to = set->ptr + set->layout->offset[w->dstBinding & 15];
+        if (w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            const uint8_t *buffer = (const uint8_t *)(uintptr_t)w->pBufferInfo->buffer;
+            uint64_t size, address;
+            memcpy(&size, buffer + 72, 8);
+            memcpy(&address, buffer + 88, 8);
+            address += w->pBufferInfo->offset;
+            const uint32_t range = w->pBufferInfo->range == VK_WHOLE_SIZE ? size - w->pBufferInfo->offset : w->pBufferInfo->range;
+            const uint32_t words[4] = { address, address >> 32 & 0xffff, range, 0x31016fac };
+            memcpy(to, words, sizeof(words));
+        } else {
+            memcpy(to, (const uint8_t *)(uintptr_t)w->pImageInfo->imageView + 188, 64);
+            memcpy(to + 64, (const uint8_t *)(uintptr_t)w->pImageInfo->sampler + 120, 16);
+        }
+    }
+}
+
+/* The bytes of one frame, and where each command ends. */
+struct frame { uint8_t *data; uint32_t *end; unsigned commands; };
+static struct frame frame_commands(unsigned index, uint64_t *next_id, uint32_t *rng)
+{
+    struct frame f = { .data = malloc(8u << 20), .end = malloc((FRAME_POOLS + FRAME_SETS + FRAME_UPDATES) * sizeof(uint32_t)) };
+    assert(f.data && f.end);
+    size_t at = 0;
+    unsigned sets = 0, updates = 0;
+    for (unsigned p = 0; p < FRAME_POOLS; p++) {
+        const unsigned pool = 1000 + (index % FRAMES_IN_FLIGHT) * FRAME_POOLS + p;
+        at += enc_reset(f.data + at, 513, pool);
+        f.end[f.commands++] = at;
+        for (const unsigned to = FRAME_SETS * (p + 1) / FRAME_POOLS; sets < to;) {
+            const uint64_t id = (*next_id)++;
+            at += enc_alloc(f.data + at, 513, pool, 900, id);
+            f.end[f.commands++] = at;
+            for (sets++; updates < (uint64_t)FRAME_UPDATES * sets / FRAME_SETS; updates++) {
+                at += enc_update(f.data + at, 513, id, 3, rnd_next(rng) % (FRAME_RES - 4));
+                f.end[f.commands++] = at;
+            }
+        }
+    }
+    return f;
+}
+
+struct frames { struct guest *g; struct frame frame[FRAME_KINDS * FRAMES_IN_FLIGHT]; unsigned count; double *ms; };
+static void *frame_thread(void *arg)
+{
+    struct frames *f = arg;
+    struct guest *g = f->g;
+    pin(g->cpu);
+    for (unsigned n = 0; n < f->count; n++) {
+        const struct frame *frame = &f->frame[n % (FRAME_KINDS * FRAMES_IN_FLIGHT)];
+        const uint64_t t0 = now_tsc();
+        for (unsigned c = 0; c < frame->commands; c++) {
+            const uint32_t from = c ? frame->end[c - 1] : 0;
+            spin_ns(g->work_ns);
+            guest_submit(g, frame->data + from, frame->end[c] - from);
+        }
+        guest_wait_all(g, false);
+        f->ms[n] = (now_tsc() - t0) * ns_per_tsc / 1e6;
+    }
+    return NULL;
+}
+static int cmp_double(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+
+static void frame_objects(struct vkr_device *dev, struct vkr_object *layout, struct vkr_object *res, unsigned stride, struct vkr_descriptor_pool *pools)
+{
+    dev->proc_table.AllocateDescriptorSets = frame_alloc;
+    dev->proc_table.ResetDescriptorPool = frame_reset;
+    dev->proc_table.UpdateDescriptorSets = frame_update;
+    for (unsigned i = 0; i < 16; i++) native_layout.offset[i] = i * 96;
+    layout->handle.u64 = (uintptr_t)&native_layout;
+    native_buffers = aligned_alloc(64, (size_t)stride * BUFFER_STRIDE);
+    native_samplers = aligned_alloc(64, (size_t)stride * SAMPLER_STRIDE);
+    native_views = aligned_alloc(64, (size_t)stride * VIEW_STRIDE);
+    assert(native_buffers && native_samplers && native_views);
+    memset(native_buffers, 1, (size_t)stride * BUFFER_STRIDE);
+    memset(native_samplers, 2, (size_t)stride * SAMPLER_STRIDE);
+    memset(native_views, 3, (size_t)stride * VIEW_STRIDE);
+    for (unsigned i = 0; i < stride; i++) {
+        res[i].handle.u64 = (uintptr_t)(native_buffers + (size_t)i * BUFFER_STRIDE);
+        res[stride + i].handle.u64 = (uintptr_t)(native_samplers + (size_t)i * SAMPLER_STRIDE);
+        res[2 * stride + i].handle.u64 = (uintptr_t)(native_views + (size_t)i * VIEW_STRIDE);
+    }
+    enum { EACH = FRAME_SETS / FRAME_POOLS + 2 };
+    struct native_set *sets = aligned_alloc(64, (size_t)FRAMES_IN_FLIGHT * FRAME_POOLS * EACH * sizeof(*sets));
+    uint8_t *memory = aligned_alloc(4096, (size_t)FRAMES_IN_FLIGHT * FRAME_POOLS * EACH * SET_BYTES);
+    assert(sets && memory);
+    memset(memory, 0, (size_t)FRAMES_IN_FLIGHT * FRAME_POOLS * EACH * SET_BYTES);
+    const unsigned total = FRAMES_IN_FLIGHT * FRAME_POOLS * EACH;
+    for (unsigned i = 0; i < total; i++) { /* a pool's sets lie apart, as the driver's heap hands them out */
+        struct native_pool *pool = &native_pools[i % (FRAMES_IN_FLIGHT * FRAME_POOLS)];
+        struct native_set *set = &sets[(uint64_t)i * 7919 % total];
+        set->next = pool->recycled;
+        pool->recycled = set;
+    }
+    for (unsigned i = 0; i < FRAMES_IN_FLIGHT * FRAME_POOLS; i++) {
+        native_pools[i].memory = memory + (size_t)i * EACH * SET_BYTES;
+        pools[i].base.handle.u64 = (uintptr_t)&native_pools[i];
+    }
 }
 
 static int cmp_u64(const void *a, const void *b)
@@ -245,16 +395,15 @@ int main(int argc, char **argv)
     assert(mtx_init(&dev.object_mutex, mtx_plain) == thrd_success);
     list_inithead(&dev.objects);
     vkr_context_add_object(c, &dev.base);
-    struct vkr_object layout = { .id = 600, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, .handle.u64 = 211 };
-    vkr_context_add_object(c, &layout);
-    const unsigned RES = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) + 4 : 64;
+    const unsigned frames = getenv("FRAME") ? (unsigned)atoi(getenv("FRAME")) : 0;
+    struct vkr_object layout = { .id = 900, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, .handle.u64 = 211 };
+    const unsigned RES = frames ? FRAME_RES : getenv("RESN") ? (unsigned)atoi(getenv("RESN")) + 4 : 64;
     struct vkr_object *res = calloc(RES * 3, sizeof(*res));
     for (unsigned i = 0; i < RES; i++) {
         res[i] = (struct vkr_object){ .id = ENC_BUFFER + i, .type = VK_OBJECT_TYPE_BUFFER, .handle.u64 = 3000 + i };
         res[RES + i] = (struct vkr_object){ .id = ENC_SAMPLER + i, .type = VK_OBJECT_TYPE_SAMPLER, .handle.u64 = 4000 + i };
         res[2 * RES + i] = (struct vkr_object){ .id = ENC_VIEW + i, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 5000 + i };
     }
-    for (unsigned i = 0; i < RES * 3; i++) vkr_context_add_object(c, &res[i]);
     /* PIN=n: n long-lived objects (views) made at IDs spread over the directory, the way a game that creates views while it runs pins the blocks the descriptor set IDs come round to
      * (the console's ring slept on the object table's overflow lock: pf248 `outer=` of op 79 and 77). */
     const unsigned npin = getenv("PIN") ? (unsigned)atoi(getenv("PIN")) : 0;
@@ -264,11 +413,13 @@ int main(int argc, char **argv)
         pins[i] = (struct vkr_object){ .id = ((idx + 40 * VKR_OT_DIR_SIZE) << VKR_OT_LEAF_BITS) | 33, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 90000 + i };
         vkr_context_add_object(c, &pins[i]);
     }
-    struct vkr_descriptor_pool *pools = calloc(POOLS, sizeof(*pools));
-    for (unsigned i = 0; i < POOLS; i++) {
-        pools[i].base = (struct vkr_object){ .id = 100 + i, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.u64 = 2000 + i };
-        vkr_context_add_object(c, &pools[i].base);
-    }
+    struct vkr_descriptor_pool *pools = calloc(ALL_POOLS, sizeof(*pools));
+    for (unsigned i = 0; i < ALL_POOLS; i++)
+        pools[i].base = (struct vkr_object){ .id = 1000 + i, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.u64 = 2000 + i };
+    if (frames) frame_objects(&dev, &layout, res, RES, pools);
+    vkr_context_add_object(c, &layout);
+    for (unsigned i = 0; i < RES * 3; i++) vkr_context_add_object(c, &res[i]);
+    for (unsigned i = 0; i < ALL_POOLS; i++) vkr_context_add_object(c, &pools[i].base);
 
     const size_t total = BUFFER_OFF + RING_BYTES + EXTRA_BYTES + REPLY_BYTES;
     uint8_t *mem = aligned_alloc(4096, (total + 4095) & ~4095ul);
@@ -294,6 +445,19 @@ int main(int argc, char **argv)
                        .resn = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) : 0, .cold = getenv("COLD") != NULL, .wide = getenv("WIDE") != NULL, .table = &c->object_table, .sets = &c->set_table };
     g.sync_ticks = calloc(1u << 20, sizeof(uint64_t));
     pthread_t t;
+    if (frames) {
+        struct frames f = { .g = &g, .count = frames, .ms = calloc(frames, sizeof(double)) };
+        uint64_t next_id = 1000000;
+        uint32_t rng = 0x2545f491u;
+        for (unsigned i = 0; i < FRAME_KINDS * FRAMES_IN_FLIGHT; i++) f.frame[i] = frame_commands(i, &next_id, &rng);
+        assert(!pthread_create(&t, NULL, frame_thread, &f));
+        pthread_join(t, NULL);
+        assert(vkr_ring_stop(ring) && !atomic_load(&c->cs_fatal_error));
+        qsort(f.ms, frames, sizeof(double), cmp_double);
+        printf("FRAME commands=%u kib=%u work_ns=%u frames=%u ms_min=%.2f ms_median=%.2f ms_p90=%.2f stalls=%llu\n", f.frame[0].commands,
+               f.frame[0].end[f.frame[0].commands - 1] / 1024, work_ns, frames, f.ms[0], f.ms[frames / 2], f.ms[frames * 9 / 10], (unsigned long long)g.stalls);
+        return 0;
+    }
     struct timespec w0, w1;
     clock_gettime(CLOCK_MONOTONIC, &w0);
     assert(!pthread_create(&t, NULL, guest_thread, &g));

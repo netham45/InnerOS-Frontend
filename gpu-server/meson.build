@@ -232,6 +232,10 @@ if not meson.is_cross_build()
   test('venus-descriptor-update', executable('venus-descriptor-update-test',
     'tests/venus-descriptor-update.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
+  # Updates that wait for their lines (vkr 0217) on a real ring: order, values, what the head promises, a wrong ID.
+  test('venus-descriptor-run', executable('venus-descriptor-run-test',
+    'tests/venus-descriptor-run.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']), timeout: 120)
   test('venus-linear-modifiers', executable('venus-linear-modifiers-test',
     'tests/venus-linear-modifiers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))

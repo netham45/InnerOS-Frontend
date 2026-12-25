@@ -1,0 +1,724 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: descriptor updates wait for their lines in a row, not one after another
+
+A heavy frame of Shadow of the Tomb Raider is 8,455 descriptor updates, 5,378 set allocations and 190 pool resets on the main ring (pf286, 578 frames), 14.0 ms of the ring thread's 15.8.  Each update reads some 25 cold lines: a table slot, then the driver's object, for every ID.  0214 overlapped the misses of one command; the next command still began only when they were over.
+
+The ring now takes updates and allocations that follow each other in stages.  An update is read as it comes and asks for its table slots, is resolved three commands later and asks for the driver's objects, and is handed to the driver up to five commands after that.  An allocation of one set is read in one go and made at once.  Neither takes the objects lock to look something up.
+
+What the guest sees keeps its order: updates reach the driver in the order sent, all of them before any other command is looked at, and the ring's head stops before the oldest one that has not.  When the ring has nothing new, what waits is finished after 300 ns.  A wrong ID is reported as before, with everything before it done.  Timed batches and capture windows take each command by itself, as before.
+
+tests/venus-ring-bench.c FRAME=60 RESET_NS=8400 plays that frame, its other commands as 1.6 ms of spinning, on kvmhost (Ryzen 7 5700G, medians of 7): before 0214 10.47 ms, with 0214 7.10, now 6.25.  A helper thread for the updates of large batches was tried and dropped: 8.9 ms where this took 5.5, the bytes and the results cost more between two cores than the work.
+
+---
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -6,6 +6,7 @@
+ #include "vkr_descriptor_set.h"
+ 
+ #include "vkr_descriptor_set_gen.h"
++#include "vkr_descriptor_update.h"
+ #include "vkr_lanes.h"
+ #include "vkr_streams.h"
+ 
+@@ -451,6 +452,194 @@ fail:
+    venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_TOTAL, total);
+ }
+ 
++/* The descriptor run (vkr_descriptor_set.h). */
++enum {
++   RUN_DEPTH = 8,   /* updates between the read and the call; a power of two */
++   RUN_RESOLVE = 3, /* how many commands after its read an update is resolved */
++   RUN_WRITES = 16, RUN_DESCRIPTORS = 32, /* larger commands go one by one */
++   ALLOC_BYTES = 80,
++};
++
++struct run_update {
++   uint32_t head; /* the ring position of the command */
++   struct vkr_update u;
++   const struct vkr_device *dev;
++   VkWriteDescriptorSet writes[RUN_WRITES];
++   VkDescriptorBufferInfo infos[RUN_DESCRIPTORS];
++   struct vkr_update_ref refs[RUN_WRITES + 2 * RUN_DESCRIPTORS];
++};
++
++struct vkr_descriptor_run {
++   /* taken - called are waiting, the first resolved - called of them with native handles; counters, not indices */
++   uint32_t taken, resolved, called;
++   uint32_t end; /* the ring position behind the last command taken */
++   struct run_update update[RUN_DEPTH];
++};
++
++struct vkr_descriptor_run *
++vkr_descriptor_run_create(void)
++{
++   struct vkr_descriptor_run *run = malloc(sizeof(*run));
++   if (!run)
++      return NULL;
++   run->taken = run->resolved = run->called = run->end = 0;
++   for (unsigned i = 0; i < RUN_DEPTH; i++) {
++      struct run_update *r = &run->update[i];
++      r->u = (struct vkr_update){ .writes = r->writes, .infos = r->infos, .refs = r->refs };
++   }
++   return run;
++}
++
++void
++vkr_descriptor_run_destroy(struct vkr_descriptor_run *run)
++{
++   free(run);
++}
++
++bool
++vkr_descriptor_run_pending(const struct vkr_descriptor_run *run)
++{
++   return run->taken != run->called;
++}
++
++uint32_t
++vkr_descriptor_run_head(const struct vkr_descriptor_run *run, uint32_t head)
++{
++   return run->taken != run->called ? run->update[run->called % RUN_DEPTH].head : head;
++}
++
++uint32_t
++vkr_descriptor_run_end(const struct vkr_descriptor_run *run)
++{
++   return run->end;
++}
++
++static inline void
++run_call(struct vkr_descriptor_run *run)
++{
++   const struct run_update *r = &run->update[run->called % RUN_DEPTH];
++   r->dev->proc_table.UpdateDescriptorSets(r->dev->base.handle.device, r->u.count, r->writes, 0, NULL);
++   run->called++;
++}
++
++/* False: a wrong ID, reported as the generated decoder does, and the context is fatal.  The updates before it are done, it stays as the one that is not (vkr_descriptor_run_head), and
++ * those behind it are dropped. */
++static inline bool
++run_resolve(struct vkr_descriptor_run *run, struct vkr_cs_decoder *dec)
++{
++   const struct vkr_update_ref *const wrong = vkr_update_resolve(dec, &run->update[run->resolved % RUN_DEPTH].u);
++   if (unlikely(wrong)) {
++      vkr_cs_decoder_lookup_object(dec, wrong->id, (VkObjectType)wrong->type);
++      vkr_cs_decoder_set_fatal(dec);
++      while (run->called != run->resolved)
++         run_call(run);
++      run->taken = run->resolved + 1;
++      return false;
++   }
++   run->resolved++;
++   return true;
++}
++
++void
++vkr_descriptor_run_finish(struct vkr_descriptor_run *run, struct vkr_cs_decoder *dec)
++{
++   while (run->resolved != run->taken) {
++      if (unlikely(!run_resolve(run, dec)))
++         return;
++   }
++   while (run->called != run->resolved)
++      run_call(run);
++}
++
++/* vkAllocateDescriptorSets of one set, nothing chained, no reply: ALLOC_BYTES from the command's header on. */
++static bool
++run_allocate(struct vkr_context *ctx, struct vkr_cs_decoder *dec)
++{
++   const uint8_t *const p = dec->cur;
++   if (dec->end - p < ALLOC_BYTES || vkr_load_u64(p + 16) != 1 || vkr_load_u32(p + 24) != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO || vkr_load_u64(p + 28) ||
++       vkr_load_u32(p + 44) != 1 || vkr_load_u64(p + 48) != 1 || vkr_load_u64(p + 64) != 1)
++      return false;
++   const vkr_object_id id = vkr_load_u64(p + 72);
++   const struct vkr_object_slot *const slot = id ? vkr_object_table_tree_slot(&ctx->set_table, id) : NULL;
++   if (slot) {
++      /* this set's, and that of an allocation a few commands on: a pool's sets are allocated one after another, with IDs from one counter */
++      __builtin_prefetch(slot, 1, 3);
++      __builtin_prefetch(slot + 4, 1, 3);
++   }
++   struct vkr_object_ref device, pool_ref, layout;
++   if (!id || !vkr_object_table_find(dec->object_table, vkr_load_u64(p + 8), &device) || device.type != VK_OBJECT_TYPE_DEVICE ||
++       !vkr_object_table_find(dec->object_table, vkr_load_u64(p + 36), &pool_ref) || pool_ref.type != VK_OBJECT_TYPE_DESCRIPTOR_POOL ||
++       !vkr_object_table_find(dec->object_table, vkr_load_u64(p + 56), &layout) || layout.type != VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
++      return false;
++   const struct vkr_device *const dev = (const struct vkr_device *)device.obj;
++   struct vkr_descriptor_pool *const pool = (struct vkr_descriptor_pool *)pool_ref.obj;
++   struct vkr_descriptor_set *set = vkr_descriptor_set_acquire(pool, id);
++   if (!set)
++      return false;
++
++   const VkDescriptorSetLayout native_layout = (VkDescriptorSetLayout)(uintptr_t)layout.native_handle;
++   const VkDescriptorSetAllocateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++      .descriptorPool = pool->base.handle.descriptor_pool,
++      .descriptorSetCount = 1,
++      .pSetLayouts = &native_layout,
++   };
++   VkDescriptorSet native;
++   const VkResult result = dev->proc_table.AllocateDescriptorSets(dev->base.handle.device, &info, &native);
++   if (likely(result == VK_SUCCESS)) {
++      if (unlikely(!vkr_descriptor_sets_publish(ctx, pool, 1, &set, &native)))
++         vkr_descriptor_set_recycle(pool, set);
++   } else {
++      if (!(pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
++         vkr_log("Warning: vkAllocateDescriptorSets failed(%u)", result);
++      vkr_descriptor_set_recycle(pool, set);
++   }
++   dec->cur = p + ALLOC_BYTES;
++   return true;
++}
++
++unsigned
++vkr_descriptor_run_take(struct vkr_descriptor_run *run, struct vkr_context *ctx, struct vkr_cs_decoder *dec, uint32_t head, uint32_t bytes, _Atomic uint32_t *pc_op)
++{
++   const uint8_t *const start = dec->cur;
++   unsigned n = 0;
++   while (dec->end - dec->cur >= 8 && (size_t)(dec->cur - start) < bytes && !vkr_load_u32(dec->cur + 4)) {
++      const uint32_t type = vkr_load_u32(dec->cur);
++      if (type != VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT && type != VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT)
++         break;
++      if (pc_op)
++         atomic_store_explicit(pc_op, type, memory_order_relaxed);
++      if (type == VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT) {
++         if (!run_allocate(ctx, dec))
++            break;
++         n++;
++         if (unlikely(vkr_cs_decoder_get_fatal(dec)))
++            break;
++         continue;
++      }
++
++      if (run->taken - run->called == RUN_DEPTH)
++         run_call(run); /* resolved: RUN_RESOLVE is less than RUN_DEPTH */
++      struct run_update *const r = &run->update[run->taken % RUN_DEPTH];
++      struct vkr_object_ref device;
++      const uint8_t *const next = vkr_update_parse(dec, &r->u, dec->cur + 8, dec->end, RUN_WRITES, RUN_DESCRIPTORS);
++      if (!next || !vkr_object_table_find(dec->object_table, r->u.device_id, &device) || device.type != VK_OBJECT_TYPE_DEVICE)
++         break;
++      r->dev = (const struct vkr_device *)device.obj;
++      r->head = head + (uint32_t)(dec->cur - start);
++      dec->cur = next;
++      run->taken++;
++      n++;
++      if (run->taken - run->resolved > RUN_RESOLVE && unlikely(!run_resolve(run, dec)))
++         break;
++   }
++   if (n)
++      run->end = head + (uint32_t)(dec->cur - start);
++   if (pc_op)
++      atomic_store_explicit(pc_op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
++   return n;
++}
++
+ static void
+ vkr_dispatch_vkFreeDescriptorSets(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkFreeDescriptorSets *args)
+--- a/src/venus/vkr_descriptor_set.h
++++ b/src/venus/vkr_descriptor_set.h
+@@ -61,4 +61,38 @@ vkr_context_init_descriptor_update_template_dispatch(struct vkr_context *ctx);
+ void
+ vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool);
+ 
++/* The descriptor traffic of a ring: a game's heavy frame is 8,000 updates and 5,000 allocations, a dozen reads of cold memory each, and one after another they are most of what the
++ * ring thread waits for.  Commands that follow each other are taken in stages instead.  An update is read as it comes, which asks for its table slots; a few commands later its IDs
++ * are resolved, which asks for the driver's objects; and a few commands after that the driver is called, with all of it in the cache.  An allocation of one set is made at once: the
++ * updates behind it name that set.
++ *
++ * The order the guest can see stays: updates reach the driver in the order they came, all of them before any command that is neither an update nor an allocation is looked at
++ * (vkr_descriptor_run_finish), and the ring's head never passes an update that has not reached the driver (vkr_descriptor_run_head).  An allocation overtakes only updates of sets that
++ * existed before it, which it does not touch. */
++struct vkr_descriptor_run;
++
++struct vkr_descriptor_run *
++vkr_descriptor_run_create(void);
++void
++vkr_descriptor_run_destroy(struct vkr_descriptor_run *run);
++
++/* Takes the updates and allocations at the decoder's position, up to about `bytes` of them; `head` is the ring position there.  Returns how many; 0 leaves the command to the
++ * generated decoder.  The caller checks the decoder's fatal flag.  `pc_op`: venus_metrics::pc_op. */
++unsigned
++vkr_descriptor_run_take(struct vkr_descriptor_run *run, struct vkr_context *ctx, struct vkr_cs_decoder *dec, uint32_t head, uint32_t bytes, _Atomic uint32_t *pc_op);
++
++/* Makes the calls of every update taken so far. */
++void
++vkr_descriptor_run_finish(struct vkr_descriptor_run *run, struct vkr_cs_decoder *dec);
++
++bool
++vkr_descriptor_run_pending(const struct vkr_descriptor_run *run);
++
++/* Where the finished commands end when `head` is where the taken ones do. */
++uint32_t
++vkr_descriptor_run_head(const struct vkr_descriptor_run *run, uint32_t head);
++/* The ring position behind the last command taken. */
++uint32_t
++vkr_descriptor_run_end(const struct vkr_descriptor_run *run);
++
+ #endif /* VKR_DESCRIPTOR_SET_H */
+--- a/src/venus/vkr_descriptor_update.h
++++ b/src/venus/vkr_descriptor_update.h
+@@ -5,13 +5,13 @@
+ #include "vkr_cs.h"
+ #include "venus-protocol/vn_protocol_renderer_defines.h"
+ 
+-/* A vkUpdateDescriptorSets command read and resolved in one go.  Descriptor writes are most of what a game's main ring carries (8,000 a frame in a heavy scene), and the generated
++/* A vkUpdateDescriptorSets command read and resolved in two passes.  Descriptor writes are most of what a game's main ring carries (8,000 a frame in a heavy scene), and the generated
+  * decoder takes them field by field: a bounds check and a memcpy per field, an allocation per array, and one lookup at a time that stalls on its own cold line.
+- * This reads the usual command (writes of images, buffers and texel buffers, no pNext chain, no copies) with one bounds check per write, asks the object tables for every ID while it
+- * reads, and then resolves them all to native handles, each of which has the lines the driver copies from asked for at once.
++ * vkr_update_parse reads the usual command (writes of images, buffers and texel buffers, no pNext chain, no copies) with one bounds check per write and asks the object tables for every ID
++ * while it reads.  vkr_update_resolve turns them all into native handles, each of which has the lines the driver copies from asked for at once.  The ring keeps a few commands between
++ * the passes and the native call, so that the lines have arrived by then (vkr_descriptor_run, vkr_descriptor_set.c); everyone else makes the two passes back to back.
+  *
+- * False: nothing was consumed and nothing reported; the generated decoder takes the command from the start.  That is the case for anything unusual, and for anything wrong (short
+- * stream, unknown ID, wrong object type), so an error is found and reported in one place only.  The caller holds the objects lock. */
++ * The parse says false for anything unusual and for anything wrong with the stream, the resolve for an ID that is unknown or names something else.  Neither has reported anything. */
+ #define VKR_UPDATE_MAX_WRITES 32u
+ #define VKR_UPDATE_MAX_DESCRIPTORS 64u
+ 
+@@ -64,39 +64,47 @@ vkr_update_ref_add(struct vkr_update_ref *refs, unsigned n, const struct vkr_obj
+    return n + 1;
+ }
+ 
+-static inline bool
+-vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdateDescriptorSets *args)
+-{
++/* A command between the passes.  The arrays are the caller's, `max_refs` is writes + 2 * descriptors. */
++struct vkr_update {
++   uint64_t device_id;
++   VkWriteDescriptorSet *writes;
++   VkDescriptorBufferInfo *infos; /* every array starts on a fresh 24-byte entry, the size of the two larger kinds */
++   struct vkr_update_ref *refs;
++   uint32_t count, ref_count;
++};
++static_assert(sizeof(VkDescriptorImageInfo) == sizeof(VkDescriptorBufferInfo), "one arena for every kind of descriptor info");
++
++enum {
+    /* device, write count, array size; then per write: type, pNext, set, binding, element, count, descriptor type, and the sizes of the three arrays before each one's entries;
+     * then copy count, array size */
+-   enum { HEAD = 8 + 4 + 8, WRITE = 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8, IMAGE = 8 + 8 + 4, BUFFER = 8 + 8 + 8, TAIL = 4 + 8 };
+-   const uint8_t *p = dec->cur, *const end = dec->end;
+-   if (!p || end - p < HEAD)
+-      return false;
+-   const uint64_t device_id = vkr_load_u64(p);
++   VKR_UPDATE_HEAD = 8 + 4 + 8, VKR_UPDATE_WRITE = 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8, VKR_UPDATE_IMAGE = 8 + 8 + 4, VKR_UPDATE_BUFFER = 8 + 8 + 8, VKR_UPDATE_TAIL = 4 + 8
++};
++
++/* Reads the command (after its header) at `p`; where it ends, or NULL. */
++static inline const uint8_t *
++vkr_update_parse(const struct vkr_cs_decoder *dec, struct vkr_update *u, const uint8_t *p, const uint8_t *const end,
++                 const uint32_t max_writes, const uint32_t max_descriptors)
++{
++   if (end - p < VKR_UPDATE_HEAD)
++      return NULL;
+    const uint32_t count = vkr_load_u32(p + 8);
+-   if (!count || count > VKR_UPDATE_MAX_WRITES || vkr_load_u64(p + 12) != count)
+-      return false;
+-   p += HEAD;
++   if (!count || count > max_writes || vkr_load_u64(p + 12) != count)
++      return NULL;
++   u->device_id = vkr_load_u64(p);
++   p += VKR_UPDATE_HEAD;
+ 
+-   VkWriteDescriptorSet *writes = vkr_cs_decoder_alloc_temp(dec, count * sizeof(*writes) + VKR_UPDATE_MAX_DESCRIPTORS * sizeof(VkDescriptorBufferInfo));
+-   if (!writes)
+-      return false;
+-   /* Every array starts on a fresh 24-byte entry, the size of the two larger kinds. */
+-   static_assert(sizeof(VkDescriptorImageInfo) == sizeof(VkDescriptorBufferInfo), "one arena for every kind of descriptor info");
+-   VkDescriptorBufferInfo *infos = (VkDescriptorBufferInfo *)(writes + count);
+    unsigned used = 0, n = 0;
+-   struct vkr_update_ref refs[VKR_UPDATE_MAX_WRITES + 2 * VKR_UPDATE_MAX_DESCRIPTORS];
++   struct vkr_update_ref *const refs = u->refs;
+    uint64_t last_set = 0;
+ 
+    for (uint32_t i = 0; i < count; i++) {
+-      if (end - p < WRITE)
+-         return false;
++      if (end - p < VKR_UPDATE_WRITE)
++         return NULL;
+       const uint64_t set = vkr_load_u64(p + 12), images = vkr_load_u64(p + 36);
+       const uint32_t descriptors = vkr_load_u32(p + 28);
+       if (vkr_load_u32(p) != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET || vkr_load_u64(p + 4) || !set)
+-         return false;
+-      VkWriteDescriptorSet *w = &writes[i];
++         return NULL;
++      VkWriteDescriptorSet *w = &u->writes[i];
+       *w = (VkWriteDescriptorSet){
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstBinding = vkr_load_u32(p + 20),
+@@ -104,7 +112,7 @@ vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdat
+          .descriptorCount = descriptors,
+          .descriptorType = (VkDescriptorType)vkr_load_u32(p + 32),
+       };
+-      p += WRITE;
++      p += VKR_UPDATE_WRITE;
+       /* The writes of a command nearly always name one set: the others copy it below. */
+       if (set != last_set) {
+          n = vkr_update_ref_add(refs, n, dec->set_table, set, &w->dstSet, VK_OBJECT_TYPE_DESCRIPTOR_SET, VKR_RADV_SET_PTR);
+@@ -112,13 +120,13 @@ vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdat
+       }
+ 
+       if (images) {
+-         if (images != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * IMAGE)
+-            return false;
+-         VkDescriptorImageInfo *info = (VkDescriptorImageInfo *)(infos + used);
++         if (images != descriptors || descriptors > max_descriptors - used || (size_t)(end - p) < (size_t)descriptors * VKR_UPDATE_IMAGE)
++            return NULL;
++         VkDescriptorImageInfo *info = (VkDescriptorImageInfo *)(u->infos + used);
+          w->pImageInfo = info;
+          used += descriptors;
+          const uint32_t at = w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? VKR_RADV_VIEW_STORAGE : VKR_RADV_VIEW_SAMPLED;
+-         for (uint32_t j = 0; j < descriptors; j++, p += IMAGE) {
++         for (uint32_t j = 0; j < descriptors; j++, p += VKR_UPDATE_IMAGE) {
+             n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &info[j].sampler, VK_OBJECT_TYPE_SAMPLER, VKR_RADV_SAMPLER);
+             n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p + 8), &info[j].imageView, VK_OBJECT_TYPE_IMAGE_VIEW, at);
+             info[j].imageLayout = (VkImageLayout)vkr_load_u32(p + 16);
+@@ -126,16 +134,16 @@ vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdat
+       }
+ 
+       if (end - p < 8)
+-         return false;
++         return NULL;
+       const uint64_t buffers = vkr_load_u64(p);
+       p += 8;
+       if (buffers) {
+-         if (buffers != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * BUFFER)
+-            return false;
+-         VkDescriptorBufferInfo *info = infos + used;
++         if (buffers != descriptors || descriptors > max_descriptors - used || (size_t)(end - p) < (size_t)descriptors * VKR_UPDATE_BUFFER)
++            return NULL;
++         VkDescriptorBufferInfo *info = u->infos + used;
+          w->pBufferInfo = info;
+          used += descriptors;
+-         for (uint32_t j = 0; j < descriptors; j++, p += BUFFER) {
++         for (uint32_t j = 0; j < descriptors; j++, p += VKR_UPDATE_BUFFER) {
+             n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &info[j].buffer, VK_OBJECT_TYPE_BUFFER, VKR_RADV_BUFFER);
+             info[j].offset = vkr_load_u64(p + 8);
+             info[j].range = vkr_load_u64(p + 16);
+@@ -143,34 +151,38 @@ vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdat
+       }
+ 
+       if (end - p < 8)
+-         return false;
++         return NULL;
+       const uint64_t views = vkr_load_u64(p);
+       p += 8;
+       if (views) {
+-         if (views != descriptors || descriptors > VKR_UPDATE_MAX_DESCRIPTORS - used || (size_t)(end - p) < (size_t)descriptors * 8)
+-            return false;
+-         VkBufferView *view = (VkBufferView *)(infos + used);
++         if (views != descriptors || descriptors > max_descriptors - used || (size_t)(end - p) < (size_t)descriptors * 8)
++            return NULL;
++         VkBufferView *view = (VkBufferView *)(u->infos + used);
+          w->pTexelBufferView = view;
+          used += descriptors;
+          for (uint32_t j = 0; j < descriptors; j++, p += 8)
+             n = vkr_update_ref_add(refs, n, dec->object_table, vkr_load_u64(p), &view[j], VK_OBJECT_TYPE_BUFFER_VIEW, VKR_RADV_BUFFER_VIEW);
+       }
+    }
+-   if (end - p < TAIL || vkr_load_u32(p) || vkr_load_u64(p + 4))
+-      return false;
+-   p += TAIL;
++   if (end - p < VKR_UPDATE_TAIL || vkr_load_u32(p) || vkr_load_u64(p + 4))
++      return NULL;
++   u->count = count;
++   u->ref_count = n;
++   return p + VKR_UPDATE_TAIL;
++}
+ 
++/* The native handles.  NULL when all is well, else the reference that names nothing, or something else. */
++static inline const struct vkr_update_ref *
++vkr_update_resolve(const struct vkr_cs_decoder *dec, const struct vkr_update *u)
++{
+    struct vkr_object_ref ref;
+-   if (!vkr_object_table_find(dec->object_table, device_id, &ref) || ref.type != VK_OBJECT_TYPE_DEVICE)
+-      return false;
+-   args->device = (VkDevice)ref.obj;
+-   for (unsigned i = 0; i < n; i++) {
+-      const struct vkr_update_ref *r = &refs[i];
++   for (unsigned i = 0; i < u->ref_count; i++) {
++      const struct vkr_update_ref *r = &u->refs[i];
+       if (unlikely(!r->slot || !vkr_object_slot_read(r->slot, r->id, &ref)) &&
+           !vkr_object_table_find(r->type == VK_OBJECT_TYPE_DESCRIPTOR_SET ? dec->set_table : dec->object_table, r->id, &ref))
+-         return false;
++         return r;
+       if (unlikely(ref.type != r->type))
+-         return false;
++         return r;
+       memcpy(r->out, &ref.native_handle, sizeof(ref.native_handle));
+       const char *native = (const char *)(uintptr_t)ref.native_handle;
+       __builtin_prefetch(native + r->offset);
+@@ -179,15 +191,40 @@ vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdat
+       else if (r->offset == VKR_RADV_VIEW_SAMPLED)
+          __builtin_prefetch(native + VKR_RADV_VIEW_SAMPLED_END);
+    }
+-   for (uint32_t i = 1; i < count; i++)
+-      if (!writes[i].dstSet)
+-         writes[i].dstSet = writes[i - 1].dstSet;
++   for (uint32_t i = 1; i < u->count; i++)
++      if (!u->writes[i].dstSet)
++         u->writes[i].dstSet = u->writes[i - 1].dstSet;
++   return NULL;
++}
++
++/* Both passes at once, into the decoder's temp pool.  False: nothing was consumed and nothing reported; the generated decoder takes the command from the start, so an error is found and
++ * reported in one place only.  The caller holds the objects lock. */
++static inline bool
++vkr_cs_decoder_read_update(struct vkr_cs_decoder *dec, struct vn_command_vkUpdateDescriptorSets *args)
++{
++   const uint8_t *const p = dec->cur;
++   if (!p || dec->end - p < VKR_UPDATE_HEAD)
++      return false;
++   const uint32_t count = vkr_load_u32(p + 8);
++   if (!count || count > VKR_UPDATE_MAX_WRITES)
++      return false;
++   struct vkr_update_ref refs[VKR_UPDATE_MAX_WRITES + 2 * VKR_UPDATE_MAX_DESCRIPTORS];
++   struct vkr_update u = { .refs = refs };
++   u.writes = vkr_cs_decoder_alloc_temp(dec, count * sizeof(*u.writes) + VKR_UPDATE_MAX_DESCRIPTORS * sizeof(*u.infos));
++   if (!u.writes)
++      return false;
++   u.infos = (VkDescriptorBufferInfo *)(u.writes + count);
++   const uint8_t *const next = vkr_update_parse(dec, &u, p, dec->end, VKR_UPDATE_MAX_WRITES, VKR_UPDATE_MAX_DESCRIPTORS);
++   struct vkr_object_ref device;
++   if (!next || !vkr_object_table_find(dec->object_table, u.device_id, &device) || device.type != VK_OBJECT_TYPE_DEVICE || vkr_update_resolve(dec, &u))
++      return false;
+ 
+-   args->descriptorWriteCount = count;
+-   args->pDescriptorWrites = writes;
++   args->device = (VkDevice)device.obj;
++   args->descriptorWriteCount = u.count;
++   args->pDescriptorWrites = u.writes;
+    args->descriptorCopyCount = 0;
+    args->pDescriptorCopies = NULL;
+-   dec->cur = p;
++   dec->cur = next;
+    return true;
+ }
+ 
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -9,6 +9,7 @@
+ #include <sys/resource.h>
+ #include <time.h>
+ 
++#include "vkr_descriptor_set.h"
+ #include "vkr_lanes.h"
+ #include "gpud_guest.h"
+ #include "venus_place.h"
+@@ -127,6 +128,10 @@ vkr_ring_create(const struct vkr_ring_layout *layout,
+    if (vkr_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
+ 
++   ring->descriptors = vkr_descriptor_run_create();
++   if (!ring->descriptors)
++      goto err_descriptor_run;
++
+    vkr_ring_init_dispatch(ring, ctx);
+ 
+    ring->idle_timeout = idle_timeout;
+@@ -142,6 +147,8 @@ vkr_ring_create(const struct vkr_ring_layout *layout,
+ err_cond_init:
+    mtx_destroy(&ring->mutex);
+ err_mtx_init:
++   vkr_descriptor_run_destroy(ring->descriptors);
++err_descriptor_run:
+    vkr_cs_encoder_fini(&ring->encoder);
+ err_cs_encoder_init:
+    vkr_cs_decoder_fini(&ring->decoder);
+@@ -162,6 +169,7 @@ vkr_ring_destroy(struct vkr_ring *ring)
+    mtx_destroy(&ring->mutex);
+    cnd_destroy(&ring->cond);
+    vkr_cs_decoder_fini(&ring->decoder);
++   vkr_descriptor_run_destroy(ring->descriptors);
+    free(ring->cmd);
+    free(ring);
+ }
+@@ -252,9 +260,12 @@ vkr_ring_cmd_is_bounded(uint32_t cmd_type)
+  * With lazy publication a batch that ends with nothing to show (no reply, no waiter, under a stride) leaves its head unpublished: the guest reads the head
+  * word on every submit (vn_ring_has_space), so each publication is a transfer of that line between the cores and a sequentially consistent store (and, with stream
+  * workers, the scheduler's mutex) for a batch of 1.7 commands.  The guest sees at most a stride (4096 bytes, 1/8 of a small ring) less free space than before;
+- * a guest waiting for a head it has seen the tail pass (a reply, vn_ring_wait_all) waits for at most VKR_RING_HEAD_IDLE_NS more than the end of the batch. */
++ * a guest waiting for a head it has seen the tail pass (a reply, vn_ring_wait_all) waits for at most VKR_RING_HEAD_IDLE_NS more than the end of the batch.
++ * Descriptor updates that wait for their lines (vkr_descriptor_run) are not finished: the head stops before the oldest of them.  A batch may leave some to the next one;
++ * when none has come after VKR_RING_UPDATE_IDLE_NS, about the time those lines take, they are finished. */
+ #define VKR_RING_HEAD_STRIDE 4096
+ #define VKR_RING_HEAD_IDLE_NS 2000
++#define VKR_RING_UPDATE_IDLE_NS 300
+ 
+ /* With stream workers the head passes through the stream scheduler, which holds
+  * it behind unfinished streams (vkr_streams.h). */
+@@ -270,6 +281,23 @@ vkr_ring_publish(struct vkr_ring *ring,
+       vkr_context_publish_ring_head(ctx, ring, head);
+ }
+ 
++/* The decoder went fatal in the batch: what finished is shown, the rest is not run. */
++static bool
++vkr_ring_batch_fatal(struct vkr_ring *ring, struct vkr_context *ctx, struct vkr_streams *streams, bool batch_head, uint32_t published, uint32_t unpublished,
++                     unsigned opcode, uint32_t ring_head, size_t size)
++{
++   virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
++               ctx->ctx_id, ring->id, opcode, ring_head, size);
++   if (batch_head) {
++      if (unpublished != published)
++         vkr_ring_publish(ring, ctx, streams, unpublished);
++      ring->head_published = ring->head_pending = unpublished;
++      ring->head_lazy = false;
++   }
++   vkr_cs_decoder_reset(&ring->decoder);
++   return false;
++}
++
+ static bool
+ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+                     uint32_t ring_head, struct venus_metrics *m)
+@@ -289,12 +317,46 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+    const uint32_t head_stride = MIN2(VKR_RING_HEAD_STRIDE, ring->buffer.size / 8);
+    const bool lazy = batch_head && !(venus_ring_opts & VENUS_RING_NO_LAZY_HEAD);
+    uint32_t published = batch_head ? ring->head_published : ring_head; /* what has been shown, from earlier batches too */
+-   uint32_t unpublished = ring_head; /* head after the last finished command */
++   struct vkr_descriptor_run *const run = ring->descriptors;
++   uint32_t unpublished = vkr_descriptor_run_head(run, ring_head); /* head after the last finished command */
++   /* A timed batch and an open capture window take every command by itself. */
++   bool runs = batch_head && !m->sample_batch;
++#if PS5WL_PF
++   runs = runs && !vkr_pf_begin();
++#endif
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+       /* A stopping ring leaves the rest of the batch: its streams were cut short. */
+       if ((s || streams) && !ring->started)
+          break;
++      if (runs) {
++         const unsigned taken = vkr_descriptor_run_take(run, head_ctx, dec, ring_head + (uint32_t)(dec->cur - buffer), head_stride, m->pc_op);
++         if (taken) {
++            const uint32_t taken_head = ring_head + (uint32_t)(dec->cur - buffer);
++            const bool waiter = atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst);
++            if (waiter)
++               vkr_descriptor_run_finish(run, dec);
++            unpublished = vkr_descriptor_run_head(run, taken_head);
++            if (vkr_cs_decoder_get_fatal(dec))
++               return vkr_ring_batch_fatal(ring, head_ctx, streams, true, published, unpublished,
++                                           VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT, ring_head, size);
++            if (unpublished != published && (waiter || unpublished - published >= head_stride)) {
++               vkr_ring_publish(ring, head_ctx, streams, unpublished);
++               published = unpublished;
++            }
++            m->top += taken;
++            m->command_count += taken;
++            continue;
++         }
++      }
++      /* Any other command sees the updates before it done. */
++      if (vkr_descriptor_run_pending(run)) {
++         vkr_descriptor_run_finish(run, dec);
++         unpublished = vkr_descriptor_run_head(run, ring_head + (uint32_t)(dec->cur - buffer));
++         if (vkr_cs_decoder_get_fatal(dec))
++            return vkr_ring_batch_fatal(ring, head_ctx, streams, true, published, unpublished,
++                                        VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT, ring_head, size);
++      }
+       uint32_t cmd_type = UINT32_MAX;
+       if ((size_t)(dec->end - dec->cur) >= sizeof(uint32_t))
+          memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
+@@ -333,18 +395,7 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+          break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          if (s) vkr_lanes_flush(s);
+-         const struct vkr_context *ctx = ring->dispatch.data;
+-         virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
+-                     ctx->ctx_id, ring->id, opcode, ring_head, size);
+-
+-         if (batch_head) {
+-            if (unpublished != published)
+-               vkr_ring_publish(ring, head_ctx, streams, unpublished);
+-            ring->head_published = ring->head_pending = unpublished;
+-            ring->head_lazy = false;
+-         }
+-         vkr_cs_decoder_reset(dec);
+-         return false;
++         return vkr_ring_batch_fatal(ring, head_ctx, streams, batch_head, published, unpublished, opcode, ring_head, size);
+       }
+ 
+       /* update the ring head intra-cs to optimize ring space */
+@@ -379,6 +430,10 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+       m->command_count++;
+    }
+ 
++   if (!lazy && vkr_descriptor_run_pending(run) && !vkr_cs_decoder_get_fatal(dec)) {
++      vkr_descriptor_run_finish(run, dec);
++      unpublished = vkr_descriptor_run_head(run, ring_head + (uint32_t)(dec->cur - buffer));
++   }
+    if (batch_head) {
+       /* The finished commands' head is shown now only when lazy publication is off or a waiter is registered; otherwise it waits for the next
+        * publication point or for the thread to idle (vkr_ring_idle_head), at most a stride of bytes behind. */
+@@ -407,6 +462,19 @@ vkr_ring_flush_head(struct vkr_ring *ring, struct vkr_context *ctx, struct vkr_s
+    ring->head_lazy = false;
+ }
+ 
++/* The updates the last batch left are finished; their time is decoding too. */
++static void
++vkr_ring_finish_updates(struct vkr_ring *ring, struct venus_metrics *m)
++{
++   if (!vkr_descriptor_run_pending(ring->descriptors) || vkr_cs_decoder_get_fatal(&ring->decoder))
++      return;
++   const uint64_t begin = venus_tick();
++   vkr_descriptor_run_finish(ring->descriptors, &ring->decoder);
++   ring->head_pending = vkr_descriptor_run_head(ring->descriptors, vkr_descriptor_run_end(ring->descriptors));
++   ring->head_lazy = ring->head_pending != ring->head_published;
++   m->batch.ticks += venus_tick() - begin;
++}
++
+ /* The ring has no new work and a head not shown: give the guest's next batch of commands VKR_RING_HEAD_IDLE_NS (one that arrives sooner is
+  * processed and its publication rules apply), then show it.  A registered wait_ring waiter is not made to wait at all. */
+ static void
+@@ -473,6 +541,7 @@ vkr_ring_thread(void *arg)
+    vkr_ring_poll_init(&poll);
+    int ret = 0;
+    const uint64_t head_idle_ticks = venus_ns_to_ticks(VKR_RING_HEAD_IDLE_NS);
++   const uint64_t update_idle_ticks = venus_ns_to_ticks(VKR_RING_UPDATE_IDLE_NS);
+    ring->head_published = ring->head_pending = ring->buffer.cur;
+    ring->head_lazy = false;
+    while (ring->started) {
+@@ -486,6 +555,7 @@ vkr_ring_thread(void *arg)
+       const uint64_t loop_now = venus_tick();
+       bool wait = false;
+       if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
++         vkr_ring_finish_updates(ring, &metrics);
+          vkr_ring_flush_head(ring, ctx, streams);
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+@@ -593,7 +663,15 @@ vkr_ring_thread(void *arg)
+             metrics.max_commands = metrics.command_count;
+ 
+          last_submit = batch_end;
++      } else if (vkr_descriptor_run_pending(ring->descriptors) && loop_now - last_submit < update_idle_ticks &&
++                 !atomic_load_explicit(&ctx->wait_ring.active, memory_order_seq_cst)) {
++         VKR_RING_CPU_PAUSE(); /* more may come to go with them, and their lines are on the way */
+       } else {
++         vkr_ring_finish_updates(ring, &metrics);
++         if (vkr_cs_decoder_get_fatal(&ring->decoder)) {
++            ret = -EINVAL;
++            break;
++         }
+          /* Get the active wait_ring seqno first to ensure ordering. */
+          uint32_t wait_ring_seqno = 0;
+          if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
+@@ -622,6 +700,7 @@ vkr_ring_thread(void *arg)
+       }
+    }
+ 
++   vkr_ring_finish_updates(ring, &metrics);
+    vkr_ring_flush_head(ring, ctx, streams);
+    if (streams) vkr_streams_stop(streams);
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -112,6 +112,8 @@ struct vkr_ring {
+     * scheduler), and, when head_lazy, the head of the commands finished since, which no one has been told about yet. */
+    uint32_t head_published, head_pending;
+    bool head_lazy;
++   /* Ring thread only: descriptor updates read and not yet handed to the driver (vkr_descriptor_set.h). */
++   struct vkr_descriptor_run *descriptors;
+ };
+ 
+ struct vkr_ring *
