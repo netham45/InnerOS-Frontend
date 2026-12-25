@@ -38,9 +38,10 @@ runs:
         platform=ubuntu24-${RUNNER_ARCH,,}
         case "$PROFILE" in
           host-ci)
-            deps_version=2
+            deps_version=3
             recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$HOST_RECIPE" 'make deps-host pulse-host' | sha256sum | cut -d' ' -f1)
-            paths=$'build/host/sysroot\nbuild/host/pulseaudio'
+            # compositor/meson.build reads wlroots' protocol files from its source
+            paths=$'build/host/sysroot\nbuild/host/pulseaudio\nbuild/host/sources/'$(jq -r '.dependencies[] | select(.name == "wlroots").source_dir' deps/versions.lock.json)/protocol
             cap=150000000
             ;;
           ps5-ci)
