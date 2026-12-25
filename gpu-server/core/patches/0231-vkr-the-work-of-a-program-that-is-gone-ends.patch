@@ -1,0 +1,149 @@
+vkr: the work of a program that is gone ends
+
+A killed program's work can wait for a semaphore only it would have signalled, or for an event only it would have set. vkDeviceWaitIdle never
+returned from it: the context's thread, its device, its memory and one of 64 context places stayed for the session, and an event held up the
+GPU for every program. The teardown now waits in steps: the driver ends what waits for a semaphore (vkDeviceEndWaitsPS5WL, Mesa 0221), and events
+are set, those that a command buffer sets too only after 500 ms. Work that can run still runs to its end first.
+
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -8,6 +8,7 @@
+ #include "vkr_command_buffer_gen.h"
+ #include "vkr_buffer.h"
+ #include "vkr_query_pool.h"
++#include "vkr_queue.h"
+ #include "vkr_lanes.h"
+ #include "vkr_streams.h"
+ 
+@@ -708,6 +709,7 @@
+ vkr_dispatch_vkCmdSetEvent(UNUSED struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCmdSetEvent *args)
+ {
++   atomic_store_explicit(&vkr_event_from_handle(args->event)->gpu_sets, true, memory_order_relaxed);
+    VKR_CMD_CALL(CmdSetEvent, args, args->event, args->stageMask);
+ }
+ 
+@@ -1195,6 +1197,7 @@
+ vkr_dispatch_vkCmdSetEvent2(UNUSED struct vn_dispatch_context *ctx,
+                             struct vn_command_vkCmdSetEvent2 *args)
+ {
++   atomic_store_explicit(&vkr_event_from_handle(args->event)->gpu_sets, true, memory_order_relaxed);
+    VKR_CMD_CALL(CmdSetEvent2, args, args->event, args->pDependencyInfo);
+ }
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -466,6 +466,7 @@
+ 
+    /* only wait if on workder thread to prepare for vk obj cleanup */
+    if (ctx->on_worker_thread) {
++      vkr_device_finish_work(dev);
+       VkResult result = VENUS_TIME(VENUS_DEVICE_IDLE, vk->DeviceWaitIdle(device));
+ #ifdef PS5WL_PS5
+       if (result == VK_ERROR_DEVICE_LOST)
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -10,6 +10,7 @@
+ #include "vkr_context.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
++#include "venus_metrics.h"
+ 
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+@@ -176,7 +177,61 @@
+    return true;
+ }
+ 
++/* Nobody is left to call vkSetEvent.  An event that a command buffer sets as well may still be set by the GPU, before the work that waits for it:
++ * that one gets its time first. */
++#define VKR_GPU_EVENT_NS UINT64_C(500000000)
++
+ static void
++vkr_device_set_events(struct vkr_device *dev, bool gpu_too)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   mtx_lock(&dev->object_mutex);
++   list_for_each_entry (struct vkr_object, obj, &dev->objects, track_head) {
++      if (obj->type != VK_OBJECT_TYPE_EVENT)
++         continue;
++      const struct vkr_event *ev = (const struct vkr_event *)obj;
++      if (!ev->device_only &&
++          (gpu_too || !atomic_load_explicit(&ev->gpu_sets, memory_order_relaxed)))
++         vk->SetEvent(dev->base.handle.device, obj->handle.event);
++   }
++   mtx_unlock(&dev->object_mutex);
++}
++
++/* A killed program leaves work that waits for a semaphore only it would have signalled or an event only it would have set.  vkDeviceWaitIdle never returns
++ * from that, so the context and all its memory stayed for good, and an event kept the GPU from every other program.  Here everything that can run runs to
++ * its end; the driver ends the rest (vkDeviceEndWaitsPS5WL, Mesa 0221: absent in a driver without that patch), and the events are set as long as the GPU
++ * waits, as it may reset them itself.  Only this device's queues, semaphores and events are touched; none of them is shared with another program. */
++void
++vkr_device_finish_work(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   VkDevice device = dev->base.handle.device;
++   const PFN_vkGetDeviceProcAddr get_proc = dev->physical_device->proc_table.GetDeviceProcAddr;
++   void (VKAPI_PTR *const end_waits)(VkDevice) =
++      (void (VKAPI_PTR *)(VkDevice))get_proc(device, "vkDeviceEndWaitsPS5WL");
++   const uint64_t begin = venus_mono_ns();
++
++   list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head) {
++      struct vkr_queue_sync *last = vkr_device_alloc_queue_sync(dev, 0, 0, 0);
++      if (!last)
++         continue;
++
++      mtx_lock(&queue->vk_mutex);
++      VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, last->fence);
++      mtx_unlock(&queue->vk_mutex);
++      while (result == VK_SUCCESS &&
++             (result = vk->WaitForFences(device, 1, &last->fence, true, 10000000)) == VK_TIMEOUT) {
++         if (end_waits)
++            end_waits(device);
++         vkr_device_set_events(dev, venus_mono_ns() - begin >= VKR_GPU_EVENT_NS);
++         result = VK_SUCCESS;
++      }
++      vkr_device_free_queue_sync(dev, last);
++   }
++}
++
++static void
+ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ {
+    /* vkDeviceWaitIdle has been called */
+@@ -759,7 +814,9 @@
+ vkr_dispatch_vkCreateEvent(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateEvent *args)
+ {
+-   vkr_event_create_and_add(dispatch->data, args);
++   struct vkr_event *ev = vkr_event_create_and_add(dispatch->data, args);
++   if (ev)
++      ev->device_only = args->pCreateInfo->flags & VK_EVENT_CREATE_DEVICE_ONLY_BIT;
+ }
+ 
+ static void
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -63,6 +63,9 @@
+ 
+ struct vkr_event {
+    struct vkr_object base;
++
++   bool device_only;     /* vkSetEvent is not allowed */
++   atomic_bool gpu_sets; /* a command buffer sets it too */
+ };
+ VKR_DEFINE_OBJECT_CAST(event, VK_OBJECT_TYPE_EVENT, VkEvent)
+ 
+@@ -89,6 +92,10 @@
+ void
+ vkr_queue_destroy(struct vkr_context *ctx, struct vkr_queue *queue);
+ 
++/* Returns once the queues of a device whose program is gone are idle. */
++void
++vkr_device_finish_work(struct vkr_device *dev);
++
+ bool
+ vkr_queue_sync_submit(struct vkr_queue *queue,
+                       uint32_t flags,

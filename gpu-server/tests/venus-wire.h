@@ -33,6 +33,11 @@ void wire_record_submit(struct wire *w, const struct wire_ids *ids);
 void wire_guest_fill(struct wire *w, const struct wire_ids *ids, uint32_t res_id, uint64_t size, uint32_t type, uint32_t pattern);
 /* cb[1] fills the buffer of wire_guest_fill again with `pattern`, submitted with the fence (reset first) and waited for */
 void wire_guest_refill(struct wire *w, const struct wire_ids *ids, uint32_t pattern);
+/* Work only this program could let run: cb[1] fills the buffer of wire_guest_fill with `pattern` behind a timeline semaphore nobody signals (and a second
+ * submission waits for what the first would signal), or behind an event nobody sets, which the GPU resets first; with WIRE_GPU_EVENT another command
+ * buffer, not submitted, sets that event.  Submitted with the fence (reset first), not waited for.  `id`: the semaphore or event. */
+enum wire_stuck { WIRE_SEMAPHORE, WIRE_EVENT, WIRE_GPU_EVENT };
+void wire_stuck_fill(struct wire *w, const struct wire_ids *ids, uint64_t id, enum wire_stuck behind, uint32_t pattern);
 /* the buffer and memory of wire_guest_fill destroyed and freed */
 void wire_guest_free(struct wire *w, const struct wire_ids *ids);
 /* `count` shader modules of `bytes` of SPIR-V each (the compute shader of wire_objects, padded with OpNop), ids first .. first + count - 1;

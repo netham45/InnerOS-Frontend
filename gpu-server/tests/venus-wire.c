@@ -192,6 +192,57 @@ void wire_guest_refill(struct wire *w, const struct wire_ids *ids, uint32_t patt
     end(w, &enc);
 }
 
+void wire_stuck_fill(struct wire *w, const struct wire_ids *ids, uint64_t id, enum wire_stuck behind, uint32_t pattern)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkCommandBuffer cb = (VkCommandBuffer)H(ids->cb[1]);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkSemaphore semaphore = (VkSemaphore)H(id);
+    VkEvent event = (VkEvent)H(id);
+    if (behind == WIRE_SEMAPHORE) {
+        const VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+        const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
+        vn_encode_vkCreateSemaphore(&enc, 0, device, &sci, NULL, &semaphore);
+    } else {
+        const VkEventCreateInfo eci = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+        vn_encode_vkCreateEvent(&enc, 0, device, &eci, NULL, &event);
+    }
+    if (behind == WIRE_GPU_EVENT) {
+        const VkCommandBuffer setter = (VkCommandBuffer)H(ids->cb[0]);
+        vn_encode_vkBeginCommandBuffer(&enc, 0, setter, &bi);
+        vn_encode_vkCmdSetEvent(&enc, 0, setter, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        vn_encode_vkEndCommandBuffer(&enc, 0, setter);
+    }
+    vn_encode_vkBeginCommandBuffer(&enc, 0, cb, &bi);
+    if (behind != WIRE_SEMAPHORE) {
+        vn_encode_vkCmdResetEvent(&enc, 0, cb, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        vn_encode_vkCmdWaitEvents(&enc, 0, cb, 1, &event, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
+    }
+    vn_encode_vkCmdFillBuffer(&enc, 0, cb, (VkBuffer)H(ids->guest_buffer), 0, VK_WHOLE_SIZE, pattern);
+    vn_encode_vkEndCommandBuffer(&enc, 0, cb);
+    const VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkResetFences(&enc, 0, device, 1, &fence);
+    const uint64_t one = 1, two = 2;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkTimelineSemaphoreSubmitInfo values[2] = {
+        { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &one,
+          .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &two },
+        { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &two },
+    };
+    const VkSubmitInfo behind_semaphore[2] = {
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values[0], .waitSemaphoreCount = 1, .pWaitSemaphores = &semaphore, .pWaitDstStageMask = &stage,
+          .commandBufferCount = 1, .pCommandBuffers = &cb, .signalSemaphoreCount = 1, .pSignalSemaphores = &semaphore },
+        { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &values[1], .waitSemaphoreCount = 1, .pWaitSemaphores = &semaphore, .pWaitDstStageMask = &stage },
+    };
+    const VkSubmitInfo behind_event = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    if (behind == WIRE_SEMAPHORE)
+        vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 2, behind_semaphore, fence);
+    else
+        vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &behind_event, fence);
+    end(w, &enc);
+}
+
 void wire_guest_free(struct wire *w, const struct wire_ids *ids)
 {
     struct vn_cs_encoder enc = begin(w);

@@ -1,0 +1,188 @@
+vulkan/runtime: what waits for a program that is gone ends
+
+A program that is killed can leave submissions that wait for a timeline semaphore only it would have signalled: vkDeviceWaitIdle never returned
+from them, and the GPU server kept its context and its memory for good. vkDeviceEndWaitsPS5WL (vkGetDeviceProcAddr, for vkr 0231) lets everything
+that can run run, in order. Once every queue's first submission waits, no signal can come any more: the command buffers and binds of what is
+queued are dropped (they would read what the program never wrote), its semaphores and fences are signalled.
+
+A submit thread (lavapipe, a sparse queue) looks every 10 ms whether its wait was ended.
+
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -468,6 +468,11 @@
+                             const char *pName)
+ {
+    VK_FROM_HANDLE(vk_device, device, _device);
++   /* Not a Vulkan command: vkr asks for it when a program is gone.  (The Vulkan
++    * loader passes on only names that begin with vk.)
++    */
++   if (pName && !strcmp(pName, "vkDeviceEndWaitsPS5WL"))
++      return (PFN_vkVoidFunction)vk_device_end_waits;
+    return vk_device_get_proc_addr(device, pName);
+ }
+ 
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -24,6 +24,7 @@
+ #include "vk_queue.h"
+ 
+ #include "util/perf/cpu_trace.h"
++#include "util/os_time.h"
+ #include "util/u_debug.h"
+ #include <inttypes.h>
+ 
+@@ -240,7 +241,24 @@
+    vk_queue_submit_free(queue, submit);
+ }
+ 
++/* What is left of a submission nobody will signal: its own signals */
+ static void
++vk_queue_submit_end(struct vk_queue *queue,
++                    struct vk_queue_submit *submit)
++{
++   for (uint32_t i = 0; i < submit->wait_count; i++) {
++      if (submit->_wait_temps[i] != NULL)
++         vk_sync_destroy(queue->base.device, submit->_wait_temps[i]);
++   }
++
++   submit->wait_count = 0;
++   submit->command_buffer_count = 0;
++   submit->buffer_bind_count = 0;
++   submit->image_opaque_bind_count = 0;
++   submit->image_bind_count = 0;
++}
++
++static void
+ vk_queue_submit_add_semaphore_wait(struct vk_queue *queue,
+                                    struct vk_queue_submit *submit,
+                                    const VkSemaphoreSubmitInfo *wait_info)
+@@ -683,6 +701,9 @@
+          list_first_entry(&queue->submit.submits,
+                           struct vk_queue_submit, link);
+ 
++      if (unlikely(submit->_ended))
++         vk_queue_submit_end(queue, submit);
++
+       for (uint32_t i = 0; i < submit->wait_count; i++) {
+          /* In emulated timeline mode, only emulated timelines are allowed */
+          if (!vk_sync_type_is_vk_sync_timeline(submit->waits[i].sync->type)) {
+@@ -729,6 +750,44 @@
+    return result;
+ }
+ 
++VKAPI_ATTR void VKAPI_CALL
++vk_device_end_waits(VkDevice _device)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   bool runs = false;
++
++   /* With every list held, no submit thread gets past its waits. */
++   vk_foreach_queue(queue, device)
++      mtx_lock(&queue->submit.mutex);
++
++   vk_foreach_queue(queue, device) {
++      if (list_is_empty(&queue->submit.submits))
++         continue;
++
++      struct vk_queue_submit *first =
++         list_first_entry(&queue->submit.submits,
++                          struct vk_queue_submit, link);
++      if (first->_started ||
++          vk_sync_wait_many(device, first->wait_count, first->waits,
++                            VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS)
++         runs = true;
++   }
++
++   vk_foreach_queue(queue, device) {
++      if (!runs) {
++         list_for_each_entry(struct vk_queue_submit, submit,
++                             &queue->submit.submits, link)
++            submit->_ended = true;
++      }
++      mtx_unlock(&queue->submit.mutex);
++   }
++
++   vk_device_flush(device);
++}
++
++/* How soon a waiting submit thread notices vk_device_end_waits() */
++#define VK_QUEUE_WAIT_SLICE_NS (10 * 1000000ull)
++
+ static int
+ vk_queue_submit_thread_func(void *_data)
+ {
+@@ -759,9 +818,22 @@
+       if (submit->pf_queued && queue->pf_stamp_submit)
+          queue->pf_stamp_submit(queue, submit, true);
+ #endif
+-      result = vk_sync_wait_many(queue->base.device,
+-                                 submit->wait_count, submit->waits,
+-                                 VK_SYNC_WAIT_PENDING, UINT64_MAX);
++      bool ended;
++      do {
++         result = vk_sync_wait_many(queue->base.device,
++                                    submit->wait_count, submit->waits,
++                                    VK_SYNC_WAIT_PENDING,
++                                    os_time_get_absolute_timeout(VK_QUEUE_WAIT_SLICE_NS));
++         mtx_lock(&queue->submit.mutex);
++         ended = submit->_ended;
++         submit->_started = ended || result == VK_SUCCESS;
++         mtx_unlock(&queue->submit.mutex);
++      } while (result == VK_TIMEOUT && !ended);
++
++      if (unlikely(ended)) {
++         vk_queue_submit_end(queue, submit);
++         result = VK_SUCCESS;
++      }
+       if (unlikely(result != VK_SUCCESS)) {
+          vk_queue_set_lost(queue, "Wait for time points failed");
+          return 1;
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -250,6 +250,16 @@
+ 
+ VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
+ 
++/** Ends the submissions that wait for a signal only the application had
++ *
++ * For a device whose application is gone: no other thread may use the device
++ * any more.  As long as anything that is queued can still run, it does, and
++ * this function does nothing.  Once everything that is queued waits, no signal
++ * will ever come: the command buffers and memory binds of those submissions
++ * are dropped, and their semaphores and fences are signaled.
++ */
++VKAPI_ATTR void VKAPI_CALL vk_device_end_waits(VkDevice device);
++
+ VkResult PRINTFLIKE(4, 5)
+ _vk_queue_set_lost(struct vk_queue *queue,
+                    const char *file, int line,
+@@ -301,6 +311,11 @@
+    VkSparseMemoryBind *_bind_entries;
+    VkSparseImageMemoryBind *_image_bind_entries;
+ 
++   /* Threaded submit: the submit thread is past the waits */
++   bool _started;
++   /* vk_device_end_waits(): nothing but the signals is left of it */
++   bool _ended;
++
+    bool _has_binary_permanent_semaphore_wait;
+    struct vk_sync **_wait_temps;
+    struct vk_sync_timeline_point **_wait_points;
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -382,7 +382,14 @@
+ 
+    mtx_lock(&state->mutex);
+ 
+-   assert(point->value > state->highest_pending);
++   /* Submissions ended by vk_device_end_waits() signal in any order: a point
++    * the timeline has already passed adds nothing.
++    */
++   if (unlikely(point->value <= state->highest_pending)) {
++      mtx_unlock(&state->mutex);
++      vk_sync_timeline_point_unref(device, point);
++      return VK_SUCCESS;
++   }
+    state->highest_pending = point->value;
+ 
+    /* Adding to the pending list implicitly takes a reference but also this

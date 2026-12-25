@@ -3,7 +3,9 @@
  * encoders, tests/venus-wire.c); a virgl context imports the blob by id (RESOURCE_IMPORT [id, size, 1]), types it as a 128x128 BGRA image, copies it
  * into a texture of its own and reads that back: every pixel must be the Venus fill.  A second fill must show through the same import.
  * Then a Venus context whose live VkDeviceMemory still uses a blob it unref'd: its GUEST_BLOB proof stays pending past 2.5 s while the
- * context lives (no time limit, the context keeps working), and is done once CONTEXT_CLOSING dropped its devices.  With every context
+ * context lives (no time limit, the context keeps working), and is done once CONTEXT_CLOSING dropped its devices.
+ * Then programs that are killed (CONTEXT_CLOSING) with work that waits for a semaphore or an event only they could signal: the fence of that work is
+ * answered and their memory proved within a second, while another program's fills go on.  With every context
  * closed GUEST_PAGES_RELEASE must end with nothing mapped.  Exits 77 when Vulkan or the GL renderer is unavailable.
  *   vtest-venus-gl-pages path/to/gpud-host */
 #ifndef _GNU_SOURCE
@@ -16,6 +18,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -37,6 +40,8 @@
 #define SUBMIT_CMD 6
 #define PROTOCOL_VERSION 11
 #define CONTEXT_INIT 17
+#define SYNC_CREATE 19
+#define SYNC_WAIT 23
 #define SUBMIT_CMD2 24
 #define RESOURCE_IMPORT 0x100
 #define CREATE_GLOBAL 0x102
@@ -146,6 +151,93 @@ static uint32_t blob_proof_wait(int anchor, uint32_t id, unsigned ms)
     uint32_t status = 1;
     for (unsigned waited = 0; (status = blob_proof(anchor, id)) == 1 && waited < ms; waited += 20) usleep(20000);
     return status;
+}
+
+static unsigned now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
+}
+
+/* the commands on the queue's ring (1) with a fence behind them; the returned descriptor is readable once it is answered */
+static int venus_submit_fenced(int fd, struct wire *w)
+{
+    const uint32_t zero[2] = {0};
+    uint32_t sync, none;
+    put(fd, SYNC_CREATE, zero, 2);
+    reply(fd, SYNC_CREATE, &sync, 1);
+    const uint32_t wait[] = {0, UINT32_MAX, sync, 1, 0};
+    put(fd, SYNC_WAIT, wait, 5);
+    reply(fd, SYNC_WAIT, &none, 0);
+    char byte, control[CMSG_SPACE(sizeof(int))];
+    struct iovec iov = {&byte, 1};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    int bell;
+    assert(recvmsg(fd, &msg, 0) == 1 && CMSG_FIRSTHDR(&msg));
+    memcpy(&bell, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(bell));
+
+    const uint32_t cmd_words = (uint32_t)(w->n / 4);
+    const uint32_t batch[12] = {1, 1, 12, cmd_words, 9, 1, 1, 0, 0, sync, 1, 0};   /* one batch: RING_IDX, commands at 12, one sync at 9, ring 1 */
+    const uint32_t head[2] = {12 + cmd_words, SUBMIT_CMD2};
+    assert(write(fd, head, sizeof(head)) == sizeof(head) && write(fd, batch, sizeof(batch)) == sizeof(batch) &&
+           write(fd, w->p, w->n) == (ssize_t)w->n);
+    wire_reset(w);
+    return bell;
+}
+
+static bool answered(int bell)
+{
+    struct pollfd p = {bell, POLLIN, 0};
+    return poll(&p, 1, 0) == 1;
+}
+
+/* A program is killed with a fill behind a signal only it could give, after one that has run.  `other`: a living program with its wire. */
+static bool killed_program(const char *sock, int anchor, int other, struct wire *ow, const struct wire_ids *other_ids, enum wire_stuck behind, const char *name)
+{
+    const uint64_t at = (130 + (uint64_t)behind) * MIB;
+    const uint32_t capset_venus = 4;
+    const int fd = connect_to(sock, "venus-killed");
+    put(fd, CONTEXT_INIT, &capset_venus, 1);
+    struct wire w = {0};
+    struct wire_ids ids;
+    wire_ids_init(&ids);
+    wire_setup(&w, &ids);
+    wire_objects(&w, &ids);
+    venus_submit(fd, &w);
+    const uint32_t words[] = {2, 3, BYTES, 0, (uint32_t)ids.guest_memory, 0, 1, 0, 1, (uint32_t)at, 0, BYTES};
+    put(fd, BLOB_PAGES, words, sizeof(words) / 4);
+    uint32_t created[2];
+    reply(fd, BLOB_PAGES, created, 2);
+    assert(!created[0]);
+    wire_guest_fill(&w, &ids, created[1], BYTES, 0, 0x11111111u);
+    wire_stuck_fill(&w, &ids, 100, behind, 0x22222222u);
+    const int bell = venus_submit_fenced(fd, &w);
+    usleep(200000);
+    assert(guest_has(0x11111111u, at) && !answered(bell));
+
+    const unsigned begin = now_ms();
+    put(fd, CONTEXT_CLOSING, NULL, 0);
+    put(fd, RES_UNREF, &created[1], 1);
+    unsigned fence_ms = 0, memory_ms = 0, fills = 0, longest = 0;
+    while ((!fence_ms || !memory_ms) && now_ms() - begin < 5000) {
+        const unsigned start = now_ms();
+        wire_guest_refill(ow, other_ids, 0x33000000u + ++fills);
+        venus_submit(other, ow);
+        if (!wait_fill(0x33000000u + fills)) break;
+        if (now_ms() - start > longest) longest = now_ms() - start;
+        if (!fence_ms && answered(bell)) fence_ms = now_ms() - begin;
+        if (!memory_ms && blob_proof(anchor, created[1]) == 0) memory_ms = now_ms() - begin;
+    }
+    /* what waited for a semaphore never ran */
+    const bool ran = guest_has(0x22222222u, at);
+    const bool ok = fence_ms && fence_ms <= 1000 && memory_ms && memory_ms <= 1000 && ran == (behind != WIRE_SEMAPHORE);
+    printf("%s killed behind %s: fence answered after %u ms, memory free after %u ms (0: never), %u fills of another program, the longest %u ms, its own %s\n",
+           ok ? "ok  " : "FAIL", name, fence_ms, memory_ms, fills, longest, ran ? "ran" : "dropped");
+    close(bell);
+    close(fd);
+    wire_free(&w);
+    return ok;
 }
 
 /* GL: copy the imported image into texture 5 and read texture 5 back */
@@ -299,6 +391,11 @@ int main(int argc, char **argv)
         close(v2);
         wire_free(&w2);
     }
+
+    if (!killed_program(sock, anchor, venus, &w, &ids, WIRE_SEMAPHORE, "a semaphore") ||
+        !killed_program(sock, anchor, venus, &w, &ids, WIRE_EVENT, "an event") ||
+        !killed_program(sock, anchor, venus, &w, &ids, WIRE_GPU_EVENT, "an event the GPU could set too"))
+        goto out;
 
     close(gl);
     close(venus);

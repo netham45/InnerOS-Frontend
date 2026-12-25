@@ -965,6 +965,9 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   texture), its bound shaders and the program of its last draw, and a batch's list of waiting fences has a lock (upstream d849eadd1579).
 - **Zink contexts end alone (0212, 0213).** An ending context waited for the whole GPU queue with the queue's lock held, so no other program could submit
   meanwhile; it waits for its own last batch now. Its GL programs go with it, not with the last of their shaders, which programs of other contexts can share.
+- **What waits for a killed program ends (0221).** Submissions can wait for a timeline semaphore that only their program would have signalled. When it is
+  gone, the server asks for `vkDeviceEndWaitsPS5WL` (`vkGetDeviceProcAddr`): what can run does, in order; once every queue's first submission waits, the
+  command buffers of the queued ones are dropped and their semaphores and fences signalled.
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
