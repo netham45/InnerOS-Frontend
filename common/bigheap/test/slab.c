@@ -152,6 +152,13 @@ static void sc_basic(void)
 /* The production cap (384 MiB = 24576 spans): the registry takes every span, none is refused, and the layer serves until the cap.  (The 64 MiB default was full
  * two minutes into a BL4 load and every later small block went back to the SDK allocator's one mutex.) */
 /* The router counts what reaches the SDK allocator by size, with its time, and what the operator new path declined. */
+/* one call site however the compiler unrolls the loop around it */
+static __attribute__((noinline)) void free_libc_block(void)
+{
+	ps5wl_free(malloc(70000));
+	__asm__ volatile("");
+}
+
 static void sc_route_stats(void)
 {
 	CHECK(ps5wl_slab_init(16ull << 20, &sdk_spans));
@@ -166,7 +173,7 @@ static void sc_route_stats(void)
 	for (int i = 0; i < 40; i++) ps5wl_free(p[i]);
 	CHECK(ps5wl_cxx_new(60000) && ps5wl_cxx_new(70000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
 	/* blocks libc made itself (its own allocations, freed by a caller of ours) go back to it, timed */
-	for (int i = 0; i < 10; i++) ps5wl_free(malloc(70000));
+	for (int i = 0; i < 10; i++) free_libc_block();
 	ps5wl_route_stats_get(&b);
 	for (unsigned k = 0; k < 5; k++)
 		CHECK(b.calls[k] == a.calls[k] && b.cxx_declined[k] == a.cxx_declined[k]);   /* nothing was allocated through the SDK allocator */
