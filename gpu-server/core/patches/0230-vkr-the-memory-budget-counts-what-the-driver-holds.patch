@@ -1,0 +1,51 @@
+vkr: the memory budget counts what the driver holds
+
+VK_EXT_memory_budget told a game its own allocations alone. RADV also holds descriptor pools, upload buffers, shaders and command streams for it in the
+same guest memory, 200 MiB and more with a large game, so a game that fills its budget went over the limit. On a PC amdgpu's usage has them.
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -11,6 +11,9 @@
+ #include "vkr_device.h"
+ #include "vkr_instance.h"
+ #include "vkr_linear.h"
++#ifdef PS5WL_PS5
++#include "ps5wl_vulkan.h"
++#endif
+ 
+ #ifdef HAVE_LINUX_UDMABUF_H
+ #include <fcntl.h>
+@@ -810,6 +813,16 @@ vkr_dispatch_vkGetPhysicalDeviceQueueFam
+                                                args->pQueueFamilyProperties);
+ }
+ 
++#ifdef PS5WL_PS5
++/* What RADV holds for the devices of a context beside the guest's own allocations (Mesa 0220). */
++static uint64_t (*vkr_driver_context_bytes)(uint32_t ctx_id);
++static void
++vkr_driver_context_bytes_resolve(void)
++{
++   vkr_driver_context_bytes = (uint64_t (*)(uint32_t))ps5wl_vulkan_symbol("ps5wl_radv_context_bytes");
++}
++#endif
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+    struct vn_dispatch_context *dispatch,
+@@ -829,6 +842,16 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryPr
+       uint64_t used[VKR_GUEST_HEAP_COUNT], total = 0;
+       for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++)
+          total += used[i] = atomic_load(&ctx->heap_bytes[i]);
++#ifdef PS5WL_PS5
++      /* A PC's driver counts its own buffers too: descriptor pools, uploads, shaders, command streams. */
++      static once_flag once = ONCE_FLAG_INIT;
++      call_once(&once, vkr_driver_context_bytes_resolve);
++      if (vkr_driver_context_bytes) {
++         const uint64_t driver = vkr_driver_context_bytes(ctx->ctx_id);
++         used[VKR_GUEST_HEAP_LOCAL] += driver;
++         total += driver;
++      }
++#endif
+       memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+       memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+       for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++) {

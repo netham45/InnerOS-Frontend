@@ -864,6 +864,7 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).  Games see the Vulkan limit as two heaps, as RADV reports a PC's memory (patch 0213):
   two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.
+  The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC.
   Some games take a device with a system heap before one without, and then the one with more device-local memory, and lavapipe's one heap is
   all of the guest's RAM: with one heap here they draw on the CPU.  Guest memory type indices differ from the host's; vkr translates them.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
@@ -1320,12 +1321,15 @@ otherwise returns `-EBUSY`. Writer GPU completion and compositor flip
 completion are separate core/presenter fence obligations, not implied by
 export.
 
-The native proof of this path was `compositor/tests/zink-export-oracle.c` (`ps5wl-zink-export`, E2; deleted with the direct-memory
-pool it ran against): a real vrend CLEAR stream into a SCANOUT-bound and a
-plain resource, export refusal for the plain one, descriptor authentication,
-a separate VkDevice importing the compositor's mapping and reading the
-GPU-written pixels in place (and a second frame through the same import),
-release ordering and pool return.
+`tests/zink-export-pages.c` proves this path over guest pages, with vrend's PS5
+code in the test's process (Zink on lavapipe): a real vrend stream into a
+SCANOUT-bound resource whose storage is two pieces of guest RAM, the export by
+the one physical piece or by the mapping's address, a separate VkDevice
+importing that address as the exported VkImage and reading every pixel in place
+(three frames through one import), export refusal for a plain resource, the
+image alive under Mesa's ticket after the program closed it, the pages unmapped
+at the end. `tests/venus-alias-pages.c` does the same for a Vulkan window's
+image: OpenGL and a second Vulkan program read what the first one draws.
 
 Zink creates a GL texture's VkImage *lazily* (first use), long after
 `glTexStorage2D` returns, so the creation-time hint alone never reaches it.
@@ -1336,8 +1340,6 @@ ticket is dropped at once. This was reproduced and fixed natively with
 `gpu-server/tests/zink-scanout-export-host.c`: the pinned, patched Mesa built
 for the host (Zink over lavapipe, `-DPS5WL_PS5_SCANOUT -DPS5WL_PS5_ZINK_NO_DRM`,
 a minimal Vulkan loader shim, a fake direct pool) driven like vrend drives it.
-The native oracle also checks the unhinted shared render target through two
-frames and verifies refusal of an otherwise identical private render target.
 The host Mesa test asserts that only the hinted image takes a pool slice, that a plain texture
 is refused with a reason, that the hinted one exports (R8G8B8A8_UNORM, optimal,
 ALIAS|MUTABLE|EXTENDED_USAGE, sampled), that the slice stays pinned by the

@@ -924,6 +924,10 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **One heap (0041).** RADV reports one DEVICE_LOCAL heap, the size of the direct-memory pool (`sceKernelGetDirectMemorySize`), and every memory type is
   DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (two HOST_CACHED, two of each in the 32-bit window). No setting caps or splits it. The budget's usage is the
   application memory of the physical device's devices, host-pointer imports included (every Venus allocation of the server), its budget the whole heap.
+  A guest reads the server's own budget (gpud 0230), which adds what the driver holds for its devices (`ps5wl_radv_context_bytes`, 0220).
+- **A buffer direct memory has no room for lies in guest pages (0219).** The compositor's device and the queue's oversized command streams allocate from
+  direct memory; with neither one block nor scattered pieces to be had they take a block of the process heap's guest pages (`ps5wl_guest_block_alloc`),
+  mapped again at the buffer's own address. Contiguous scanout images are not served.
   A Venus client sees the heap its server reports (the game limit), not this one. A host pointer can be imported as any type the application can name
   but the 32-bit ones. That is what broke pf74's one heap: RADV's `radv_enable_unified_heap_on_apu` layout has no GTT type, upstream offers host pointers
   only the first cached GTT type, so every host-pointer import (how the compositor shows a guest screen window, wlroots 0005/0010) had no memory type.
@@ -1117,11 +1121,11 @@ loss left the queue lost for good (`fe: gpuq lost=1`, `sub=done` frozen for 830 
 - **0141** a failed sparse bind or unbind loses its own device (`radv_ps5_device_lost_{mark,test,forget}`, keyed by winsys, in `radv_ps5_prt.c`; kept out of `struct radv_ps5_winsys`, whose header is hashed into
   the RADV cache id) and no longer clears the shared PRT aperture or marks the process's one queue lost; host test `tests/radv-prt-isolation.c` (the real `radv_ps5_prt.c` over mocked SDK calls).
 - **0142** queue recovery (`radv_ps5_queue_recover.h` has the design). A lost queue (a stall of `RADV_PS5_STALL_NS`, AGC refusing a submission, no memory for a job) used to be lost for the life of the process. Now, and only
-  after a loss: the feeder has dropped what was published (bounded wait), the queue gets a **new ring and a new completion marker** (the old ones are kept, never reused or freed: a GPU that was only wedged may still run
+  after a loss: the feeder has dropped what was published (bounded wait), the queue gets a **new ring and a new completion marker** (the old ones are kept until the next recovery, which takes them, 0218: a GPU that was only wedged may still run
   the old words and write the old marker), the sequence numbers go on (completed := submitted), the deferred frees of the lost queue stay resident, the tessellation/off-chip state AGC holds is forgotten, every **device with a
   published, unfinished submission is lost** (the stall records name it; the others had nothing in flight and go on), and a **probe** (the GPU clock packet, submitted through AGC and waited for) must land before the queue is let
   go: the GPU runs in order, so a probe that lands also proves nothing of the old queue still runs. A probe that does not land leaves the queue lost and is retried (the ring was already swapped: no second swap). The generation
-  (`ps5wl_radv_queue_generation`) counts recoveries; at most 3 per process (each keeps a 16 MiB ring and a marker page). `ps5wl_radv_gpu_retire_state()` (-1 after a loss) goes back to normal when a recovery succeeded.
+  (`ps5wl_radv_queue_generation`) counts recoveries; at most 3 per process (together they keep one more 16 MiB ring and marker page). `ps5wl_radv_gpu_retire_state()` (-1 after a loss) goes back to normal when a recovery succeeded.
   Triggers: the winsys arms a background recovery when it marks the queue lost (after 1 s, 5 s, 15 s), and the compositor calls `ps5wl_radv_queue_recover()` when its renderer is lost (it also reads `ps5wl_radv_queue_lost()`).
   gpud drops its own lost latch when the generation changes (`gpud_gpu_retire_state`), so guest windows can be released and the HALT can complete again.
   **Kill switch: `PS5WL_RADV_QUEUE_RECOVERY=0`** (read at every attempt, by the arm and by the exports) makes a lost queue lost for good again, exactly as before. The normal queue creation (`radv_ps5_queue_create`,

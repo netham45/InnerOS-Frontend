@@ -15,13 +15,13 @@ tar -xf "$1" -C "$m/unpack"; mv "$m/unpack/$3" "$m/src"; rmdir "$m/unpack"; tar 
 for p in "$m/recipe/$4"/mesa/*.patch "$pw"/deps/mesa/patches/*.patch "$k"/testbed/vm/mesa-patches/*.patch; do
     patch -d "$m/src" --batch -p1 -i "$p" > /dev/null || { echo "$p does not apply" >&2; exit 1; }
 done
-digest=$(cat "$1" "$2" deps/mesa/patches/*.patch "$k"/testbed/vm/mesa-patches/*.patch | sha256sum | cut -d' ' -f1)
+digest=$(cat "$1" "$2" deps/mesa/patches/*.patch "$k"/testbed/vm/mesa-patches/*.patch .github/ci/gpud-host.sh | sha256sum | cut -d' ' -f1)
 if [ "$(cat "$m/install/.digest" 2>/dev/null)" != "$digest" ]; then
     rm -rf "$m/build" "$m/install"
     printf "[binaries]\nllvm-config = 'llvm-config-19'\n" > "$m/native.ini"
     meson setup "$m/build" "$m/src" --native-file "$m/native.ini" --prefix="$m/install" --libdir=lib --buildtype=release -Db_ndebug=true --wrap-mode=nofallback \
-        -Dauto_features=disabled -Dgallium-drivers=zink -Dvulkan-drivers=swrast -Dplatforms=x11 -Degl-native-platform=surfaceless -Degl=enabled -Dgbm=disabled \
-        -Dglx=dri -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dllvm=enabled -Dshared-llvm=enabled -Dzlib=enabled -Dshader-cache=disabled \
+        -Dc_args=-DPS5WL_PS5_SCANOUT=1 -Dcpp_args=-DPS5WL_PS5_SCANOUT=1 -Dauto_features=disabled -Dgallium-drivers=zink -Dvulkan-drivers=swrast -Dplatforms=x11 -Degl-native-platform=surfaceless -Degl=enabled -Dgbm=disabled \
+        -Dglx=dri -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dllvm=enabled -Dshared-llvm=enabled -Dzlib=enabled -Dshader-cache=enabled \
         -Dexpat=disabled -Dxmlconfig=disabled -Dbuild-tests=false -Dvulkan-layers= -Dvideo-codecs= -Dlibunwind=disabled -Dzstd=disabled -Dvalgrind=disabled
     ninja -C "$m/build" install > "$m/build.log" || { grep -m10 -A5 'error:' "$m/build.log"; exit 1; }
     cp "$m/src/include/GL/mesa_glinterop.h" "$m/install/include/GL/"
@@ -30,9 +30,17 @@ fi
 export PKG_CONFIG_PATH="$m/install/lib/pkgconfig" CPATH="$m/install/include" LD_LIBRARY_PATH="$m/install/lib"
 export VK_DRIVER_FILES="$m/install/share/vulkan/icd.d/lvp_icd.x86_64.json"
 export EGL_PLATFORM=surfaceless MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=true
+export MESA_SHADER_CACHE_DISABLE=true    # a test that wants stored shaders asks for them, in a directory of its own
 # shellcheck disable=SC2086
 PS5WL_BUILD_ENV=1 JOBS=$(nproc) python3 gpu-server/build.py host --virgl-gl $san
 build=build/gpud/host${san:+-sanitize}
 meson configure "$build" -Dvenus_driver_dir="$m/src"
+if [ -n "$san" ]; then
+    # not alignment: list_for_each_entry computes the "container" of a list's head, which is no such struct
+    args=$(meson introspect "$build" --buildoptions | python3 -c "
+import json, shlex, sys
+print(shlex.join(next(o['value'] for o in json.load(sys.stdin) if o['name'] == 'c_args') + ['-fno-sanitize=alignment']))")
+    meson configure "$build" -Dc_args="$args"
+fi
 # shellcheck disable=SC2086
 meson test -C "$build" --print-errorlogs --timeout-multiplier 3 ${TESTS:-}

@@ -557,11 +557,14 @@ main(void)
    __atomic_fetch_add(&radv_ps5_feeder.published, 1, __ATOMIC_RELEASE);
    CHECK(!radv_ps5_queue_recover(&the_queue));
    CHECK(the_queue.ring.cpu == ring1 && radv_ps5_recover_swaps == 1);
+   CHECK(!was_freed(ring0) && !was_freed((const void *)marker0));    /* the ring it had taken is still there for the next attempt */
    __atomic_fetch_add(&radv_ps5_feeder.finished, 1, __ATOMIC_RELEASE);
    puts("feeder busy: gives up after the drain time, nothing swapped");
 
-   /* ---- 5. the queue recovers when asked (the compositor's call) ... */
+   /* ---- 5. the queue recovers when asked (the compositor's call), on the ring and marker the first recovery put aside: no more memory ... */
+   const unsigned live = mem_live;
    CHECK(ps5wl_radv_queue_recover() == 1 && ps5wl_radv_queue_generation() == 2 && !ps5wl_radv_queue_lost());
+   CHECK(the_queue.ring.cpu == ring0 && the_queue.marker == marker0 && mem_live == live);
    {
       const int rc = device_submit(2, 100, &seq);   /* device 2 had nothing in flight: it goes on */
       if (rc != 0)
@@ -571,6 +574,7 @@ main(void)
    /* ... a third time ... */
    radv_ps5_queue_mark_lost(&the_queue);
    CHECK(wait_lost(false, 5000) && ps5wl_radv_queue_generation() == 3 && radv_ps5_recover_swaps == 3);
+   CHECK(the_queue.ring.cpu == ring1 && mem_live == live);
    /* ... and no more than RADV_PS5_RECOVER_MAX swaps: the fourth loss stays lost */
    radv_ps5_queue_mark_lost(&the_queue);
    usleep(500000);

@@ -289,6 +289,16 @@ if not meson.is_cross_build()
         export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
       # A Venus producer and a GL consumer over the same guest pages, through gpud-host's vtest socket: a pixel check (tests/vtest-venus-gl-pages.c).
       if get_option('virgl_gl')
+        # vrend's PS5 paths in this process: a Vulkan window's image read by OpenGL and by a second Vulkan program, and a guest texture handed to the
+        # compositor, each over guest pages (tests/venus-alias-pages.c, tests/zink-export-pages.c).
+        foreach pages : ['venus-alias-pages', 'zink-export-pages']
+          test(pages, executable(pages + '-test', 'tests' / pages + '.c', link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args,
+            include_directories: ps5_host_inc, dependencies: deps, export_dynamic: true, override_options: ['b_ndebug=false']),
+            env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
+        endforeach
+        # Zink alone with the server's part played by the test: storage, probe, export, a guest's linear image (Mesa 0198, 0205, 0215).
+        test('zink-guest-storage', executable('zink-guest-storage-test', '../deps/mesa/tests/zink-guest-storage.c',
+          dependencies: [dependency('egl'), dependency('glesv2'), cc.find_library('dl', required: false)], export_dynamic: true), timeout: 120)
         test('vtest-venus-gl-pages', executable('vtest-venus-gl-pages', 'tests/vtest-venus-gl-pages.c', link_with: venus_wire,
           include_directories: inc, override_options: ['b_ndebug=false']), args: [gpud_host], timeout: 120)
       endif

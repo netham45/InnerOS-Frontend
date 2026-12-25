@@ -1,0 +1,98 @@
+radv/ps5: a second queue recovery takes the first one's ring
+
+Every recovery of a lost queue allocated another 16 MiB ring from direct memory and kept the old one for good. The probe that ends a
+recovery runs after everything the GPU had been handed, so the ring and marker it put aside are idle by the next loss: that one takes them.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1731,7 +1731,7 @@ static simple_mtx_t radv_ps5_recover_loc
+-static unsigned radv_ps5_recover_swaps;   /* rings swapped so far: each keeps the old ring and marker page for good */
++static unsigned radv_ps5_recover_swaps;   /* rings swapped so far: the old ring and marker page wait for the next swap */
+ static bool radv_ps5_recover_fresh;       /* the ring and marker were swapped and the probe has not landed yet */
+ static unsigned radv_ps5_queue_generation_n;
+-static struct radv_ps5_memory radv_ps5_quarantine[2 * RADV_PS5_RECOVER_MAX];
++static struct radv_ps5_memory radv_ps5_quarantine[2];
+ static unsigned radv_ps5_quarantine_n;
+ 
+ static bool
+@@ -1772,7 +1772,7 @@ radv_ps5_queue_recover(struct radv_ps5_q
+    }
+    bool recovered = false;
+    struct radv_ps5_memory ring = {.physical = -1}, marker = {.physical = -1};
+-   bool have_ring = false, have_marker = false, locked = false;
++   bool have_ring = false, have_marker = false, locked = false, reused = false;
+    unsigned guilty = 0;
+    uint64_t submitted = 0, completed = 0;
+    simple_mtx_lock(&radv_ps5_recover_lock);
+@@ -1787,12 +1787,20 @@ radv_ps5_queue_recover(struct radv_ps5_q
+       }
+       fprintf(stderr, "radv/ps5: queue lost: recovering (generation %u)\n", radv_ps5_queue_generation_n + 1);
+       /* The new ring and marker first: nothing is touched when they cannot be had. */
+-      have_ring = radv_ps5_memory_alloc(RADV_PS5_RING_BYTES, RADV_PS5_LARGE_BYTES, true, &ring);
++      if (radv_ps5_quarantine_n) {
++         /* The last recovery's probe ran after everything the GPU had been handed: nothing reads its old ring or writes its old marker any more. */
++         marker = radv_ps5_quarantine[--radv_ps5_quarantine_n];
++         ring = radv_ps5_quarantine[--radv_ps5_quarantine_n];
++         have_ring = have_marker = reused = true;
++      } else {
++         have_ring = radv_ps5_memory_alloc(RADV_PS5_RING_BYTES, RADV_PS5_LARGE_BYTES, true, &ring);
++      }
+       uint64_t marker_bytes = RADV_PS5_PAGE_BYTES;
+ #if defined(__PROSPERO__) && PS5WL_PF
+       marker_bytes += RADV_PS5_PF_SLOTS * RADV_PS5_PF_STAMP_BYTES;
+ #endif
+-      have_marker = have_ring && radv_ps5_memory_alloc(marker_bytes, RADV_PS5_PAGE_BYTES, true, &marker);
++      if (!have_marker)
++         have_marker = have_ring && radv_ps5_memory_alloc(marker_bytes, RADV_PS5_PAGE_BYTES, true, &marker);
+       if (!have_marker) {
+          fprintf(stderr, "radv/ps5: queue recovery: no memory for a new ring\n");
+          goto out;
+@@ -1816,7 +1824,7 @@ radv_ps5_queue_recover(struct radv_ps5_q
+       submitted = p_atomic_read(&queue->submitted_seq);
+       completed = radv_ps5_queue_poll(queue);
+       guilty = radv_ps5_queue_mark_guilty(queue, completed, submitted);
+-      /* The old ring and marker stay as they are, for good. */
++      /* The old ring and marker stay as they are until the next recovery. */
+       radv_ps5_quarantine[radv_ps5_quarantine_n++] = queue->ring;
+       radv_ps5_quarantine[radv_ps5_quarantine_n++] = queue->marker_memory;
+       simple_mtx_lock(&queue->deferred_lock);
+@@ -1858,10 +1866,15 @@ radv_ps5_queue_recover(struct radv_ps5_q
+ out:
+    if (locked)
+       simple_mtx_unlock(&queue->submit_lock);
+-   if (have_marker)
+-      radv_ps5_memory_free(&marker);
+-   if (have_ring)
+-      radv_ps5_memory_free(&ring);
++   if (reused && have_ring) { /* not taken into use: still the next recovery's */
++      radv_ps5_quarantine[radv_ps5_quarantine_n++] = ring;
++      radv_ps5_quarantine[radv_ps5_quarantine_n++] = marker;
++   } else {
++      if (have_marker)
++         radv_ps5_memory_free(&marker);
++      if (have_ring)
++         radv_ps5_memory_free(&ring);
++   }
+    simple_mtx_unlock(&radv_ps5_recover_lock);
+    return recovered;
+ }
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_queue_recover.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_queue_recover.h
+@@ -5,7 +5,7 @@
+  * ... waited_ms=805486") and the compositor could not even be quit.  amdgpu, after a reset, loses the guilty context, resubmits or drops the innocent jobs and carries on.  Here, when the
+  * queue is lost (and not before, and only if PS5WL_RADV_QUEUE_RECOVERY is not 0):
+  *   1. the feeder has dropped everything published (a lost queue runs nothing; it is waited for, bounded);
+- *   2. under the submit lock the queue gets a NEW ring and a NEW completion marker (the old ones are kept, never reused and never freed: a GPU that was only wedged may still run the old
++ *   2. under the submit lock the queue gets a NEW ring and a NEW completion marker (the old ones are kept until the next recovery, which takes them: a GPU that was only wedged may still run the old
+  *      words and write the old marker), the sequence numbers go on from where they were (completed := submitted: the dropped submissions are over), the in-flight records and the
+  *      tessellation / off-chip state AGC holds are forgotten, the deferred frees of the lost queue are left resident for good;
+  *   3. every device that had a published, unfinished submission is lost (radv_ps5_device_lost_mark: its binds and submits answer VK_ERROR_DEVICE_LOST); the others, with nothing in flight,
+@@ -16,7 +16,7 @@
+  * probe checks it every time.  The generation counts the recoveries (ps5wl_radv_queue_generation).
+  *
+  * Triggers: the winsys itself arms a background recovery when the queue is marked lost (radv_ps5_queue_recovery_arm: after 1 s, 5 s and 15 s), and the compositor asks for one
+- * (ps5wl_radv_queue_recover) when its renderer was lost. At most RADV_PS5_RECOVER_MAX recoveries per process (each keeps a 16 MiB ring and a marker page). Kill switch:
++ * (ps5wl_radv_queue_recover) when its renderer was lost. At most RADV_PS5_RECOVER_MAX recoveries per process (together they keep one more 16 MiB ring and marker page). Kill switch:
+  * PS5WL_RADV_QUEUE_RECOVERY=0 (read at every attempt) makes the queue lost for good again, exactly as before this patch. Normal start-up (radv_ps5_queue_create) is untouched.
+  * This header is only included by winsys .c files: it is not part of the RADV cache id. */
+ #ifndef RADV_PS5_QUEUE_RECOVER_H

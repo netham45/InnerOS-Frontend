@@ -3,9 +3,10 @@
 #define _GNU_SOURCE
 #include "ps5wl_vulkan.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-void *ps5wl_vulkan_symbol(const char *name) { (void)name; return NULL; }
+void *ps5wl_vulkan_symbol(const char *name) { return dlsym(RTLD_DEFAULT, name); }   /* what a test exports in RADV's place, else NULL */
 int pthread_getthreadid_np(void) { return (int)syscall(SYS_gettid); }

@@ -368,6 +368,80 @@ void wire_free_memory(struct wire *w, const struct wire_ids *ids, uint64_t id)
     end(w, &enc);
 }
 
+void wire_shared_image(struct wire *w, const struct wire_ids *ids, uint64_t id, uint32_t format, uint32_t width, uint32_t height, uint64_t pitch)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const uint64_t linear = 0;
+    const VkSubresourceLayout plane = { .rowPitch = pitch };
+    const VkExternalMemoryImageCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                                       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
+    const VkImageDrmFormatModifierListCreateInfoEXT list = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .pNext = &external,
+                                                             .drmFormatModifierCount = 1, .pDrmFormatModifiers = &linear };
+    const VkImageDrmFormatModifierExplicitCreateInfoEXT rows = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .pNext = &external,
+                                                                 .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &plane };
+    const VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = pitch ? (const void *)&rows : &list,
+                                     .imageType = VK_IMAGE_TYPE_2D, .format = (VkFormat)format, .extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+                                     .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkImage image = (VkImage)H(id);
+    vn_encode_vkCreateImage(&enc, 0, (VkDevice)H(ids->device), &info, NULL, &image);
+    end(w, &enc);
+}
+
+void wire_pages_buffer(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t memory, uint32_t res_id, uint64_t size, uint32_t type)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+                                     .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buffer = (VkBuffer)H(id);
+    vn_encode_vkCreateBuffer(&enc, 0, device, &bci, NULL, &buffer);
+    const VkImportMemoryResourceInfoMESA import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA, .resourceId = res_id };
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = size, .memoryTypeIndex = type };
+    VkDeviceMemory object = (VkDeviceMemory)H(memory);
+    vn_encode_vkAllocateMemory(&enc, 0, device, &mai, NULL, &object);
+    vn_encode_vkBindBufferMemory(&enc, 0, device, buffer, object, 0);
+    end(w, &enc);
+}
+
+void wire_copy_image(struct wire *w, const struct wire_ids *ids, uint64_t image, uint64_t buffer, uint32_t width, uint32_t height, int to_image, int first)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkCommandBuffer cb = (VkCommandBuffer)H(ids->cb[1]);
+    const VkImage object = (VkImage)H(image);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vn_encode_vkBeginCommandBuffer(&enc, 0, cb, &bi);
+    const VkImageSubresourceRange whole = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 };
+    const VkImageMemoryBarrier take = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        .oldLayout = first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = first ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
+                                        .dstQueueFamilyIndex = first ? VK_QUEUE_FAMILY_IGNORED : 0, .image = object, .subresourceRange = whole };
+    vn_encode_vkCmdPipelineBarrier(&enc, 0, cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &take);
+    const VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { width, height, 1 } };
+    if (to_image) vn_encode_vkCmdCopyBufferToImage(&enc, 0, cb, (VkBuffer)H(buffer), object, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    else vn_encode_vkCmdCopyImageToBuffer(&enc, 0, cb, object, VK_IMAGE_LAYOUT_GENERAL, (VkBuffer)H(buffer), 1, &region);
+    const VkImageMemoryBarrier give = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = 0, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT, .image = object, .subresourceRange = whole };
+    vn_encode_vkCmdPipelineBarrier(&enc, 0, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &give);
+    vn_encode_vkEndCommandBuffer(&enc, 0, cb);
+    const VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkResetFences(&enc, 0, device, 1, &fence);
+    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, fence);
+    vn_encode_vkWaitForFences(&enc, 0, device, 1, &fence, VK_TRUE, UINT64_MAX);
+    end(w, &enc);
+}
+
+void wire_destroy_buffer(struct wire *w, const struct wire_ids *ids, uint64_t id)
+{
+    struct vn_cs_encoder enc = begin(w);
+    vn_encode_vkDestroyBuffer(&enc, 0, (VkDevice)H(ids->device), (VkBuffer)H(id), NULL);
+    end(w, &enc);
+}
+
 void wire_teardown(struct wire *w, const struct wire_ids *ids)
 {
     struct vn_cs_encoder enc = begin(w);

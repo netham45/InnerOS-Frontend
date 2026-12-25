@@ -1,0 +1,43 @@
+radv/ps5: what the driver holds for a Venus context
+
+ps5wl_radv_context_bytes: query and descriptor pools, upload buffers, shaders and command streams of a context's devices. The GPU server
+adds it to the heap usage a game reads (VK_EXT_memory_budget), which counted the game's own allocations alone.
+
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -10,6 +10,7 @@
+ 		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
++		ps5wl_radv_context_bytes;
+ 		ps5wl_radv_prt_state;
+ 		ps5wl_radv_sce_state;
+ 		ps5wl_radv_obj_state;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1226,6 +1226,25 @@ radv_ps5_winsys_destroy(struct radeon_wi
+    free(rws);
+ }
+ 
++/* What the driver itself holds for the devices of a Venus context (query and descriptor pools, upload buffers, shaders, command streams): the
++ * application did not allocate it, and its budget counts it as used, as amdgpu's does. */
++__attribute__((visibility("default"))) uint64_t ps5wl_radv_context_bytes(uint32_t ctx);
++__attribute__((visibility("default"))) uint64_t
++ps5wl_radv_context_bytes(uint32_t ctx)
++{
++   uint64_t bytes = 0;
++   simple_mtx_lock(&radv_ps5_devices_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
++      const struct radv_ps5_winsys *const ws = radv_ps5_devices[i];
++      if (!ws || !__atomic_load_n(&ws->venus, __ATOMIC_ACQUIRE) || __atomic_load_n(&ws->owner_ctx, __ATOMIC_ACQUIRE) != ctx)
++         continue;
++      for (unsigned c = 1; c < 4; c++)
++         bytes += p_atomic_read(&radv_ps5_pri[i].bytes[c]);
++   }
++   simple_mtx_unlock(&radv_ps5_devices_lock);
++   return bytes;
++}
++
+ __attribute__((visibility("default"))) int
+ ps5wl_radv_memory_by_device(char *out, size_t size)
+ {

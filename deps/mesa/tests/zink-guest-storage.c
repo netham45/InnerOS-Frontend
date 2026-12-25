@@ -385,9 +385,9 @@ main(void)
       free(screen);
    }
 
-   /* 8. a guest program's linear image: 700x500 at 4 bytes a pixel, in whole 16 KiB units as the guest gives them */
+   /* 8. a guest program's linear image: 704x500 at 4 bytes a pixel (rows of a pitch every driver keeps), in whole 16 KiB units as the guest gives them */
    {
-      const int w = 700, h = 500;
+      const int w = 704, h = 500;
       static const struct { GLenum internal, format, type; uint32_t vk; } formats[] = {
          {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 37 /* R8G8B8A8_UNORM */},
          {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 64 /* A2B10G10R10_UNORM_PACK32 */},

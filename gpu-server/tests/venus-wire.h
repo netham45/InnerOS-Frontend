@@ -64,6 +64,15 @@ void wire_image_size_query(struct wire *w, const struct wire_ids *ids, uint32_t 
 uint64_t wire_image_size_reply(const void *reply, size_t size);
 void wire_image_layout_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
 uint64_t wire_image_layout_reply(const void *reply, size_t size, uint64_t *offset, uint64_t *bytes);   /* the row pitch */
+/* The same image for programs that also copy (tests/venus-alias-pages.c).  pitch 0: as the program that draws it makes it, a list of LINEAR alone;
+ * else as another program that was given the image describes it: LINEAR rows of `pitch` bytes. */
+void wire_shared_image(struct wire *w, const struct wire_ids *ids, uint64_t id, uint32_t format, uint32_t width, uint32_t height, uint64_t pitch);
+/* A buffer `id` of `size` bytes to copy to and from, over the guest pages of resource `res_id` (memory object `memory`) */
+void wire_pages_buffer(struct wire *w, const struct wire_ids *ids, uint64_t id, uint64_t memory, uint32_t res_id, uint64_t size, uint32_t type);
+/* cb[1] copies the packed 4-byte pixels of the buffer to the whole image (to_image) or back, taking the image over from the other users of its memory
+ * and handing it back, or, with first, making its layout; submitted with the fence (reset first) and waited for */
+void wire_copy_image(struct wire *w, const struct wire_ids *ids, uint64_t image, uint64_t buffer, uint32_t width, uint32_t height, int to_image, int first);
+void wire_destroy_buffer(struct wire *w, const struct wire_ids *ids, uint64_t id);
 /* destroy the objects of wire_objects, then the device and the instance */
 void wire_teardown(struct wire *w, const struct wire_ids *ids);
 

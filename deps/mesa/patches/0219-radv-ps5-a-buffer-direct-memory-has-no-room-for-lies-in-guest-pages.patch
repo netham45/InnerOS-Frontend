@@ -1,0 +1,84 @@
+radv/ps5: a buffer direct memory has no room for lies in guest pages
+
+The compositor's device and the process queue's oversized command streams allocate from the direct memory left to the console's side,
+which is small and gets cut up. When neither one block nor scattered pieces are to be had, take a block of the process heap's guest pages
+and map it at the buffer's address. Images scanned out as one contiguous block are not served.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -589,6 +589,8 @@ radv_ps5_find_free_direct(UNUSED void *d
+    return true;
+ }
+ 
++static bool radv_ps5_memory_alloc_guest_block(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out);
++
+ /* Sample on the compositor diagnostic worker, not on the BO hot path. */
+ __attribute__((visibility("default"))) uint64_t ps5wl_radv_direct_free_total(int *complete);
+ 
+@@ -964,7 +966,8 @@ radv_ps5_memory_alloc_bo(uint64_t bytes,
+       struct radv_ps5_direct_piece largest;
+       const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
+       const bool try_scatter = scatter && !window32;
+-      const bool mapped = try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out);
++      const bool mapped = (try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out)) ||
++                          ((scatter || window32) && radv_ps5_memory_alloc_guest_block(bytes, alignment, window32, out));
+       fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
+                       " rc=0x%08x scatter=%u scattered_pieces=%u\n",
+               bytes, alignment, free, (unsigned)allocated, (unsigned)try_scatter, out->piece_count);
+@@ -1196,6 +1199,8 @@ radv_ps5_memory_alloc_replayable(uint64_
+ extern int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va) __attribute__((weak));
+ extern void ps5wl_arena_free(void *va, uint64_t size) __attribute__((weak));
+ extern int ps5wl_arena_device(void) __attribute__((weak));
++extern void *ps5wl_guest_block_alloc(uint64_t bytes) __attribute__((weak));
++extern void ps5wl_guest_block_free(void *block) __attribute__((weak));
+ /* 1 when a second mapping of bytes keeps the console's page-table pool above its floor (the check the server's own guest mappings make),
+  * 0: refuse it. Every alias RADV maps of arena memory at an address of its own (32-bit window, capture/replay, placed map) asks first. */
+ extern int ps5wl_gpu_map_room(uint64_t bytes) __attribute__((weak));
+@@ -1357,10 +1362,35 @@ radv_ps5_memory_free_arena(struct radv_p
+          radv_ps5_va_release(memory->granule, memory->granules);
+       }
+    }
+-   ps5wl_arena_free(memory->arena, memory->bytes);
++   if (memory->guest_block)
++      ps5wl_guest_block_free(memory->arena);
++   else
++      ps5wl_arena_free(memory->arena, memory->bytes);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
++/* A buffer of a device outside the arena (the compositor's, the queue's oversized command streams) that direct memory has no room for: whole blocks of
++ * the process heap's guest pages, mapped again where the buffer has to lie. */
++static bool
++radv_ps5_memory_alloc_guest_block(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
++{
++   if (!ps5wl_guest_block_alloc || !ps5wl_guest_block_free)
++      return false;
++   bytes = align64(bytes, RADV_PS5_ARENA_GRANULE);
++   alignment = MAX2(alignment, RADV_PS5_ARENA_GRANULE);
++   if (!radv_ps5_arena_alias_room(bytes))
++      return false;
++   void *const block = ps5wl_guest_block_alloc(bytes);
++   if (!block)
++      return false;
++   *out = (struct radv_ps5_memory){.cpu = block, .bytes = bytes, .physical = -1, .arena = block, .guest_block = true};
++   if (window32 ? radv_ps5_arena_alias_window(out, alignment, 0) : radv_ps5_arena_alias_region(out, alignment, 0))
++      return true;
++   ps5wl_guest_block_free(block);
++   *out = (struct radv_ps5_memory){.physical = -1};
++   return false;
++}
++
+ /* ------------------------------------------------------------ sparse ranges */
+ 
+ /* Sparse resources use the kernel aperture's nonresident GPU PTEs. */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -75,6 +75,8 @@ struct radv_ps5_memory {
+     * ps5wl_arena_free. cpu is the same address, or an alias of the same pages in the window's arena (window_replay) or in the
+     * device-memory region (granule, granules). physical is -1: the pages are found behind the address (radv_ps5_va_direct_extent). */
+    void *arena;
++   /* arena is a block of the process heap's guest pages instead (ps5wl_guest_block_alloc), given back with ps5wl_guest_block_free. */
++   bool guest_block;
+    /* The creator's priority class (radv_ps5_pri_class) and the device's counters it is counted in, while the buffer counts (radv_ps5_buffer_create); NULL: not counted. */
+    struct radv_ps5_pri_acct *pri_acct;
+    uint8_t pri_class;
