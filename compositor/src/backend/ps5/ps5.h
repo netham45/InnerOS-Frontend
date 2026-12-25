@@ -39,6 +39,11 @@ int sceKernelDeleteEqueue(struct kevent *);
 int sceVideoOutOpen(int, int, int, const void *);
 int sceVideoOutClose(int);
 int sceVideoOutGetResolutionStatus(int, struct ps5_video_resolution_status *);
+struct ps5_video_output_status;
+int sceVideoOutGetOutputStatus(int, struct ps5_video_output_status *);
+int sceVideoOutIsOutputSupported(int, uint64_t mode, const void *options, void *reserved, uint64_t reserved1);   /* 10.60: the last two must be 0 */
+int sceVideoOutConfigureOutput(int, uint64_t mode, const void *options, void *reserved, uint64_t reserved1);
+int sceVideoOutWaitVblank(int);
 int sceVideoOutAddFlipEvent(struct kevent *, int, void *);
 int sceVideoOutSetFlipRate(int, int);
 int sceVideoOutSubmitFlip(int, int, uint32_t, int64_t);

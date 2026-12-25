@@ -84,6 +84,7 @@ int ps5_display_queued_index(const struct ps5_display *d);   /* -1: nothing queu
 void ps5_display_wake(struct ps5_display *d);
 unsigned ps5_display_displayed(const struct ps5_display *d);
 uint64_t ps5_display_period_ns(const struct ps5_display *d);
+void ps5_display_set_period(struct ps5_display *d, uint64_t period_ns);   /* the display's refresh rate changed */
 uint64_t ps5_display_last_flip_ns(const struct ps5_display *d);
 /* Time of the last ps5_display_guest_present (0: none). */
 uint64_t ps5_display_last_guest_present_ns(const struct ps5_display *d);

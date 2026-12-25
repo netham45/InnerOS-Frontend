@@ -48,5 +48,20 @@ int main(void)
 	}
 	assert(ps5wl_display_description(raw, sizeof(raw), out, sizeof(out)));
 	assert(!strcmp(out, "monitor:AVX:0036:AVT GC573"));
+	assert(ps5wl_edid_has_2160p(raw, sizeof(raw)));         /* its first timing is 3840x2160 */
+
+	/* 2160p only as a CTA video code, and only in the 4:2:0 list. */
+	memset(raw, 0, sizeof(raw));
+	assert(!ps5wl_edid_has_2160p(raw, sizeof(raw)));
+	memset(e + 1, 0xff, 6);
+	seal(e);
+	e[128] = 2; e[128 + 2] = 4 + 3 + 3;
+	e[128 + 4] = 2 << 5 | 2; e[128 + 5] = 0x80 | 16; e[128 + 6] = 63;               /* 1080p60, 1080p120 */
+	e[128 + 7] = 7 << 5 | 2; e[128 + 8] = 14; e[128 + 9] = 16;
+	assert(!ps5wl_edid_has_2160p(raw, sizeof(raw)));
+	e[128 + 9] = 97;
+	assert(ps5wl_edid_has_2160p(raw, sizeof(raw)));
+	e[128 + 9] = 16; e[128 + 6] = 97;
+	assert(ps5wl_edid_has_2160p(raw, sizeof(raw)));
 	return 0;
 }

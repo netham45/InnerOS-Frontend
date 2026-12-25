@@ -38,9 +38,17 @@ Idle hardware reflips also set wlroots' `output.frame_pending`. Completion
 clears it through `wlr_output_send_frame`, preventing client damage from
 scheduling an idle render while VideoOut already has a pending flip.
 
+At start, after a VideoOut recovery and when a system event changed VideoOut's
+answers, the backend asks for 119.88 Hz (`ps5_video_rate_ask` in `video_mode.h`).
+VideoOut grants it only to a title whose `param.json` has `attribute3` 0x40. The
+rate counts only when the measured refresh follows, and 2160p goes before it: a
+display that has 120 Hz only at a lower resolution stays at 2160p and 59.94 Hz.
+The output's mode tells the guest, whose display then lists both rates; a 60 Hz
+guest mode doesn't switch the display, each of its frames is on for two refreshes.
+
 The idle reflip is submitted late in an otherwise idle interval (the fixed
-4 ms lead in `backend.c`). While guest scanout frames are arriving within two
-VideoOut periods, the idle watchdog defers the reflip and rechecks after one
+4 ms lead in `backend.c`), on a 120 Hz display at every second refresh. While guest scanout frames are arriving within two
+VideoOut periods (at least two of a 60 Hz display), the idle watchdog defers the reflip and rechecks after one
 period: an idle flip cannot occupy the hardware slot needed by the next guest
 frame. If the guest stops, the watchdog restores regular hardware flips.
 Zero-copy `done` is sent after the render pass releases its image, not after

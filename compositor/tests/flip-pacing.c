@@ -8,6 +8,60 @@
 #define MS 1000000ull
 #define PERIOD_60HZ_NS 16666667ull
 
+/* The display thread (display_thread.c) over a VideoOut that refreshes every `period`: a guest presents every `step`, up to 1 ms early or late, 3 ms before a refresh
+ * (guest_clock.h), our composite takes 1 ms.  Every frame must be on screen `refreshes` after the one before, and no idle flip may come between; after the last
+ * one the idle flips keep VideoOut going at about 60 a second. */
+static void steady(uint64_t period, uint64_t step, unsigned refreshes)
+{
+    enum { FRAMES = 600 };
+    const uint64_t tick = 50000, lead = 4 * MS, t0 = 1000 * MS;
+    struct ps5_flip_pacing p;
+    uint64_t idle_due = 0, last_present = 0, flip_at = 0, last_seen = 0, last_flip = 0;
+    unsigned presented = 0, composed = 0, seen = 0, idles = 0, state = 1, queued = 0;
+    int in_flight = 0, idle = 0;
+    uint64_t next = t0 + 20 * period - 3 * MS, ready = 0;
+
+    ps5_flip_pacing_init(&p, period);
+    for (uint64_t t = t0; t < t0 + 20 * period + FRAMES * step + 500 * MS; t += tick) {
+        if (in_flight && t >= flip_at) {
+            in_flight = 0;
+            last_flip = flip_at;
+            ps5_flip_pacing_flip(&p, flip_at);
+            if (!idle) {
+                if (++seen > 10) assert(flip_at - last_seen == refreshes * period);
+                last_seen = flip_at;
+            }
+            if (!queued) idle_due = t + (uint64_t)ps5_flip_idle_delay_ms(&p, t, lead) * MS;
+        }
+        if (presented < FRAMES && t >= next) {
+            last_present = t;
+            ready = t + MS;
+            presented++;
+            state = state * 1103515245u + 12345u;
+            next = t0 + 20 * period + presented * step - 3 * MS + (state >> 16) % (2 * MS) - MS;
+        }
+        if (composed < presented && t >= ready) { composed++; queued++; }
+        assert(queued <= 1);
+        if (queued && !in_flight) {
+            queued = 0; in_flight = 1; idle = 0;
+            flip_at = t0 + ((t + MS / 10 - t0) / period + 1) * period;
+        }
+        if (idle_due && t >= idle_due) {
+            idle_due = 0;
+            if (ps5_flip_guest_active(last_present, t, p.period_ns)) {
+                idle_due = t + (p.period_ns + 999999) / 1000000 * MS;
+            } else if (!in_flight && !queued) {
+                in_flight = 1; idle = 1;
+                if (presented > 10) { assert(presented == FRAMES); idles++; }
+                flip_at = t0 + ((t + MS / 10 - t0) / period + 1) * period;
+            }
+        }
+        if (!last_flip && !in_flight) { in_flight = 1; idle = 1; flip_at = t0 + period; }
+    }
+    assert(seen == FRAMES);
+    assert(idles >= 25 && idles <= 32);
+}
+
 int main(void)
 {
     struct ps5_flip_pacing p;
@@ -33,7 +87,10 @@ int main(void)
     ps5_flip_pacing_init(&p, 8341675);
     for (unsigned i = 0; i <= 80; i++) ps5_flip_pacing_flip(&p, 1000 * MS + i * 8330000ull);
     assert(p.period_ns > 8329000ull && p.period_ns < 8331000ull);
-    assert(ps5_flip_idle_delay_ms(&p, p.last_flip_ns, 4 * MS) == 4);
+    assert(ps5_flip_idle_delay_ms(&p, p.last_flip_ns, 4 * MS) == 12);            /* for the second refresh: 16.66 - 4 */
+    steady(8341675, 8341675, 1);
+    steady(8341675, 2 * 8341675, 2);                                             /* a 60 fps guest on a 120 Hz display */
+    steady(16683350, 16683350, 1);
     /* A steady 25 ms stream never has an idle flip in flight at its next
      * arrival; if the stream stops, the watchdog restores hardware re-flips. */
     uint64_t guest = 1000 * MS;

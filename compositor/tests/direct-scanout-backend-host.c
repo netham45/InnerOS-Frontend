@@ -153,6 +153,21 @@ int sceVideoOutAddFlipEvent(struct kevent *q, int v, void *u) { (void)q; (void)v
 int sceVideoOutSetFlipRate(int v, int r) { (void)v; (void)r; return 0; }
 int sceVideoOutGetFlipStatus(int v, void *status) { (void)v; memset(status, 0, 128); return 0; }
 int sceVideoOutGetHdmiRawEdid_(void *edid, size_t size) { (void)edid; (void)size; return -1; }
+/* The display takes 119.88 Hz once has_120 is set. */
+static atomic_bool has_120;
+static bool is_120;
+int sceVideoOutIsOutputSupported(int v, uint64_t mode, const void *options, void *r0, uint64_t r1) {
+	(void)v;
+	CHECK(!options && !r0 && !r1);
+	return mode == PS5_OUTPUT_MODE_DEFAULT || (mode == PS5_OUTPUT_MODE_119_88 && atomic_load(&has_120));
+}
+int sceVideoOutConfigureOutput(int v, uint64_t mode, const void *options, void *r0, uint64_t r1) {
+	CHECK(sceVideoOutIsOutputSupported(v, mode, options, r0, r1) == 1);
+	is_120 = mode == PS5_OUTPUT_MODE_119_88;
+	return 0;
+}
+int sceVideoOutGetOutputStatus(int v, struct ps5_video_output_status *s) { (void)v; (void)s; return -1; }
+int sceVideoOutWaitVblank(int v) { (void)v; const struct timespec t = { 0, is_120 ? 8341675 : 16683350 }; return nanosleep(&t, NULL); }
 void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *attr, uint64_t format, uint32_t tiling, uint32_t width, uint32_t height, uint64_t a, uint32_t b, uint64_t c) {
 	(void)a; (void)b; (void)c;
 	CHECK(tiling == 0 && ((width == W && height == H) || (width == display_height * 16 / 9 && height == display_height)));
@@ -373,7 +388,7 @@ static struct wlr_output *wlr_out;
 static struct wlr_scene *scene;
 static struct wlr_scene_output *scene_output;
 static struct ps5_zc_scanout *zc;
-static struct wl_listener new_output, frame;
+static struct wl_listener new_output, frame, request_state;
 
 static void render_done(void *data, uint32_t commit_seq) { (void)data; ps5_zc_scanout_render_complete(zc, commit_seq); }
 /* ps5wl.c output_frame. */
@@ -389,6 +404,11 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	CHECK(wlr_output_commit_state(wlr_out, &state));
 	wlr_output_state_finish(&state);
 }
+static void on_request_state(struct wl_listener *listener, void *data) {
+	(void)listener;
+	const struct wlr_output_event_request_state *event = data;
+	CHECK(wlr_output_commit_state(event->output, event->state));
+}
 static void on_new_output(struct wl_listener *listener, void *data) {
 	(void)listener;
 	wlr_out = data;
@@ -402,6 +422,8 @@ static void on_new_output(struct wl_listener *listener, void *data) {
 	scene_output = wlr_scene_output_create(scene, wlr_out);
 	frame.notify = output_frame;
 	wl_signal_add(&wlr_out->events.frame, &frame);
+	request_state.notify = on_request_state;
+	wl_signal_add(&wlr_out->events.request_state, &request_state);
 }
 
 static int run_fd[2];
@@ -859,6 +881,20 @@ int main(void) {
 	drain();
 	CHECK(show(b, 204) && displayed_address() == b->memory);
 	printf("PASS direct scanout survives a VideoOut recovery\n");
+
+	/* 8. The new handle's display has 119.88 Hz: the output takes that rate, which tells the guest, and goes on showing its images. */
+	CHECK(wlr_out->refresh == 60000);
+	atomic_store(&has_120, true);
+	drain();
+	pthread_mutex_lock(&vo.mu);
+	fail_flips = 1;
+	pthread_mutex_unlock(&vo.mu);
+	present(a, 205);
+	RUN_UNTIL(wlr_out->refresh == 119880);
+	RUN_UNTIL(a->last_done == 205);
+	drain();
+	CHECK(show(b, 206) && displayed_address() == b->memory);
+	printf("PASS a display that has 119.88 Hz after a recovery\n");
 
 	console_lifecycle();
 

@@ -91,6 +91,11 @@ struct ps5_backend {
  struct ps5_video_mode mode;
  size_t memory_size;
  uint32_t period_ns;
+ /* The refresh rate the display runs at. The display thread asks for 119.88 Hz again when the display may have changed and writes it here;
+  * wlroots' thread makes it the output's mode (rate_apply). */
+ atomic_int refresh_mhz;
+ int rate_supported;             /* display thread: what VideoOut last said, see video_rate_check */
+ uint64_t rate_token;
  struct ps5_video_buffer buffers[BUFFER_COUNT];
  struct ps5_render_buffer render_buffers[BUFFER_COUNT];
  struct wlr_buffer *current_buffer, *pending_buffer;
@@ -764,6 +769,63 @@ static int recover_probe(void *ctx, int video) {
  uint64_t status[16] = {0};
  return sceVideoOutGetFlipStatus(video, status);
 }
+/* ---- the display's refresh rate (video_mode.h, ps5_video_rate_ask) ---- */
+static int rate_supported(void *ctx, uint64_t mode) { return sceVideoOutIsOutputSupported(*(const int *)ctx, mode, NULL, NULL, 0); }
+static int rate_configure(void *ctx, uint64_t mode) { return sceVideoOutConfigureOutput(*(const int *)ctx, mode, NULL, NULL, 0); }
+static uint64_t rate_vblank_ns(void *ctx) {
+ const int video = *(const int *)ctx;
+ uint64_t start = 0;
+ for (unsigned i = 0; i <= 6; i++) {          /* the first wait finds the refresh */
+  if (sceVideoOutWaitVblank(video)) return 0;
+  if (!i) start = mono_ns();
+ }
+ return (mono_ns() - start) / 6;
+}
+static uint32_t rate_resolution(void *ctx) {
+ struct ps5_video_output_status status = {0};
+ return sceVideoOutGetOutputStatus(*(const int *)ctx, &status) ? 0 : status.resolution;
+}
+static const struct ps5_video_rate_ops rate_ops = {
+ .supported = rate_supported, .configure = rate_configure, .vblank_ns = rate_vblank_ns, .resolution = rate_resolution,
+};
+static int video_edid(uint8_t edid[PS5WL_RAW_EDID_BYTES]) {
+ memset(edid, 0, PS5WL_RAW_EDID_BYTES);
+ return sceVideoOutGetHdmiRawEdid_(edid, PS5WL_RAW_EDID_BYTES);
+}
+/* The mode this handle shows, at 119.88 Hz if the display has it. *supported and *token: the two answers video_rate_check compares. */
+static struct ps5_video_mode video_mode(int video, bool sink_2160p, int *supported, uint64_t *token) {
+ struct ps5_video_resolution_status status = {0};
+ int rc = sceVideoOutGetResolutionStatus(video, &status);
+ const struct ps5_video_rate rate = ps5_video_rate_ask(&rate_ops, &video, ps5_video_mode_from_status(rc, &status).refresh_mhz, sink_2160p);
+ rc = sceVideoOutGetResolutionStatus(video, &status);
+ struct ps5_video_mode mode = ps5_video_mode_from_status(rc, &status);
+ mode.refresh_mhz = rate.refresh_mhz;
+ *supported = rate.supported;
+ *token = status.refresh_rate;
+ ps5log("VideoOut resolution rc=%#x full=%ux%u pane=%ux%u refresh_token=%llu; scanout=%dx%d refresh_mHz=%d (119.88 Hz: supported=%#x configure=%#x)",
+  rc, status.full_width, status.full_height, status.pane_width, status.pane_height,
+  (unsigned long long)status.refresh_rate, mode.width, mode.height, mode.refresh_mhz, rate.supported, rate.configured);
+ return mode;
+}
+/* Display thread: the rate is asked for on this handle, and wlroots' thread told if it is another one. */
+static struct ps5_video_mode d_video_mode(struct ps5_backend *b, int video) {
+ uint8_t edid[PS5WL_RAW_EDID_BYTES];
+ const bool sink_2160p = !video_edid(edid) && ps5wl_edid_has_2160p(edid, sizeof(edid));
+ const struct ps5_video_mode mode = video_mode(video, sink_2160p, &b->rate_supported, &b->rate_token);
+ if (atomic_exchange(&b->refresh_mhz, mode.refresh_mhz) != mode.refresh_mhz) {
+  ps5_display_set_period(b->disp, ps5_video_period_ns(mode.refresh_mhz));
+  ps5_display_wake(b->disp);
+ }
+ return mode;
+}
+/* After a system event the display may be another one, or have another output: ask again only if VideoOut's answers changed. */
+static void video_rate_check(struct ps5_backend *b) {
+ int video = b->video;
+ struct ps5_video_resolution_status status = {0};
+ if (sceVideoOutGetResolutionStatus(video, &status)) return;
+ if (status.refresh_rate == b->rate_token && rate_supported(&video, PS5_OUTPUT_MODE_119_88) == b->rate_supported) return;
+ (void)d_video_mode(b, video);
+}
 static int recover_open(void *ctx) {
  (void)ctx;
  const int video = sceVideoOutOpen(0xff, 0, 0, NULL);
@@ -787,9 +849,7 @@ static int recover_set_flip_rate(void *ctx, int video) {
 static int recover_register_buffers(void *ctx, int video) {
  struct ps5_backend *b = ctx;
  /* The registered buffers are sized for the original mode; a re-negotiated display cannot take them. */
- struct ps5_video_resolution_status status = {0};
- const int src = sceVideoOutGetResolutionStatus(video, &status);
- const struct ps5_video_mode mode = ps5_video_mode_from_status(src, &status);
+ const struct ps5_video_mode mode = d_video_mode(b, video);
  if (mode.width != b->mode.width || mode.height != b->mode.height) {
   ps5log("VideoOut recovery: display mode is now %dx%d, registered buffers are %dx%d",
    mode.width, mode.height, b->mode.width, b->mode.height);
@@ -926,7 +986,7 @@ static void video_revalidate(struct ps5_backend *b, const char *why, bool force)
  ps5log("VideoOut revalidate (%s): %s handle=%d%s", why,
   check == PS5_VIDEO_ALIVE ? "alive" : check == PS5_VIDEO_NOT_FOREGROUND ? "not-foreground" : "dead", b->video,
   force ? " forced" : "");
- if (check == PS5_VIDEO_ALIVE && !force) return;
+ if (check == PS5_VIDEO_ALIVE && !force) { video_rate_check(b); return; }
  video_failed(b, why, 0);
 }
 static void system_tick(struct ps5_backend *b) {
@@ -1115,16 +1175,17 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
   input_shown(b, when_ns);
  }
  profile_report(b, when_ns);
+ const uint64_t second = (1000000000ull + ps5_display_period_ns(b->disp) / 2) / ps5_display_period_ns(b->disp);   /* in refreshes */
  /* One cheap process-local peak sample per ~second only after the PS5's
   * measured ~1.5 GiB pressure threshold. This does not query gpud or VMMAP
   * on the hot flip path; the full breakdown remains on the 15 s cadence. */
- if (b->flips % 60 == 0 && b->flips % (60 * 15) != 0) {
+ if (b->flips % second == 0 && b->flips % (second * 15) != 0) {
   struct rusage usage = {0};
   if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss >= 1536L * 1024L)
    ps5log("VideoOut pressure count=%llu rss_peak_kb=%lld",
     (unsigned long long)b->flips, (long long)usage.ru_maxrss);
  }
- if (b->flips == 1 || b->flips % (60 * 15) == 0) {
+ if (b->flips == 1 || b->flips % (second * 15) == 0) {
   const double elapsed = (double)(when_ns - ((uint64_t)b->first_flip.tv_sec * 1000000000ull + (uint64_t)b->first_flip.tv_nsec)) / 1e9;
   struct rusage usage = {0};
   int rss_rc = getrusage(RUSAGE_SELF, &usage);
@@ -1177,6 +1238,20 @@ static void report_done(struct ps5_backend *b, uint32_t commit_seq) {
  if (b->render_done) b->render_done(b->render_done_data, commit_seq);
 }
 static void render_take(struct ps5_backend *b);
+/* The display runs at another rate: make it the output's mode, which tells the guest. True: the commit is on its way (wlroots clears the
+ * picture for a new mode) and its flip asks for the next frame. */
+static bool rate_apply(struct ps5_backend *b) {
+ const int refresh_mhz = atomic_load(&b->refresh_mhz);
+ if (refresh_mhz == b->output.refresh || b->pending || !b->output.enabled) return false;
+ b->mode.refresh_mhz = refresh_mhz;
+ b->period_ns = ps5_video_period_ns(refresh_mhz);
+ struct wlr_output_state state;
+ wlr_output_state_init(&state);
+ wlr_output_state_set_custom_mode(&state, b->mode.width, b->mode.height, refresh_mhz);
+ wlr_output_send_request_state(&b->output, &state);
+ wlr_output_state_finish(&state);
+ return b->pending;
+}
 /* A commit's flip completed on VideoOut (the display thread decided and submitted it): report the presentation, then ask for the next frame. */
 static void w_flip_done(struct ps5_backend *b, const struct ps5_display_event *ev) {
  if (!b->pending) return;
@@ -1200,6 +1275,7 @@ static void w_flip_done(struct ps5_backend *b, const struct ps5_display_event *e
  /* A frame scanned out directly, and one that replaced a guest image on screen, is done now: the previous buffer is off the screen. */
  if (ps5_done_flip(&b->done_gate, b->commit_seq)) report_done(b, b->commit_seq);
  b->commit_seq = 0;
+ if (rate_apply(b)) return;
  PDISP_FRAME_EVENT(PDISP_EV_FLIP_READY);
  VIDEOOUT_FRAME(&b->output, 0);
  PDISP_FRAME_EVENT_END();
@@ -1221,6 +1297,7 @@ static int display_events_ready(int fd, uint32_t mask, void *data) {
    commit_completed = true;
   }
  } while (n == 4);
+ if (!commit_completed) (void)rate_apply(b);
  /* An idle re-flip completed (the display thread keeps flipping while this thread is busy: they are coalesced): the scene may draw again,
   * unless a commit of ours is already queued behind it (that one's own completion asks). */
  if (idle_completions && !commit_completed && !b->pending && b->output.enabled) {
@@ -1465,12 +1542,11 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  ps5log("VideoOut SYSTEM open=%#x", video);
  if (video < 0) return NULL;
  ps5_safety_video(video);
- struct ps5_video_resolution_status status = {0};
- int rc = sceVideoOutGetResolutionStatus(video, &status);
- const struct ps5_video_mode mode = ps5_video_mode_from_status(rc, &status);
- ps5log("VideoOut resolution rc=%#x full=%ux%u pane=%ux%u refresh_token=%llu; scanout=%dx%d refresh_mHz=%d",
-  rc, status.full_width, status.full_height, status.pane_width, status.pane_height,
-  (unsigned long long)status.refresh_rate, mode.width, mode.height, mode.refresh_mhz);
+ uint8_t edid[PS5WL_RAW_EDID_BYTES];
+ const int edid_rc = video_edid(edid);
+ int rc, rate_answer;
+ uint64_t rate_token;
+ const struct ps5_video_mode mode = video_mode(video, !edid_rc && ps5wl_edid_has_2160p(edid, sizeof(edid)), &rate_answer, &rate_token);
  struct ps5_backend *b = calloc(1, sizeof(*b) + mode.width * sizeof(b->xoff[0]));
  if (!b) {
   rc = ps5_safety_close();
@@ -1478,6 +1554,9 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   return NULL;
  }
  atomic_init(&b->stopping, false);
+ atomic_init(&b->refresh_mhz, mode.refresh_mhz);
+ b->rate_supported = rate_answer;
+ b->rate_token = rate_token;
  ps5_direct_init(&b->direct, &(struct ps5_direct_ops){ .ctx = b, .register_set = d_register_set, .unregister_set = d_unregister_set });
  for (int i = 0; i < (int)PS5_VO_GUESTS; i++) b->guest_ref[i] = (struct ps5_guest_ref){ b, i };
  ps5_pointer_init(&b->pointer, (uint32_t)mode.width, (uint32_t)mode.height);
@@ -1509,8 +1588,6 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   mode.width, mode.height, mode.refresh_mhz / 1000, mode.refresh_mhz % 1000);
  {
   /* The guest's display takes the connected TV's identity from the description (display_id.h); without one the above stays. */
-  uint8_t edid[PS5WL_RAW_EDID_BYTES] = {0};
-  const int edid_rc = sceVideoOutGetHdmiRawEdid_(edid, sizeof(edid));
   const bool known = !edid_rc && ps5wl_display_description(edid, sizeof(edid), description, sizeof(description));
   ps5log("VideoOut EDID rc=%#x identity=%s", edid_rc, known ? description : "(unknown: guest shows InnerOS)");
   /* The screen answered and no name came out of it: keep what it answered, to see why. */

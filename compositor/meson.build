@@ -306,6 +306,9 @@ if not meson.is_cross_build()
   flip_pacing_test = executable('flip-pacing-test', 'tests/flip-pacing.c',
     include_directories: include_directories('src/backend/ps5'))
   test('ps5-flip-pacing', flip_pacing_test)
+  video_mode_test = executable('video-mode-test', 'tests/video-mode.c',
+    include_directories: include_directories('src/backend/ps5'))
+  test('ps5-video-mode', video_mode_test)
   fd_census_test = executable('fd-census-test', ['tests/fd-census.c', 'src/fd_census.c'])
   test('fd-census', fd_census_test)
   # S8/S11: the frontend beacon and its ledgers, the deep snapshot's triggers, and the guest scripts against a synthetic /proc (mawk and busybox awk)

@@ -18,6 +18,20 @@ struct ps5_video_resolution_status {
 _Static_assert(sizeof(struct ps5_video_resolution_status) == 48, "PS5 resolution status ABI");
 _Static_assert(offsetof(struct ps5_video_resolution_status, refresh_rate) == 16, "PS5 refresh selector ABI");
 
+/* sceVideoOutGetOutputStatus (EVO-PLAYER-PS5 media/src/evo_agc_runtime.c). resolution: 2 while the console sends 3840x2160. The resolution
+ * status above names 3840x2160 also while the TV gets 1080p. */
+struct ps5_video_output_status {
+ uint32_t resolution, dynamic_range;
+ uint64_t refresh_rate, flags, reserved[3];
+};
+_Static_assert(sizeof(struct ps5_video_output_status) == 48, "PS5 output status ABI");
+#define PS5_OUTPUT_2160P 2u
+
+/* sceVideoOutConfigureOutput's modes. Any other is refused to a game (EVO-PLAYER-PS5 docs/hardware/refresh-rate-modes.md), and 119.88 Hz to a
+ * title whose param.json lacks attribute3 0x40 (0x80290016). */
+#define PS5_OUTPUT_MODE_DEFAULT 1u
+#define PS5_OUTPUT_MODE_119_88 15u
+
 #define PS5_SCANOUT_ALIGNMENT (2u * 1024 * 1024)
 
 struct ps5_video_mode {
@@ -50,6 +64,45 @@ static inline struct ps5_video_mode ps5_video_mode_from_status(int rc,
  const size_t bytes = PS5_TILE_EXTENT((unsigned)width, (unsigned)height);
  return (struct ps5_video_mode){width, height, refresh,
   (bytes + PS5_SCANOUT_ALIGNMENT - 1) & ~(size_t)(PS5_SCANOUT_ALIGNMENT - 1)};
+}
+
+struct ps5_video_rate_ops {
+ int (*supported)(void *ctx, uint64_t mode);      /* 1: the display takes it, 0: not at the console's present output, <0: error */
+ int (*configure)(void *ctx, uint64_t mode);      /* 0: done */
+ uint64_t (*vblank_ns)(void *ctx);                /* the measured refresh period, 0: unknown */
+ uint32_t (*resolution)(void *ctx);               /* ps5_video_output_status.resolution, 0: unknown */
+};
+struct ps5_video_rate {
+ int refresh_mhz;
+ int supported, configured;                       /* what VideoOut answered for 119.88 Hz; configured: 0 also when it wasn't asked */
+};
+
+/* Asks for 119.88 Hz and returns the rate the display then runs at. running_mhz: the rate now; the console switches to 119.88 Hz on its own when
+ * a title that declares it starts. 2160p goes before 120 Hz: a display that has 120 Hz only below 2160p stays at (goes back to) 2160p.
+ * sink_2160p: the display has a 2160p mode, so a lower resolution at 119.88 Hz may be the price of that rate. */
+static inline struct ps5_video_rate ps5_video_rate_ask(const struct ps5_video_rate_ops *ops, void *ctx, int running_mhz, bool sink_2160p) {
+ struct ps5_video_rate r = { .refresh_mhz = running_mhz };
+ r.supported = ops->supported(ctx, PS5_OUTPUT_MODE_119_88);
+ if (r.supported <= 0) return r;
+ const uint32_t before = ops->resolution(ctx);
+ r.configured = ops->configure(ctx, PS5_OUTPUT_MODE_119_88);
+ if (r.configured) return r;
+ /* The call can succeed while the display goes on at 60 Hz (PS5_Vulkan R31): only the measured period counts. */
+ const uint64_t period = ops->vblank_ns(ctx);
+ bool keep = period && period <= 12500000u;
+ const uint32_t after = ops->resolution(ctx);
+ if (keep && after && after != PS5_OUTPUT_2160P) {
+  if (before == PS5_OUTPUT_2160P) keep = false;
+  else if (running_mhz == 119880 && sink_2160p && !ops->configure(ctx, PS5_OUTPUT_MODE_DEFAULT))
+   keep = ops->resolution(ctx) != PS5_OUTPUT_2160P && !ops->configure(ctx, PS5_OUTPUT_MODE_119_88);
+ }
+ if (keep) {
+  r.refresh_mhz = 119880;
+ } else {
+  (void)ops->configure(ctx, PS5_OUTPUT_MODE_DEFAULT);
+  if (running_mhz == 119880) r.refresh_mhz = 59940;
+ }
+ return r;
 }
 
 static inline uint32_t ps5_video_period_ns(int refresh_mhz) {
