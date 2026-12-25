@@ -4031,6 +4031,10 @@ static int virgl_venus_wait_producer(int fd, uint32_t guest_id)
         if (venus_read_producer_count == MAX_CLIENTS) { rc = -E2BIG; break; }
         struct vkr_context *context = NULL;
         rc = vkr_renderer_alias_begin(owners[i], &context);
+        if (rc == -ENOENT && fd < 0) {     /* it is ending right now: as above */
+            rc = 0;
+            continue;
+        }
         if (!rc)
             venus_read_producers[venus_read_producer_count++] =
                 (typeof(venus_read_producers[0])){owners[i], context};
