@@ -1,0 +1,249 @@
+A context references the shaders it has bound and the program of its last draw.
+
+All were bare pointers.  The state tracker keeps a reference to the GL program behind them, but not all the time: when it changes a shader, or destroys the
+context, it drops the reference first and binds the new shader, or none, after that, and Zink then reads the old one.  The program of the
+last draw (curr_program, mesh_program) stays until the next draw has replaced it, and that draw, when it is the first of its batch, uses the old one
+first (zink_update_descriptor_refs).  Another context can delete the GL program in between.  The GPU server deletes the programs of all guest
+processes on contexts of its own: the KHR-GLES test list with eight programs crashed it, or corrupted its heap, within two minutes.
+
+The context holds references now.  A flush with nothing to submit (0206) drops the program of the last draw when the next draw has another: an
+idle context does not keep it.
+
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -141,6 +141,21 @@
+ }
+ 
+ static void
++release_current_programs(struct zink_context *ctx, bool all)
++{
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++
++   if (ctx->curr_program && (all || ctx->gfx_dirty)) {
++      ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
++      zink_gfx_program_reference(screen, &ctx->curr_program, NULL);
++   }
++   if (ctx->mesh_program && (all || ctx->mesh_dirty)) {
++      ctx->gfx_pipeline_state.mesh_final_hash ^= ctx->mesh_program->last_variant_hash;
++      zink_gfx_program_reference(screen, &ctx->mesh_program, NULL);
++   }
++}
++
++static void
+ zink_context_destroy(struct pipe_context *pctx)
+ {
+    struct zink_context *ctx = zink_context(pctx);
+@@ -196,6 +211,11 @@
+       simple_mtx_unlock((&ctx->mesh_lock[i]));
+    }
+ 
++   release_current_programs(ctx, true);
++   zink_compute_program_reference(screen, &ctx->curr_compute, NULL);
++   for (unsigned i = 0; i < ARRAY_SIZE(ctx->bound_shaders); i++)
++      util_shader_reference(pctx, &screen->shaders, &ctx->bound_shaders[i], NULL);
++
+    if (ctx->blitter)
+       util_blitter_destroy(ctx->blitter);
+ 
+@@ -4587,7 +4607,9 @@
+                check_device_lost(ctx);
+          }
+          if (!pfence && !screen->device_lost) {
+-            /* a flush with nothing to submit: an idle context gives up its finished batches, and so does the screen's copy context */
++            /* a flush with nothing to submit: an idle context gives up its finished batches, and so does the screen's copy context;
++             * and the program of its last draw if the next draw has another */
++            release_current_programs(ctx, false);
+             zink_batch_release_completed(ctx);
+             if (screen->copy_context && ctx != screen->copy_context) {
+                zink_screen_lock_context(screen);
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -662,7 +662,7 @@
+       simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+       if (prog && prog != ctx->curr_program)
+          zink_batch_reference_program(ctx, &prog->base);
+-      ctx->curr_program = prog;
++      zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, prog);
+       ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
+       ctx->gfx_dirty = false;
+    } else if (ctx->dirty_gfx_stages) {
+@@ -822,7 +822,7 @@
+       simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+       if (prog && prog != ctx->curr_program)
+          zink_batch_reference_program(ctx, &prog->base);
+-      ctx->curr_program = prog;
++      zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, prog);
+       ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
+    } else if (ctx->dirty_gfx_stages) {
+       /* remove old hash */
+@@ -841,7 +841,8 @@
+          simple_mtx_lock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+          struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(ht, hash, ctx->gfx_stages);
+          const uint64_t zs_start = ZINK_SPAN_START();
+-         ctx->curr_program = replace_separable_prog(ctx, entry, prog);
++         prog = replace_separable_prog(ctx, entry, prog);
++         zink_gfx_program_reference(screen, &ctx->curr_program, prog);
+          ZINK_SPAN_END(zink_gfx_replace, ctx->gfx_pipeline_state.optimal_key | (must_replace ? 0x80000000u : 0), zs_start);
+          simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+       }
+@@ -911,7 +912,7 @@
+       simple_mtx_unlock(lock);
+       if (prog && prog != ctx->mesh_program)
+          zink_batch_reference_program(ctx, &prog->base);
+-      ctx->mesh_program = prog;
++      zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->mesh_program, prog);
+       ctx->gfx_pipeline_state.mesh_final_hash ^= ctx->mesh_program->last_variant_hash;
+    } else if (ctx->dirty_mesh_stages) {
+       /* remove old hash */
+@@ -927,7 +928,8 @@
+          perf_debug(ctx, "zink[gfx_compile]: non-default shader variant required with separate shader object program\n");
+          simple_mtx_lock(lock);
+          struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(ht, hash, ctx->gfx_stages);
+-         ctx->mesh_program = replace_separable_prog(ctx, entry, prog);
++         prog = replace_separable_prog(ctx, entry, prog);
++         zink_gfx_program_reference(screen, &ctx->mesh_program, prog);
+          simple_mtx_unlock(lock);
+       }
+       update_mesh_program_optimal(ctx, ctx->mesh_program);
+@@ -2043,12 +2045,12 @@
+       if (stage < MESA_SHADER_COMPUTE) {
+          if (ctx->curr_program)
+             ctx->gfx_pipeline_state.final_hash ^= ctx->curr_program->last_variant_hash;
+-         ctx->curr_program = NULL;
++         zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->curr_program, NULL);
+       }
+       if (stage == MESA_SHADER_FRAGMENT || stage > MESA_SHADER_COMPUTE) {
+          if (ctx->mesh_program)
+             ctx->gfx_pipeline_state.mesh_final_hash ^= ctx->mesh_program->last_variant_hash;
+-         ctx->mesh_program = NULL;
++         zink_gfx_program_reference(zink_screen(ctx->base.screen), &ctx->mesh_program, NULL);
+       }
+       ctx->shader_stages &= ~BITFIELD_BIT(stage);
+    }
+@@ -2177,6 +2179,19 @@
+    }
+ }
+ 
++/* The state tracker's references do not cover a bound shader all the time: it drops the one to the GL program first and binds another shader, or
++ * none, after that, and another context can delete the program in between.  What a blit binds goes again before it ends, and generated
++ * shaders belong to a bound one. */
++static void
++reference_bound_shader(struct zink_context *ctx, mesa_shader_stage stage, void *cso)
++{
++   struct zink_shader *zs = cso;
++
++   if (ctx->blitting || (zs && (zs == ctx->null_fs || (stage != MESA_SHADER_FRAGMENT && zs->non_fs.is_generated))))
++      return;
++   util_shader_reference(&ctx->base, &zink_screen(ctx->base.screen)->shaders, &ctx->bound_shaders[stage], cso);
++}
++
+ static void
+ zink_bind_vs_state(struct pipe_context *pctx,
+                    void *cso)
+@@ -2187,6 +2202,7 @@
+    struct zink_shader *prev_shader = ctx->gfx_stages[MESA_SHADER_VERTEX];
+    bind_gfx_stage(ctx, MESA_SHADER_VERTEX, cso);
+    bind_last_vertex_stage(ctx, MESA_SHADER_VERTEX, prev_shader);
++   reference_bound_shader(ctx, MESA_SHADER_VERTEX, cso);
+    if (cso) {
+       struct zink_shader *zs = cso;
+       ctx->shader_reads_drawid = BITSET_TEST(zs->info.system_values_read, SYSTEM_VALUE_DRAW_ID);
+@@ -2230,6 +2246,7 @@
+    if (ctx->disable_fs && !ctx->disable_color_writes && cso != ctx->null_fs) {
+       ctx->saved_fs = cso;
+       zink_set_null_fs(ctx);
++      reference_bound_shader(ctx, MESA_SHADER_FRAGMENT, cso);
+       return;
+    }
+    bool writes_cbuf0 = ctx->gfx_stages[MESA_SHADER_FRAGMENT] ? (ctx->gfx_stages[MESA_SHADER_FRAGMENT]->info.outputs_written & BITFIELD_BIT(FRAG_RESULT_DATA0)) > 0 : true;
+@@ -2263,6 +2280,7 @@
+          ctx->rp_tc_info_updated = true;
+    }
+    zink_update_fbfetch(ctx);
++   reference_bound_shader(ctx, MESA_SHADER_FRAGMENT, cso);
+ }
+ 
+ static void
+@@ -2273,6 +2291,7 @@
+    if (!cso && !ctx->gfx_stages[MESA_SHADER_TASK])
+       return;
+    bind_gfx_stage(ctx, MESA_SHADER_TASK, cso);
++   reference_bound_shader(ctx, MESA_SHADER_TASK, cso);
+ }
+ 
+ static void
+@@ -2283,6 +2302,7 @@
+    if (!cso && !ctx->gfx_stages[MESA_SHADER_MESH])
+       return;
+    bind_gfx_stage(ctx, MESA_SHADER_MESH, cso);
++   reference_bound_shader(ctx, MESA_SHADER_MESH, cso);
+ 
+    if (!cso)
+       return;
+@@ -2302,6 +2322,7 @@
+       return;
+    bind_gfx_stage(ctx, MESA_SHADER_GEOMETRY, cso);
+    bind_last_vertex_stage(ctx, MESA_SHADER_GEOMETRY, NULL);
++   reference_bound_shader(ctx, MESA_SHADER_GEOMETRY, cso);
+ }
+ 
+ static void
+@@ -2309,6 +2330,7 @@
+                    void *cso)
+ {
+    bind_gfx_stage(zink_context(pctx), MESA_SHADER_TESS_CTRL, cso);
++   reference_bound_shader(zink_context(pctx), MESA_SHADER_TESS_CTRL, cso);
+ }
+ 
+ static void
+@@ -2321,6 +2343,7 @@
+    struct zink_shader *prev_shader = ctx->gfx_stages[MESA_SHADER_TESS_EVAL];
+    bind_gfx_stage(ctx, MESA_SHADER_TESS_EVAL, cso);
+    bind_last_vertex_stage(ctx, MESA_SHADER_TESS_EVAL, prev_shader);
++   reference_bound_shader(ctx, MESA_SHADER_TESS_EVAL, cso);
+ }
+ 
+ static void *
+@@ -2359,7 +2382,7 @@
+       if (comp->uses_bindless)
+          zink_descriptors_init_bindless(ctx);
+    }
+-   ctx->curr_compute = comp;
++   zink_compute_program_reference(zink_screen(pctx->screen), &ctx->curr_compute, comp);
+    zink_select_launch_grid(ctx);
+ }
+ 
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1834,6 +1834,7 @@
+    bool pipeline_changed[ZINK_PIPELINE_MAX]; //gfx, compute, mesh
+ 
+    struct zink_shader *gfx_stages[MESA_SHADER_MESH_STAGES];
++   void *bound_shaders[MESA_SHADER_MESH_STAGES]; //the references of what the state tracker bound
+    struct zink_shader *last_vertex_stage;
+    bool shader_reads_drawid;
+    bool shader_reads_basevertex;
+@@ -1844,7 +1845,7 @@
+    struct hash_table program_cache[8];
+    simple_mtx_t program_lock[8];
+    uint32_t gfx_hash;
+-   struct zink_gfx_program *curr_program;
++   struct zink_gfx_program *curr_program; //referenced: another context may delete its shaders
+    struct set gfx_inputs;
+    struct set gfx_outputs;
+ 
+@@ -1852,12 +1853,12 @@
+    struct hash_table mesh_cache[2];
+    simple_mtx_t mesh_lock[2];
+    uint32_t mesh_hash;
+-   struct zink_gfx_program *mesh_program;
++   struct zink_gfx_program *mesh_program; //referenced
+ 
+    struct zink_descriptor_data dd;
+ 
+    struct zink_compute_pipeline_state compute_pipeline_state;
+-   struct zink_compute_program *curr_compute;
++   struct zink_compute_program *curr_compute; //referenced
+ 
+    uint8_t shader_stages; /* mask of bound gfx shader stages */
+    uint8_t dirty_gfx_stages; /* mask of changed gfx shader stages */
