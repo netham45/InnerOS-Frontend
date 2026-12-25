@@ -30,7 +30,7 @@ runs:
         # Each PS5 artefact is keyed only on what it is built from; the layers chain
         # (the Mesa snapshot includes the base key, the base key never sees Mesa patches).
         BASE_RECIPE: ${{ hashFiles('toolchain/**', 'cross/**', 'Makefile', 'deps/sources.py', 'deps/host/build.py', 'deps/host/build.sh', 'deps/ps5/build.py', 'deps/ps5/build.sh', 'deps/ps5/patches/**', 'deps/ps5/shim/**', 'deps/pulseaudio/build.py', 'deps/pulseaudio/common-patches/**', 'deps/pulseaudio/patches/**', 'deps/pulseaudio/ps5wl-sink-profile.*', 'audio/*.c', 'audio/*.h', 'audio/meson.build', 'common/ps5log/ps5log.c', 'common/ps5log/ps5log.h', 'common/ps5log/thread_profile.h', '.github/actions/ci-dependencies/build-ps5.sh') }}
-        MESA_RECIPE: ${{ hashFiles('deps/sources.py', 'deps/mesa/build.py', 'deps/mesa/build.sh', 'deps/mesa/patches/**', 'deps/mesa/ps5_syncfd.c', 'deps/mesa/ps5_syncfd.h', 'deps/mesa/ps5_alloc_dso_wrap.c', 'gpu-server/core/ps5_balloon_heap.h', 'common/ps5log/pf.h', 'common/ps5log/pf_kinds_radv.h') }}
+        MESA_RECIPE: ${{ hashFiles('deps/sources.py', 'deps/mesa/build.py', 'deps/mesa/cache_id.py', 'deps/mesa/build.sh', 'deps/mesa/patches/**', 'deps/mesa/ps5_syncfd.c', 'deps/mesa/ps5_syncfd.h', 'deps/mesa/ps5_alloc_dso_wrap.c', 'gpu-server/core/ps5_balloon_heap.h', 'common/ps5log/pf.h', 'common/ps5log/pf_kinds_radv.h') }}
         SDK_PIN: ${{ hashFiles('toolchain/sdk.lock.json') }}
       run: |
         image=$(jq -r .image env/env.lock.json)

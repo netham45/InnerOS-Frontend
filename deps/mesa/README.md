@@ -1062,6 +1062,18 @@ exists twice counts, an `#include` of a macro is refused) and, with `--src` and 
 and Windows module definitions): it found `src/poly` (the geometry-shader-as-compute lowering), the packet headers that a script reads, and the headers of `.cl` shaders, which are now covered.
 The first build with this id has a new id, so it starts empty once.
 
+### The same for OpenGL (`gl_cache_id`, patch 0216)
+
+Zink's disk cache, and with it every GL program binary (vrend stores one per guest program), was named after libgallium's build id. Any patch to Zink or the state tracker
+emptied both, and the first picture of the desktop waited 1.7 to 3.4 s for one of KWin's programs (pf292, pf295: `binary rejected=54` and `rejected=12` after two such builds).
+`-Dzink-build-id` is a hash of what a linked program holds: the GLSL compiler, NIR, the GL front end, and of Zink only the functions that set NIR options and caps or run in
+`zink_shader_finalize`, with all they reach. RADV's id is hashed in at run time. `GL_RELEASED` maps the sources that were released under a libgallium build id to that id.
+
+`deps/mesa/tests/gl-cache-id.py` tests the rules, with `--src` on the real files. `deps/mesa/tests/gl-cache-builds.sh` builds Mesa three times: a release with other code outside the compiler
+takes the first one's program binary and compiles the same; one with another NIR option refuses it. When the id does change, vrend links the stored programs again while Linux boots (gpud 0228).
+
+`env/shader-cache-ids.json` holds both ids of the last release; `.github/shader_cache_ids.py` stops a build that changes one unintentionally.
+
 When the data file is full, the database evicts the half used longest ago, under the lock every cache read and write of the process takes, while it rewrites the file. Two things made that
 wrong here. The access times were `os_time_get_nano()`, CLOCK_MONOTONIC from boot: an entry used in a boot that had run for a day carried a larger time than one used a minute ago in the next
 boot (the copy's per-build maxima are 66591 s, 18757 s, 5682 s, in no order of age), so the eviction would have taken the current build's entries first and kept the dead ones; they are wall-clock

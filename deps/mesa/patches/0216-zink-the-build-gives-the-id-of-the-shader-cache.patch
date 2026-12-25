@@ -1,0 +1,54 @@
+Zink's shader cache is named after what it holds, not after the build of the library.
+
+Every entry of Zink's disk cache, and every GL program binary, carries libgallium's build id.  Any patch to Zink or to the GL state tracker changes that id,
+so each release threw away the programs the last one had compiled, although it would have compiled them to the same thing.  The desktop's first frame then
+waited 2.7 s for one of KWin's programs.  -Dzink-build-id gives the id from outside, as -Dradv-build-id does for RADV.
+
+--- a/meson.options
++++ b/meson.options
+@@ -771,6 +771,14 @@
+ )
+ 
+ option(
++  'zink-build-id',
++  type : 'string',
++  value : '',
++  description : 'The build id in the key of Zink\'s shader cache and of GL ' +
++                'program binaries (40 hex digits), instead of the library\'s own.'
++)
++
++option(
+   'radv-u_trace',
+   type : 'boolean',
+   value : false,
+--- a/src/gallium/drivers/zink/meson.build
++++ b/src/gallium/drivers/zink/meson.build
+@@ -55,6 +55,9 @@
+ )
+ 
+ zink_c_args = []
++if get_option('zink-build-id') != ''
++  zink_c_args += '-DZINK_BUILD_ID="' + get_option('zink-build-id') + '"'
++endif
+ inc_zink_vk = []
+ zink_link_args = []
+ 
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -345,7 +345,15 @@
+    struct mesa_blake3 ctx;
+    _mesa_blake3_init(&ctx);
+ 
+-#if HAVE_BUILD_ID
++#ifdef ZINK_BUILD_ID
++   /* The name the build gives to what this driver and the GL front end compile (deps/mesa/cache_id.py), not to the binary: a release that changes neither finds
++    * the entries and the program binaries of the one before. */
++   uint8_t build_id[20];
++   const char *const volatile hex = ZINK_BUILD_ID;      /* volatile: the text stays in the library, where the release check looks for it */
++   STATIC_ASSERT(sizeof(ZINK_BUILD_ID) == 2 * sizeof(build_id) + 1);
++   mesa_hex_to_bytes(build_id, hex, sizeof(build_id));
++   _mesa_blake3_update(&ctx, build_id, sizeof(build_id));
++#elif HAVE_BUILD_ID
+    /* Hash in the zink driver build. */
+    const struct build_id_note *note =
+        build_id_find_nhdr_for_addr(disk_cache_init);

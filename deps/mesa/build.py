@@ -15,7 +15,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deps'))
 from sources import fetch as fetch_archive
-from cache_id import cache_id
+from cache_id import cache_id, gl_cache_id
 
 BASE = ROOT / 'build/mesa'
 PINS = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
@@ -82,13 +82,14 @@ def prepare(driver='radv'):
 ID_OPTION_PREFIXES = ('-Dc_args=', '-Dcpp_args=', '-Dllvm=', '-Dvulkan-drivers=', '-Dradv-', '-Dshader-cache=', '-Dzlib=')
 
 
-def radv_cache_id(src, target, options, env):
-    """RADV's shader cache id (-Dradv-build-id): a hash of the compiler's sources and of the build flags, so that it changes when the compiled output can
-    change and not when a patch only touches the queue, the memory or the winsys (deps/mesa/cache_id.py says what is hashed and why)."""
+GL_ID_OPTION_PREFIXES = ('-Dc_args=', '-Dcpp_args=', '-Dllvm=', '-Dgallium-drivers=', '-Dopengl=', '-Dgles1=', '-Dgles2=', '-Dshader-cache=')
+
+
+def id_flags(target, options, env, prefixes):
     flags = ['target=' + target, 'buildtype=release']
     for option in options:
         text = str(option)
-        if text.startswith(ID_OPTION_PREFIXES) and not text.startswith('-Dradv-build-id='):
+        if text.startswith(prefixes) and not text.startswith('-Dradv-build-id='):
             flags.append(text.replace(str(ROOT), '<root>'))
     if target == 'ps5':
         flags += ['-Doptimization=2', '-Db_ndebug=true']
@@ -102,9 +103,19 @@ def radv_cache_id(src, target, options, env):
     except (OSError, subprocess.CalledProcessError, IndexError):
         version = 'unknown'
     flags.append('compiler=' + version.replace(str(ROOT), '<root>'))
-    build_id = cache_id(src, flags)
-    print('radv shader cache id', build_id, flush=True)
-    return build_id
+    return flags
+
+
+def cache_id_options(src, target, options, env):
+    """The shader cache ids of RADV and Zink (-Dradv-build-id, -Dzink-build-id): hashes of the compiler's sources and of the build flags, so that they change when the compiled
+    output can change and not when a patch only touches the queue, the memory or the winsys (deps/mesa/cache_id.py says what is hashed and why)."""
+    radv = cache_id(src, id_flags(target, options, env, ID_OPTION_PREFIXES))
+    print('radv shader cache id', radv, flush=True)
+    if target != 'ps5':
+        return ['-Dradv-build-id=' + radv]
+    zink = gl_cache_id(src, id_flags(target, options, env, GL_ID_OPTION_PREFIXES))
+    print('zink shader cache id', zink, flush=True)
+    return ['-Dradv-build-id=' + radv, '-Dzink-build-id=' + zink]
 
 
 def install_ps5_headers(src, prefix):
@@ -269,7 +280,7 @@ def main():
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
     if args.driver == 'radv' and args.target in ('host-model', 'ps5'):
         # The cache id covers what can change a shader binary, not every patch byte (deps/mesa/cache_id.py).
-        options += ['-Dradv-build-id=' + radv_cache_id(src, args.target, options, env)]
+        options += cache_id_options(src, args.target, options, env)
     name = ('ps5-alloc-site' if args.profile_dso_alloc else
             'host-model' if args.target == 'host-model' else
             target + '-venus' if args.driver == 'venus' else target)
