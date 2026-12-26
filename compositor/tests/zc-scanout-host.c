@@ -10,7 +10,8 @@
  *     acquire, and a retry with the SAME handle works after a destroy;
  *   - every other refusal keeps its real errno and is terminal;
  *   - destroying an image with a pending present sends nothing;
- *   - tickets balance: every acquire is released.
+ *   - tickets balance: every acquire is released;
+ *   - the driver lets go of an image's pages with the image: a guest that is powered off destroys its last one, and no frame has to follow.
  * Images include a blob backed by a mapped host window and 2D dumb windows:
  * both are sampled by Vulkan without staging or uploading the pixels. */
 #ifndef _GNU_SOURCE
@@ -34,6 +35,7 @@
 #include <wayland-client.h>
 #include <wayland-server-core.h>
 #include <wlr/backend/interface.h>
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/vulkan.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
@@ -424,6 +426,79 @@ static void replace_renderer_cb(void *p) {
 	wlr_renderer_destroy(old);
 }
 
+/* The driver's import of one guest window: gpud can give the pages back only once it is freed. */
+static const void *watched_window;
+static VkDeviceMemory watched_memory;
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *alloc,
+		VkDeviceMemory *memory) {
+	static PFN_vkAllocateMemory next;
+	if (!next) next = (PFN_vkAllocateMemory)dlsym(RTLD_NEXT, "vkAllocateMemory");
+	VkResult rc = next(device, info, alloc, memory);
+	for (const VkBaseInStructure *in = info->pNext; in && rc == VK_SUCCESS; in = in->pNext)
+		if (in->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT && watched_window &&
+				((const VkImportMemoryHostPointerInfoEXT *)in)->pHostPointer == watched_window) {
+			assert(!watched_memory);
+			watched_memory = *memory;
+		}
+	return rc;
+}
+VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *alloc) {
+	static PFN_vkFreeMemory next;
+	if (!next) next = (PFN_vkFreeMemory)dlsym(RTLD_NEXT, "vkFreeMemory");
+	if (memory && memory == watched_memory) watched_memory = VK_NULL_HANDLE;
+	next(device, memory, alloc);
+}
+
+/* What the compositor draws into. */
+struct target { struct wlr_buffer base; struct wlr_host_memory_attributes host; };
+static void target_destroy(struct wlr_buffer *base) {
+	struct target *t = wl_container_of(base, t, base);
+	wlr_buffer_finish(base);
+	free(t->host.data);
+	free(t);
+}
+static bool target_host_memory(struct wlr_buffer *base, struct wlr_host_memory_attributes *attrs) {
+	struct target *t = wl_container_of(base, t, base);
+	*attrs = t->host;
+	return true;
+}
+static const struct wlr_buffer_impl target_impl = {.destroy = target_destroy, .get_host_memory = target_host_memory};
+static struct wlr_buffer *target;
+/* A frame of the shown image, drawn by the real renderer and completed. */
+static void draw_shown(void *unused) {
+	(void)unused;
+	if (!target) {
+		struct target *t = calloc(1, sizeof(*t));
+		assert(t);
+		t->host.size = 1u << 20;
+		t->host.format = DRM_FORMAT_XRGB8888;
+		assert(posix_memalign(&t->host.data, 16384, t->host.size) == 0);
+		wlr_buffer_init(&t->base, &target_impl, 256, 256);
+		target = &t->base;
+	}
+	struct wlr_buffer *shown = NULL;
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &scene->tree.children, link)
+		if (node->enabled && node->type == WLR_SCENE_NODE_BUFFER) shown = wlr_scene_buffer_from_node(node)->buffer;
+	assert(shown);
+	struct wlr_texture *texture = wlr_texture_from_buffer(renderer, shown);
+	struct wlr_render_pass *pass = wlr_renderer_begin_buffer_pass(renderer, target, NULL);
+	assert(texture && pass);
+	wlr_render_pass_add_texture(pass, &(struct wlr_render_texture_options){.texture = texture, .dst_box = {0, 0, 256, 256}});
+	assert(wlr_render_pass_submit(pass));
+	assert(wlr_vk_renderer_host_wait(renderer, wlr_vk_renderer_host_submit_point(renderer), 2000000000ull));
+	wlr_texture_destroy(texture);
+}
+/* A surface's new pixels: their upload is recorded now and submitted with the next frame. It takes the command buffer the last frame was drawn with. */
+static struct wlr_texture *uploaded;
+static void upload_pixels(void *unused) {
+	(void)unused;
+	static const uint32_t pixels[16 * 16];
+	uploaded = wlr_texture_from_pixels(renderer, DRM_FORMAT_XRGB8888, 16 * 4, 16, 16, pixels);
+	assert(uploaded);
+}
+static void drop_drawing(void *unused) { (void)unused; wlr_texture_destroy(uploaded); wlr_buffer_drop(target); target = NULL; }
+
 static void off_cb(void *arg) { (void)arg; ps5_zc_scanout_off(zc); }
 
 int main(void) {
@@ -729,6 +804,25 @@ int main(void) {
 			strstr(last_trace, "/C/"));
 		printf("trace line: %.200s...\n", last_trace);
 	}
+	/* 10d. The guest is powered off: its last image goes, with or without an upload waiting for the next frame, and nothing is drawn any more. */
+	for (unsigned upload = 0; upload < 2; upload++) {
+		uint64_t last_handle;
+		uint32_t last_desc[PS5_ZC_DESC_WORDS];
+		make_export(&last_handle, last_desc);
+		watched_window = table[table_n - 1].window;
+		struct cimage *last = create_image(last_handle, last_desc);
+		assert(!last->failed && watched_memory);
+		present(last, 720);
+		on_server(draw_shown, NULL);
+		flip();
+		assert(last->last_done == 720);
+		if (upload) on_server(upload_pixels, NULL);
+		destroy_image(last);
+		assert(!watched_memory);
+		watched_window = NULL;
+		printf("the last image's memory is freed with it, no frame needed%s\n", upload ? ", an upload waiting" : "");
+	}
+	on_server(drop_drawing, NULL);
 #if PS5WL_DISPLAY_PIPE
 	/* 11. display-pipe: the real hooks in zc_scanout.c (present entry, superseded/failed/dropped, commit listener, done) with the
 	 * backend/ps5wl hooks driven around them on short real sleeps; every stage must be recorded with at least its sleep. */

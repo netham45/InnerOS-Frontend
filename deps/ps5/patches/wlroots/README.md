@@ -162,6 +162,11 @@ blend image of 64 MiB at 4K behind for the whole session. Content without a
 description of its own is decoded with the sRGB curve the target is encoded
 with, so its values arrive unchanged. Test: `compositor/tests/vulkan-host.py`.
 
+Patch 0015 frees a texture at its destruction when the GPU is done with it.
+wlroots freed it when a later frame took a command buffer, so the memory of a
+powered-off guest's last screen buffer was never let go. Test:
+`compositor/tests/zc-scanout-host.py`.
+
 Patch 0010 adds the PS5 zero-copy presentation importer. A
 `wlr_host_memory_attributes` with `sampled_image` set does not describe packed
 CPU pixels but the *same* optimal-tiled GPU image another RADV device already

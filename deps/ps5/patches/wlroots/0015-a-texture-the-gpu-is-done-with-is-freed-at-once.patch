@@ -1,0 +1,121 @@
+From: ps5wl contributors
+Subject: [PATCH] vulkan: a texture the GPU is done with is freed at once, not with a later frame
+
+A texture that was ever drawn was only marked at its destruction, and freed when a later frame took a command buffer. Its memory is the guest's here (patch
+0010), and a guest that was powered off draws no frame any more: the core waited for the pages of the last screen buffer for ever. The one frame that follows
+the destruction did not help. Pixels of another surface had been uploaded before it, that upload had taken the command buffer the texture was last drawn with,
+and a command buffer being recorded frees nothing.
+Now a texture remembers which use of the command buffer was its last. A command buffer is only taken again once the GPU completed it, so a texture whose
+command buffer is in another use, or has completed, is freed by its destruction. One the GPU may still read waits for a later frame as before.
+---
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -286,6 +286,7 @@ struct wlr_vk_command_buffer {
+ 	VkCommandBuffer vk;
+ 	bool recording;
+ 	uint64_t timeline_point;
++	uint64_t use; // counts the times it was acquired
+ 	// Textures to destroy after the command buffer completes
+ 	struct wl_list destroy_textures; // wlr_vk_texture.destroy_link
+ 	// Staging shared buffers to release after the command buffer completes
+@@ -489,6 +490,10 @@ struct wlr_vk_renderer *vulkan_get_renderer(struct wlr_renderer *r);
+ 
+ struct wlr_vk_command_buffer *vulkan_acquire_command_buffer(
+ 	struct wlr_vk_renderer *renderer);
++// Remembers the commands being recorded in cb as the texture's last ones
++void vulkan_texture_set_used(struct wlr_vk_texture *texture,
++	struct wlr_vk_command_buffer *cb);
++
+ uint64_t vulkan_end_command_buffer(struct wlr_vk_command_buffer *cb,
+ 	struct wlr_vk_renderer *renderer);
+ void vulkan_reset_command_buffer(struct wlr_vk_command_buffer *cb);
+@@ -517,6 +522,7 @@ struct wlr_vk_texture {
+ 	VkImage image;
+ 	const struct wlr_vk_format *format;
+ 	struct wlr_vk_command_buffer *last_used_cb; // to track when it can be destroyed
++	uint64_t last_used_cb_use; // the use of last_used_cb that was
+ 	bool dmabuf_imported;
+ 	bool host_target; // borrowed image; retain buffer until commands complete
+ 	bool host_image; // PS5 zero-copy guest image: same-queue GENERAL<->SHADER_READ barriers, no DMA-BUF fence
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -1013,7 +1013,7 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
+ 		render_pass_mark_box_updated(pass, &intersection);
+ 	}
+ 
+-	texture->last_used_cb = pass->command_buffer;
++	vulkan_texture_set_used(texture, pass->command_buffer);
+ 
+ 	pixman_region32_fini(&clip);
+ 
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -573,6 +573,7 @@ struct wlr_vk_command_buffer *vulkan_acquire_command_buffer(
+ 
+ 	assert(!cb->recording);
+ 	cb->recording = true;
++	cb->use++;
+ 
+ 	return cb;
+ }
+--- a/render/vulkan/texture.c
++++ b/render/vulkan/texture.c
+@@ -146,7 +146,7 @@ static bool write_pixels(struct wlr_vk_texture *texture,
+ 		VK_ACCESS_TRANSFER_WRITE_BIT,
+ 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_READ_BIT);
+-	texture->last_used_cb = renderer->stage.cb;
++	vulkan_texture_set_used(texture, renderer->stage.cb);
+ 
+ 	free(copies);
+ 
+@@ -180,17 +180,44 @@ out:
+ 	return ok;
+ }
+ 
++void vulkan_texture_set_used(struct wlr_vk_texture *texture,
++		struct wlr_vk_command_buffer *cb) {
++	texture->last_used_cb = cb;
++	texture->last_used_cb_use = cb->use;
++}
++
++// Whether the GPU is done with the last commands that use the texture
++static bool texture_is_idle(struct wlr_vk_texture *texture) {
++	struct wlr_vk_command_buffer *cb = texture->last_used_cb;
++	if (cb == NULL || cb->use != texture->last_used_cb_use) {
++		return true; // a command buffer is acquired again only after it completed
++	}
++	if (cb->recording) {
++		return false;
++	}
++
++	struct wlr_vk_renderer *renderer = texture->renderer;
++	uint64_t current_point;
++	VkResult res = renderer->dev->api.vkGetSemaphoreCounterValueKHR(renderer->dev->dev,
++		renderer->timeline_semaphore, &current_point);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkGetSemaphoreCounterValueKHR", res);
++		return false;
++	}
++	return cb->timeline_point <= current_point;
++}
++
+ void vulkan_texture_destroy(struct wlr_vk_texture *texture) {
+ 	if (texture->buffer != NULL && !texture->host_target) {
+ 		wlr_addon_finish(&texture->buffer_addon);
+ 		texture->buffer = NULL;
+ 	}
+ 
+-	// when we recorded a command to fill this image _this_ frame,
+-	// it has to be executed before the texture can be destroyed.
+-	// Add it to the renderer->destroy_textures list, destroying
+-	// _after_ the stage command buffer has executed
+-	if (texture->last_used_cb != NULL) {
++	// Commands that use this image have to complete before the texture can be
++	// destroyed: then it goes to the command buffer's destroy_textures, which
++	// the next frame looks at. Otherwise it goes now, as there may be no next
++	// frame.
++	if (!texture_is_idle(texture)) {
+ 		assert(texture->destroy_link.next == NULL); // not already inserted
+ 		wl_list_insert(&texture->last_used_cb->destroy_textures,
+ 			&texture->destroy_link);
