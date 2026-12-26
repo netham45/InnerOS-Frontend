@@ -1,0 +1,99 @@
+vkr: a program's memory budget stays its own when another one starts
+
+The guest measures what a program can get when it starts, and tells the server (SET_LIMITS). The server kept the last number for all of them, and
+VK_EXT_memory_budget read it at every query. Beside a game that has all the memory a new Vulkan program is told as little as 256 MiB: the game's own
+budget was then 172 MiB with GiB of its textures in use. The number is now kept with the program that it is for.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -883,6 +883,8 @@ vkr_context_create(uint32_t ctx_id,
+    }
+ 
+    ctx->ctx_id = ctx_id;
++   if (!gpud_guest_limits(&ctx->memory_limit, NULL))
++      ctx->memory_limit = UINT64_MAX;
+    ctx->retire_fence = cb;
+    ctx->debug_name = malloc(debug_len + 1);
+    if (!ctx->debug_name)
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -69,6 +69,8 @@ struct vkr_context {
+    uint32_t ctx_id;
+    /* bytes of this context's live VkDeviceMemory in each of the guest's heaps: its memory budget's usage */
+    atomic_uint_fast64_t heap_bytes[VKR_GUEST_HEAP_COUNT];
++   /* what this program was told it can allocate when it started (SET_LIMITS), UINT64_MAX: nothing */
++   uint64_t memory_limit;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
+    char *debug_name;
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -690,25 +690,26 @@ vkr_dispatch_vkGetPhysicalDeviceQueueFamilyProperties(
+                                               args->pQueueFamilyProperties);
+ }
+ 
+-/* All the memory a game may allocate, over both heaps (SET_LIMITS). */
++/* All the memory a game may allocate, over both heaps.  It stays what the guest said when this game started: every program that starts gets a number of its own. */
+ static uint64_t
+-vkr_physical_device_guest_memory_limit(const struct vkr_physical_device *physical_dev)
++vkr_physical_device_guest_memory_limit(const struct vkr_context *ctx, const struct vkr_physical_device *physical_dev)
+ {
+    /* a limit of 0 is a limit too (gpud offers no Venus context then); only a test bed that never sets limits sees the host's total */
++   if (ctx->memory_limit != UINT64_MAX)
++      return ctx->memory_limit;
+    uint64_t limit = 0;
+-   if (!gpud_guest_limits(&limit, NULL)) {
+-      for (uint32_t i = 0; i < physical_dev->memory_properties.memoryHeapCount; i++)
+-         limit += physical_dev->memory_properties.memoryHeaps[i].size;
+-   }
++   for (uint32_t i = 0; i < physical_dev->memory_properties.memoryHeapCount; i++)
++      limit += physical_dev->memory_properties.memoryHeaps[i].size;
+    return limit;
+ }
+ 
+ static void
+-vkr_physical_device_guest_memory_properties(const struct vkr_physical_device *physical_dev,
++vkr_physical_device_guest_memory_properties(const struct vkr_context *ctx,
++                                            const struct vkr_physical_device *physical_dev,
+                                             VkPhysicalDeviceMemoryProperties *out)
+ {
+    /* two thirds and one third, RADV's split of an APU's memory; the sizes add up to the limit, so nothing is promised twice */
+-   const uint64_t limit = vkr_physical_device_guest_memory_limit(physical_dev);
++   const uint64_t limit = vkr_physical_device_guest_memory_limit(ctx, physical_dev);
+    const uint64_t system = (limit / 3) & ~((UINT64_C(2) << 20) - 1);
+    memset(out, 0, sizeof(*out));
+    out->memoryTypeCount = physical_dev->guest_type_count;
+@@ -720,12 +721,12 @@ vkr_physical_device_guest_memory_properties(const struct vkr_physical_device *ph
+ 
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
+-   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetPhysicalDeviceMemoryProperties *args)
+ {
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+-   vkr_physical_device_guest_memory_properties(physical_dev, args->pMemoryProperties);
++   vkr_physical_device_guest_memory_properties(dispatch->data, physical_dev, args->pMemoryProperties);
+ }
+ 
+ static void
+@@ -830,15 +831,15 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+ {
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
++   struct vkr_context *ctx = dispatch->data;
+    VkPhysicalDeviceMemoryProperties *memory = &args->pMemoryProperties->memoryProperties;
+-   vkr_physical_device_guest_memory_properties(physical_dev, memory);
++   vkr_physical_device_guest_memory_properties(ctx, physical_dev, memory);
+ 
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget = vkr_find_struct(
+       args->pMemoryProperties->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+    if (budget) {
+       /* Each heap can take what is left of the one limit, up to its size (Vulkan wants a budget above 0). */
+-      struct vkr_context *ctx = dispatch->data;
+-      const uint64_t limit = vkr_physical_device_guest_memory_limit(physical_dev);
++      const uint64_t limit = vkr_physical_device_guest_memory_limit(ctx, physical_dev);
+       uint64_t used[VKR_GUEST_HEAP_COUNT], total = 0;
+       for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++)
+          total += used[i] = atomic_load(&ctx->heap_bytes[i]);
