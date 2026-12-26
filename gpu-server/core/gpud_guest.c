@@ -413,7 +413,8 @@ EXPORT void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes)
 
 /* Maps of 2 MiB or more lie at a VA congruent to their first run's guest offset modulo 2 MiB: the guest's large blocks are 2 MiB aligned, so
  * VA and memory line up and the GPU and the console's page tables use 2 MiB leaves (one table page per 2 MiB otherwise, from the system's
- * fixed pool).  Smaller ones at 64 KiB, the alignment of every tiled image layout of this GPU. */
+ * fixed pool).  All lie at 64 KiB, the alignment of every tiled image layout of this GPU, wherever in 64 KiB the first run starts: the driver
+ * refuses storage that does not. */
 static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool claim, uint64_t own_room, struct gpud_guest_map **out)
 {
     *out = NULL;
@@ -439,7 +440,7 @@ static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool cl
     }
     atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
     const bool large = bytes >= VA_BLOCK;
-    const uint64_t lead = large ? runs[0].addr & (VA_BLOCK - 1) : 0;
+    const uint64_t lead = large ? runs[0].addr & (VA_BLOCK - VA_UNIT) : 0;
     map->reserved = bytes + lead;
     rc = va_take(map->reserved, large ? VA_BLOCK : VA_UNIT, own_room, &map->base);
     if (rc) {

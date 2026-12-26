@@ -123,14 +123,18 @@ static void test_alignment(void)
         assert(!(va & ((i % 2 ? 2 * MIB : 64 << 10) - 1)));
     }
     for (unsigned i = 0; i < 6; i++) assert(gpud_guest_map_drop(maps[i]) == 0);
-    /* a large map whose first run starts 16 KiB into a 2 MiB block lies 16 KiB into a 2 MiB block of VA too: VA and guest offset line up */
-    const struct gpud_guest_run off = {230 * MIB + 2 * MIB + GPUD_GUEST_PAGE, 4 * MIB};
-    struct gpud_guest_map *m;
-    assert(gpud_guest_map_create(&off, 1, true, &m) == 0);
-    assert(((uintptr_t)gpud_guest_map_va(m) & (2 * MIB - 1)) == GPUD_GUEST_PAGE);
-    *(volatile uint32_t *)gpud_guest_map_va(m) = 0x77;
-    assert(guest_word(off.addr) == 0x77);
-    assert(gpud_guest_map_drop(m) == 0);
+    /* a large map whose first run starts 192 KiB into a 2 MiB block lies 192 KiB into a 2 MiB block of VA too: VA and guest offset line up.  One that starts
+     * 496 KiB into it (a buffer of 1919x1080 in the desktop check) lies on 64 KiB all the same: the driver refuses a texture's storage that does not */
+    static const uint64_t starts[][2] = {{192 << 10, 192 << 10}, {496 << 10, 448 << 10}, {GPUD_GUEST_PAGE, 0}};
+    for (unsigned i = 0; i < 3; i++) {
+        const struct gpud_guest_run off = {232 * MIB + starts[i][0], 4 * MIB};
+        struct gpud_guest_map *m;
+        assert(gpud_guest_map_create(&off, 1, true, &m) == 0);
+        assert(((uintptr_t)gpud_guest_map_va(m) & (2 * MIB - 1)) == starts[i][1]);
+        *(volatile uint32_t *)gpud_guest_map_va(m) = 0x77 + i;
+        assert(guest_word(off.addr) == 0x77 + i);
+        assert(gpud_guest_map_drop(m) == 0);
+    }
 }
 
 /* A game reads memory it freed and past the end of what it allocated, which on the PS5 must never find a hole.  Around, behind and after a
