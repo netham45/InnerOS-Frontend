@@ -37,8 +37,8 @@ struct gpud_guest_runs {
 int gpud_guest_runs_add(struct gpud_guest_runs *rx, const uint32_t *words, uint32_t n);
 void gpud_guest_runs_reset(struct gpud_guest_runs *rx);
 
-/* Runs placed back to back in one VA range (from 2 MiB up at a VA congruent to the first run's guest offset modulo 2 MiB, else 64 KiB aligned),
- * CPU and GPU read/write.  The range lives while it
+/* Runs placed back to back in one VA range (64 KiB aligned; from 2 MiB up congruent to the first run's guest offset modulo 2 MiB, rounded down to
+ * 64 KiB), CPU and GPU read/write.  The range lives while it
  * has holds; the last drop unmaps it.  Each GPU import of the range (ps5wl_host_pointer_imported) holds it until the GPU's queue passed
  * its free (ps5wl_host_pointer_retired).  Observers keep the record (not the mapping) to read the outcome of that unmap: a proof of
  * retirement.  claim: the runs are handed over to the GPU (storage, a Venus blob): a page already handed over and still mapped is refused
