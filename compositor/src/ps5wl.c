@@ -3487,6 +3487,17 @@ static int compositor_main(int argc, char *argv[]) {
 	/* Set the WAYLAND_DISPLAY environment variable to our socket and run the
 	 * startup command if requested. */
 setenv("WAYLAND_DISPLAY", socket, true);
+#ifdef PS5WL_PS5
+	if (!wl_list_empty(&server.outputs)) {
+		/* The guest sets aside memory for screen buffers of this size when it boots (ps5wl_boot_core.c). */
+		const struct tinywl_output *output = wl_container_of(server.outputs.next, output, link);
+		char w[12], h[12];
+		snprintf(w, sizeof(w), "%d", output->wlr_output->width);
+		snprintf(h, sizeof(h), "%d", output->wlr_output->height);
+		setenv("PS5WL_SCANOUT_W", w, true);
+		setenv("PS5WL_SCANOUT_H", h, true);
+	}
+#endif
 #if defined(PS5WL_PS5) && (!defined(PS5WL_SESSION) || !PS5WL_SESSION)
 	ps5_autostart();
 #elif !defined(PS5WL_PS5)
