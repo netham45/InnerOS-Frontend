@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -78,9 +79,16 @@ static void *capture_thread(void *arg) {
  free(job);
  return NULL;
 }
-static int capture_serve(struct ps5_capture *capture) {
- int fd = capture->fd;
- int client = accept(fd, NULL, NULL); if (client < 0) return 0;
+bool ps5_capture_serve(struct ps5_capture *capture) {
+ int client = accept(capture->fd, NULL, NULL);
+ if (client < 0) {
+  if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return true;
+  /* The PS5 ends listening sockets when its network goes away: such a socket stays readable and never accepts. */
+  struct pollfd still = { .fd = capture->fd, .events = POLLIN };
+  if (poll(&still, 1, 0) <= 0) return true;
+  ps5log("scanout debug PNG pull ended: the network went away");
+  return false;
+ }
  fcntl(client, F_SETFD, FD_CLOEXEC);
  int flags = fcntl(client, F_GETFL);
  fcntl(client, F_SETFL, flags & ~O_NONBLOCK);
@@ -89,7 +97,7 @@ static int capture_serve(struct ps5_capture *capture) {
 #ifdef SO_NOSIGPIPE
  int yes = 1; setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
- if (!capture->snap) { capture_encode(capture, client, NULL); return 0; }
+ if (!capture->snap) { capture_encode(capture, client, NULL); return true; }
  /* The encode (about a second) must not hold up the thread that serves flips: it copies the scanout once and a thread of its own encodes the copy. One at a time. */
  bool expected = false;
  struct capture_job *job = malloc(sizeof(*job));
@@ -97,7 +105,7 @@ static int capture_serve(struct ps5_capture *capture) {
  pthread_t thread;
  if (!job || !snapshot || !atomic_compare_exchange_strong(&capture->busy, &expected, true)) {
   ps5log("scanout PNG capture refused: %s", job && snapshot ? "another capture is running" : "no memory");
-  free(job); free(snapshot); close(client); return 0;
+  free(job); free(snapshot); close(client); return true;
  }
  capture->snap(capture->data, snapshot);
  *job = (struct capture_job){ capture, client, snapshot };
@@ -109,17 +117,17 @@ static int capture_serve(struct ps5_capture *capture) {
   free(job); free(snapshot); close(client);
  }
  pthread_attr_destroy(&attr);
- return 0;
+ return true;
 }
 static int capture_ready(int fd, uint32_t mask, void *data) {
+ struct ps5_capture *capture = data;
 #if defined(PS5WL_PS5) && !defined(SCANOUT_STAGE)
  PS5_SAFETY_MARK_CALLBACK("ps5_capture_ready");
 #endif
  (void)fd; (void)mask;
- return capture_serve(data);
+ if (!ps5_capture_serve(capture)) { wl_event_source_remove(capture->source); capture->source = NULL; }
+ return 0;
 }
-/* The display thread serves the socket itself (display_thread.h): it owns the scanout this reads. */
-void ps5_capture_serve(struct ps5_capture *capture) { (void)capture_serve(capture); }
 int ps5_capture_fd(const struct ps5_capture *capture) { return capture->fd; }
 struct ps5_capture *ps5_capture_listen(unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
  if (width > CAPTURE_MAX_WIDTH) return NULL;

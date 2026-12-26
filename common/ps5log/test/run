@@ -372,6 +372,34 @@ with (BUILD / "bp-stderr.log").open("w+") as stderr:
             bp.terminate()
             bp.wait(timeout=3)
 
+# The PS5 ends every listening socket when its network goes away. The server must take
+# clients again, and must not spend a CPU on the dead socket meanwhile.
+with socket.socket() as reservation:
+    reservation.bind(("127.0.0.1", 0))
+    lost_port = reservation.getsockname()[1]
+with (BUILD / "lost-stderr.log").open("w+") as stderr:
+    lost = subprocess.Popen([str(BUILD / "server"), str(lost_port)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=stderr, text=True)
+    try:
+        assert lost.stdout.readline() == "ready\n"
+
+        def ask(text):
+            lost.stdin.write(text + "\n")
+            lost.stdin.flush()
+            return lost.stdout.readline()
+
+        before = int(ask("cpu").split()[1])
+        assert ask("network-lost") == "network-lost\n"
+        time.sleep(3)
+        used = int(ask("cpu").split()[1]) - before
+        assert used < 300, f"the server spent {used} ms of CPU time in 3 s on a dead socket"
+        with socket.create_connection(("127.0.0.1", lost_port), timeout=3) as client, client.makefile("rb") as reader:
+            assert line(reader)[1] == "backlog-044"
+        print(f"PASS: a lost listening socket is opened again ({used} ms of CPU time in 3 s)")
+    finally:
+        lost.terminate()
+        lost.wait(timeout=3)
+
 # Port zero must permit simultaneous independent client loggers. Mapping it to
 # a fixed default port makes the second process fail before client startup.
 with (BUILD / "ephemeral-stderr.log").open("w+") as stderr:

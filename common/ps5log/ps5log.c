@@ -34,7 +34,9 @@ static char ring[RING_LINES][LINE_BYTES];
 static size_t lengths[RING_LINES];
 static uint64_t next_line;
 static char log_name[64] = "ps5wl";
-static int listener = -1;
+static int started;
+static int listener = -1; /* the server thread's, once it runs */
+static uint16_t listen_port;
 static void (*_Atomic tick_fn)(void);
 
 struct client {
@@ -125,6 +127,29 @@ static void disconnect_client(struct client *client) {
     close(fd);
 }
 
+static int open_listener(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    int one = 1;
+    struct sockaddr_in address;
+    socklen_t size = sizeof(address);
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(listen_port);
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+        nonblocking(fd) < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(fd, MAX_CLIENTS) < 0 || getsockname(fd, (struct sockaddr *)&address, &size) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    listen_port = ntohs(address.sin_port);
+    return fd;
+}
+
 static void *serve(void *unused) {
     (void)unused;
     struct client clients[MAX_CLIENTS];
@@ -133,8 +158,12 @@ static void *serve(void *unused) {
     for (size_t i = 0; i < MAX_CLIENTS; ++i)
         clients[i].fd = -1;
     int replay_pending = 0;
-    uint64_t last_tick_ms = monotonic_ms();
+    uint64_t last_tick_ms = monotonic_ms(), relisten_ms = 0;
     for (;;) {
+        if (listener < 0 && monotonic_ms() >= relisten_ms) {
+            listener = open_listener();
+            relisten_ms = monotonic_ms() + 1000;
+        }
         /* The listener, plus POLLOUT for each client whose socket is full: a
          * blocked client is retried when the kernel can take bytes, not on a
          * timer. New ring lines are still noticed by the 10 ms timeout. */
@@ -157,12 +186,20 @@ static void *serve(void *unused) {
                     atomic_fetch_add_explicit(&test_pollout_wakes, 1, memory_order_relaxed);
 #endif
                 }
-        if (ready > 0 && (pfds[0].revents & POLLIN)) {
+        if (ready > 0 && pfds[0].revents) {
             /* Bounded acceptance keeps a busy listener from starving delivery. */
             for (size_t accepted = 0; accepted < MAX_CLIENTS; ++accepted) {
                 int fd = accept(listener, NULL, NULL);
-                if (fd < 0)
+                if (fd < 0) {
+                    /* The PS5 ends listening sockets when its network goes away. Such a socket is
+                     * always ready and never accepts: keeping it costs a whole CPU. */
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(listener);
+                        listener = -1;
+                        relisten_ms = monotonic_ms() + 1000;
+                    }
                     break;
+                }
                 if (nonblocking(fd) < 0 || suppress_sigpipe(fd) < 0) {
                     close(fd);
                     continue;
@@ -331,23 +368,14 @@ static void *serve(void *unused) {
 
 int ps5log_init(const char *name, uint16_t port) {
     pthread_mutex_lock(&lock);
-    if (listener >= 0) {
+    if (started) {
         pthread_mutex_unlock(&lock);
         errno = EALREADY;
         return -1;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    listen_port = port;
+    int fd = open_listener();
     if (fd < 0)
-        goto fail;
-    int one = 1;
-    struct sockaddr_in address;
-    memset(&address, 0, sizeof(address));
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons(port);
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
-        nonblocking(fd) < 0 || bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
-        listen(fd, MAX_CLIENTS) < 0)
         goto fail;
 #if !defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
@@ -371,6 +399,7 @@ int ps5log_init(const char *name, uint16_t port) {
         listener = -1;
         goto fail;
     }
+    started = 1;
     snprintf(log_name, sizeof(log_name), "%s", name && *name ? name : "ps5wl");
     for (char *p = log_name; *p; ++p)
         if (*p == '\n' || *p == '\r') *p = '_';
@@ -434,7 +463,7 @@ void ps5log(const char *fmt, ...) {
             ring[slot][lengths[slot]] = '\0';
 #ifndef PS5WL_PS5
 #if defined(PS5WL_PF) && PS5WL_PF
-            if (!packed_pf || listener < 0)
+            if (!packed_pf || !started)
 #endif
                 fwrite(ring[slot], 1, lengths[slot], stderr);
 #endif

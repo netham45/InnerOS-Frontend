@@ -33,7 +33,7 @@ struct msg {
 
 struct extra_fd {
 	int fd;
-	void (*ready)(void *);
+	bool (*ready)(void *);
 	void *arg;
 };
 
@@ -134,7 +134,7 @@ void ps5_display_destroy(struct ps5_display *d) {
 	free(d);
 }
 
-bool ps5_display_add_fd(struct ps5_display *d, int fd, void (*ready)(void *), void *arg) {
+bool ps5_display_add_fd(struct ps5_display *d, int fd, bool (*ready)(void *), void *arg) {
 	if (d->started || d->nfds >= MAX_FDS)
 		return false;
 	struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
@@ -426,8 +426,15 @@ static void *thread_main(void *arg) {
 				continue;
 			}
 			for (unsigned f = 0; f < d->nfds; f++)
-				if (d->fds[f].fd == evs[i].data.fd)
-					{ ps5_hb_enter(d->hb, "descriptor"); d->fds[f].ready(d->fds[f].arg); ps5_hb_leave(d->hb); }
+				if (d->fds[f].fd == evs[i].data.fd) {
+					ps5_hb_enter(d->hb, "descriptor");
+					if (!d->fds[f].ready(d->fds[f].arg)) {
+						epoll_ctl(d->epfd, EPOLL_CTL_DEL, d->fds[f].fd, NULL);
+						d->fds[f] = d->fds[--d->nfds];
+					}
+					ps5_hb_leave(d->hb);
+					break;
+				}
 		}
 		t = now_ns();
 		if (d->idle_due_ns && d->idle_due_ns <= t) {

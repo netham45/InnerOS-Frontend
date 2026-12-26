@@ -1233,7 +1233,7 @@ static void d_thread_init(void *ctx) {
  ps5_ui_thread_priority("videoout-display");
  ps5log("display thread started");
 }
-static void capture_ready_d(void *arg) { ps5_capture_serve(arg); }
+static bool capture_ready_d(void *arg) { return ps5_capture_serve(arg); }
 
 /* ---- the wlroots thread's side of the flips ---------------------------------------------------------------------------------------------- */
 static void report_done(struct ps5_backend *b, uint32_t commit_seq) {

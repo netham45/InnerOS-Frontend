@@ -60,8 +60,8 @@ void ps5_display_guest_present(struct ps5_display *d, uint64_t now_ns);
 void ps5_display_set_enabled(struct ps5_display *d, bool enabled);
 bool ps5_display_hw_pending(const struct ps5_display *d);
 uint64_t ps5_display_flips(const struct ps5_display *d);
-/* Before the thread starts: a descriptor the thread serves (the capture socket). */
-bool ps5_display_add_fd(struct ps5_display *d, int fd, void (*ready)(void *), void *arg);
+/* Before the thread starts: a descriptor the thread serves (the capture socket), until `ready` returns false. */
+bool ps5_display_add_fd(struct ps5_display *d, int fd, bool (*ready)(void *), void *arg);
 
 /* ---- the wlroots side ---- */
 int ps5_display_event_fd(const struct ps5_display *d);

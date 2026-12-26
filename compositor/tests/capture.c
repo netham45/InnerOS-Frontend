@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 static atomic_uint samples;
 static pthread_t main_thread;
 static atomic_bool encoded_on_main;   /* set when a step ran on the wrong thread (named for the encode, the one that matters) */
@@ -26,7 +27,7 @@ static uint32_t snap_pixel(const void *snapshot, void *data, unsigned x, unsigne
  if (pthread_equal(pthread_self(), main_thread)) atomic_store(&encoded_on_main, true);    /* the encode must not run on the serving thread */
  return ((const uint32_t *)snapshot)[y * 17 + x];
 }
-static int serve(int fd, uint32_t mask, void *data) { (void)fd; (void)mask; ps5_capture_serve(data); return 0; }
+static int serve(int fd, uint32_t mask, void *data) { (void)fd; (void)mask; return !ps5_capture_serve(data); }
 int main(int argc, char **argv) {
  main_thread = pthread_self();
  struct wl_display *display = wl_display_create();
@@ -41,6 +42,9 @@ int main(int argc, char **argv) {
  int rc = 0;
  while (atomic_load(&samples) < 17 * 9) if (wl_event_loop_dispatch(loop, snapshot ? 50 : -1) < 0) { rc = 3; break; }
  if (atomic_load(&encoded_on_main)) rc = 4;
+ if (!ps5_capture_serve(capture)) rc = 5;                    /* nobody connects: the socket goes on listening */
+ shutdown(ps5_capture_fd(capture), SHUT_RDWR);               /* what the PS5 does to it when its network goes away */
+ if (ps5_capture_serve(capture)) rc = 6;
  ps5_capture_destroy(capture); wl_display_destroy(display);
  return rc;
 }

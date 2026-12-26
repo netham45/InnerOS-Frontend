@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/socket.h>
 #ifdef PS5LOG_TEST
 #include <pthread.h>
 void ps5log_test_hold_first(int hold);
@@ -80,6 +81,23 @@ int main(int argc, char **argv) {
             puts("wait-ready");
             fflush(stdout);
         } else if (!strcmp(command, "live\n")) ps5log("live-one\nlive-two\n");
+        else if (!strcmp(command, "network-lost\n")) {
+            /* The PS5 ends listening sockets when its network goes away. */
+            for (int fd = 3; fd < 64; ++fd) {
+                int listening = 0;
+                socklen_t size = sizeof(listening);
+                if (!getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) && listening)
+                    shutdown(fd, SHUT_RDWR);
+            }
+            puts("network-lost");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "cpu\n")) {
+            struct timespec used;
+            clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
+            printf("cpu %ld\n", (long)used.tv_sec * 1000 + used.tv_nsec / 1000000);
+            fflush(stdout);
+        }
         else if (!strcmp(command, "emergency\n")) raise(SIGUSR1);
         else if (!strcmp(command, "tick\n")) {
             if (!atomic_load_explicit(&ticks, memory_order_relaxed)) return 7;

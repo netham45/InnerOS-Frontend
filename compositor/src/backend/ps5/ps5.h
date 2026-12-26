@@ -174,10 +174,10 @@ struct ps5_capture *ps5_capture_listen_snapshot(unsigned, unsigned, size_t, void
 struct ps5_capture *ps5_capture_create(struct wl_event_loop *, unsigned, unsigned,
  uint32_t (*)(void *, unsigned, unsigned), void *);
 void ps5_capture_destroy(struct ps5_capture *);
-/* Without a wl loop: the caller polls ps5_capture_fd and calls ps5_capture_serve when it is readable (the display thread does). */
+/* Without a wl loop: the caller polls ps5_capture_fd and calls ps5_capture_serve when it is readable (the display thread does), until that returns false: the socket is dead. */
 struct ps5_capture *ps5_capture_listen(unsigned, unsigned, uint32_t (*)(void *, unsigned, unsigned), void *);
 int ps5_capture_fd(const struct ps5_capture *);
-void ps5_capture_serve(struct ps5_capture *);
+bool ps5_capture_serve(struct ps5_capture *);
 void ps5_autostart(void);
 int ps5_safety_init(struct wl_event_loop *);
 int ps5_safety_thread_stack(unsigned);

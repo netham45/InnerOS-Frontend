@@ -105,10 +105,11 @@ static void op_timer(void *ctx, enum ps5_display_timer which, uint64_t t) {
 		ps5_display_timer_set(d, PS5_DT_SYSTEM, 20);
 	}
 }
-static void fd_ready(void *arg) {
+static bool fd_ready(void *arg) {
 	uint64_t v;
-	(void)!read(*(int *)arg, &v, sizeof(v));
+	const bool have = read(*(int *)arg, &v, sizeof(v)) == sizeof(v);
 	atomic_fetch_add(&g.fd_hits, 1);
+	return have && v != 2;                             /* 2: the descriptor is dead */
 }
 
 static void reset(void) {
@@ -181,7 +182,13 @@ static void case_stalled_w_and_blocked_submit(void) {
 	const uint64_t one = 1;
 	(void)!write(efd, &one, sizeof(one));
 	sleep_ms(50);
-	CHECK(atomic_load(&g.fd_hits) >= 1, "descriptor served");
+	CHECK(atomic_load(&g.fd_hits) == 1, "descriptor served %u times", atomic_load(&g.fd_hits));
+	const uint64_t dead = 2;
+	(void)!write(efd, &dead, sizeof(dead));
+	sleep_ms(50);
+	(void)!write(efd, &one, sizeof(one));
+	sleep_ms(50);
+	CHECK(atomic_load(&g.fd_hits) == 2, "a dead descriptor is not served again: %u", atomic_load(&g.fd_hits));
 	CHECK(atomic_load(&g.on_display_thread_only), "SubmitFlip was called from a thread other than the display thread");
 	printf("PASS W returned in %llu us from a 1.5 s SubmitFlip; %u idle flips with W away, completions coalesced (%u), 1 outstanding at most, timer %u fd %u\n",
 		(unsigned long long)(returned / 1000), idle, idle_total, atomic_load(&g.timer_hits), atomic_load(&g.fd_hits));
