@@ -410,7 +410,7 @@ static struct ps5_pointer_picture d_picture(const struct ps5_backend *b, unsigne
    .width = (uint32_t)b->mode.width, .height = (uint32_t)b->mode.height };
  const struct ps5_scanout_image *image = &b->direct.guest[index - BUFFER_COUNT].image;
  return (struct ps5_pointer_picture){ .id = index, .pixels = image->data, .width = image->width, .height = image->height,
-  .bgra = image->format == PS5_VO_BGRA8, .sampled = true };
+  .bgra = image->format == PS5_VO_BGRA8 };
 }
 /* ps5_display_ops.submit: display thread. */
 static int d_submit(void *ctx, unsigned index, uint64_t flip_id, uint32_t commit_seq, bool idle) {
@@ -695,11 +695,14 @@ static bool output_set_cursor_pixels(struct wlr_output *output, const struct wlr
  pointer_changed(b);
  return true;
 }
-/* The composite may sample the guest image that is on screen. */
-static void output_composite_begin(struct wlr_output *output) { ps5_pointer_lift(&from_output(output)->pointer); }
+/* A composite is about to sample this buffer, which may be the guest image that is on screen. */
+static void output_composite_reads(struct wlr_output *output, struct wlr_buffer *buffer) {
+	struct ps5_scanout_image image;
+	if (ps5_zc_buffer_scanout(buffer, &image)) ps5_pointer_lift(&from_output(output)->pointer, image.data);
+}
 static const struct wlr_output_impl output_impl = {
  .test = output_test, .commit = output_commit, .destroy = output_destroy,
- .set_cursor_pixels = output_set_cursor_pixels, .move_cursor = output_move_cursor, .composite_begin = output_composite_begin,
+ .set_cursor_pixels = output_set_cursor_pixels, .move_cursor = output_move_cursor, .composite_reads = output_composite_reads,
 };
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;

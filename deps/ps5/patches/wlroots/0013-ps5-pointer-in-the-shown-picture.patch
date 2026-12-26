@@ -2,8 +2,8 @@ wlroots: the backend draws the pointer into the picture on screen; the sRGB outp
 
 A software cursor made every frame a composite. A backend with set_cursor_pixels gets the cursor's pixels (kept beside
 the texture of a cursor-sized ARGB8888 image) and draws them itself: moving the cursor then asks for no frame, and a
-visible cursor does not rule direct scanout out. composite_begin tells it that the renderer is about to read the buffers
-that are on screen.
+visible cursor does not rule direct scanout out. composite_reads names each buffer the renderer is about to read, which
+may be on screen.
 
 The compositor passes an sRGB output transform to have one render pass instead of two. The scene took any transform as a
 reason to composite, though an sRGB buffer shown as is already has the pixels the composite would give it.
@@ -41,10 +41,10 @@ reason to composite, though an sRGB buffer shown as is already has the pixels th
 +	bool (*set_cursor_pixels)(struct wlr_output *output,
 +		const struct wlr_output_cursor_pixels *cursor);
 +	/**
-+	 * ps5wl: a frame is about to be composited (not scanned out directly): from
-+	 * here on the renderer may read the buffers on screen.
++	 * ps5wl: a frame is about to be composited (not scanned out directly) and
++	 * the renderer reads this buffer for it. Called for each buffer in it.
 +	 */
-+	void (*composite_begin)(struct wlr_output *output);
++	void (*composite_reads)(struct wlr_output *output, struct wlr_buffer *buffer);
  	/**
  	 * Cleanup backend-specific resources tied to the output.
  	 */
@@ -284,12 +284,18 @@ reason to composite, though an sRGB buffer shown as is already has the pixels th
  	}
  
  	if (scanout_result == SCANOUT_INELIGIBLE) {
-@@ -2478,6 +2499,10 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+@@ -2478,6 +2499,16 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
  		return true;
  	}
  
-+	if (output->impl->composite_begin) {
-+		output->impl->composite_begin(output);
++	for (int i = 0; output->impl->composite_reads && i < list_len; i++) {
++		if (list_data[i].node->type != WLR_SCENE_NODE_BUFFER) {
++			continue;
++		}
++		struct wlr_scene_buffer *read = wlr_scene_buffer_from_node(list_data[i].node);
++		if (read->buffer != NULL) {
++			output->impl->composite_reads(output, read->buffer);
++		}
 +	}
 +
  	struct wlr_swapchain *swapchain = options->swapchain;

@@ -811,6 +811,27 @@ int main(void) {
 	drain();
 	CHECK(show(a, 10));
 	printf("PASS direct <-> composited transitions keep the image on screen from the guest until it is replaced\n");
+	/* Two of a guest's three buffers are scanned out and one is composited, as KWin's are when one did not get one piece of memory: the composite does not read the image on
+	 * screen, so every picture has the pointer until the next one replaces it. */
+	{
+		int none = 0, small = 16;
+		struct cimage *const turn[3] = { b, dumb, a };
+		on_server(cursor_cb, &small);
+		drain();
+		for (unsigned i = 0; i < 12; i++) {
+			struct cimage *const next = turn[i % 3];
+			present_until_pending(next, 400 + i);
+			CHECK((pending_address() == next->memory) == (next != dumb));
+			CHECK(guest_clean(dumb->memory));
+			CHECK(shown_at(104, 104) == 0xffffff);
+			vblank();
+			SETTLE(next->last_done == 400 + i);
+			CHECK(shown_at(104, 104) == 0xffffff);
+		}
+		on_server(cursor_cb, &none);
+		drain();
+		printf("PASS the pointer stays on screen while a guest's frames are scanned out and composited in turn\n");
+	}
 
 	/* 3. Destroyed while on screen: kept mapped and registered until another frame is on screen, then both let go. */
 	drain();

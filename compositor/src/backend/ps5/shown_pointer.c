@@ -184,8 +184,6 @@ static bool paint(struct ps5_pointer *p, struct ps5_pointer_spot *s, bool draw) 
 	return changed;
 }
 
-static bool wanted(const struct ps5_pointer *p, const struct ps5_pointer_spot *s) { return !(p->lifted && s->picture.sampled); }
-
 void ps5_pointer_init(struct ps5_pointer *p, uint32_t screen_width, uint32_t screen_height) {
 	*p = (struct ps5_pointer){ .screen_width = screen_width, .screen_height = screen_height };
 	pthread_mutex_init(&p->mu, NULL);
@@ -231,15 +229,15 @@ void ps5_pointer_move(struct ps5_pointer *p, int x, int y) {
 
 bool ps5_pointer_show(struct ps5_pointer *p, const struct ps5_pointer_picture *picture, bool frame) {
 	pthread_mutex_lock(&p->mu);
-	/* A composite that is flipped to has been rendered, and a guest image is only flipped to when none was being made. */
-	if (frame) p->lifted = false;
 	struct ps5_pointer_spot *s = NULL, *unused = NULL;
 	for (unsigned i = 0; i < sizeof(p->spot) / sizeof(p->spot[0]); i++) {
+		/* A composite that is flipped to has been rendered, and a guest image is only flipped to when none was being made. */
+		if (frame) p->spot[i].lifted = false;
 		if (p->spot[i].used && p->spot[i].picture.id == picture->id) s = &p->spot[i];
 		else if (!p->spot[i].used) unused = &p->spot[i];
 	}
-	if (!s && (s = unused)) { s->used = true; s->picture = *picture; }
-	const bool changed = s && wanted(p, s) && paint(p, s, true);
+	if (!s && (s = unused)) { s->used = true; s->lifted = false; s->picture = *picture; }
+	const bool changed = s && !s->lifted && paint(p, s, true);
 	pthread_mutex_unlock(&p->mu);
 	return changed;
 }
@@ -259,15 +257,18 @@ bool ps5_pointer_redraw(struct ps5_pointer *p) {
 	bool changed = false;
 	pthread_mutex_lock(&p->mu);
 	for (unsigned i = 0; i < sizeof(p->spot) / sizeof(p->spot[0]); i++)
-		if (p->spot[i].used && wanted(p, &p->spot[i])) changed |= paint(p, &p->spot[i], true);
+		if (p->spot[i].used && !p->spot[i].lifted) changed |= paint(p, &p->spot[i], true);
 	pthread_mutex_unlock(&p->mu);
 	return changed;
 }
 
-void ps5_pointer_lift(struct ps5_pointer *p) {
+void ps5_pointer_lift(struct ps5_pointer *p, const uint32_t *pixels) {
 	pthread_mutex_lock(&p->mu);
-	p->lifted = true;
-	for (unsigned i = 0; i < sizeof(p->spot) / sizeof(p->spot[0]); i++)
-		if (p->spot[i].used && p->spot[i].picture.sampled) (void)paint(p, &p->spot[i], false);
+	for (unsigned i = 0; i < sizeof(p->spot) / sizeof(p->spot[0]); i++) {
+		struct ps5_pointer_spot *s = &p->spot[i];
+		if (!s->used || s->picture.pixels != pixels) continue;
+		s->lifted = true;
+		(void)paint(p, s, false);
+	}
 	pthread_mutex_unlock(&p->mu);
 }

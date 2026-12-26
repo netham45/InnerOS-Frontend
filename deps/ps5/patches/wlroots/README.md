@@ -183,7 +183,7 @@ mismatch is refused, never repacked or copied.
 Patch 0013 lets a backend draw the pointer itself. With `set_cursor_pixels` in
 its `wlr_output_impl` it gets the pixels of a cursor image of up to 128x128
 (kept beside the texture), and a cursor move asks for no frame. The scene calls
-`composite_begin` before a frame is composited, so the backend can take the
+`composite_reads` for each buffer a composite is made of, so the backend can take the
 pointer out of a buffer the renderer may read. An sRGB output transform no
 longer rules direct scanout out: sRGB buffers shown as is are what the composite
 would be. PS5 side: `compositor/src/backend/ps5/shown_pointer.h`.

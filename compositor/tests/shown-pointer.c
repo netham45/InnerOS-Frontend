@@ -20,11 +20,11 @@ static size_t at(uint32_t w, uint32_t x, uint32_t y) {
 	const uint32_t pitch = (w + 127) / 128 * 128;
 	return (size_t)(y / 128) * (128 * pitch) + ((x / 512) * 65536 + tile_offset(x % 512, y % 128));
 }
-static struct picture make(unsigned id, uint32_t w, uint32_t h, bool bgra, bool sampled) {
+static struct picture make(unsigned id, uint32_t w, uint32_t h, bool bgra) {
 	struct picture pic = { .pixels = (size_t)((w + 127) / 128) * ((h + 127) / 128) * 16384 };
 	void *memory = NULL;
 	assert(!posix_memalign(&memory, 65536, pic.pixels * 4));
-	pic.p = (struct ps5_pointer_picture){ id, memory, w, h, bgra, sampled };
+	pic.p = (struct ps5_pointer_picture){ id, memory, w, h, bgra };
 	pic.own = malloc(pic.pixels * 4);
 	for (size_t i = 0; i < pic.pixels; i++) pic.own[i] = 0xff000000u | (uint32_t)(i * 2654435761u >> 8);
 	memcpy(memory, pic.own, pic.pixels * 4);
@@ -66,7 +66,7 @@ int main(void) {
 		cursor[y * CURSOR + x] = a << 24 | a << 16 | (a / 2) << 8 | a / 4;
 	}
 	ps5_pointer_init(&pointer, SCREEN_W, SCREEN_H);
-	struct picture ours = make(0, SCREEN_W, SCREEN_H, false, false), a = make(3, SCREEN_W, SCREEN_H, true, true), b = make(4, SCREEN_W, SCREEN_H, false, true);
+	struct picture ours = make(0, SCREEN_W, SCREEN_H, false), a = make(3, SCREEN_W, SCREEN_H, true), b = make(4, SCREEN_W, SCREEN_H, false);
 
 	/* moving, over every edge and tile border */
 	set_cursor(CURSOR, 5);
@@ -100,8 +100,15 @@ int main(void) {
 	ps5_pointer_shown(&pointer, b.p.id);
 	check_at(&b, 695, 695);
 
+	/* a composite is made of another image: the one on screen keeps the pointer, also while that moves */
+	ps5_pointer_lift(&pointer, a.p.pixels);
+	check_at(&b, 695, 695);
+	ps5_pointer_move(&pointer, 720, 720);
+	assert(ps5_pointer_redraw(&pointer));
+	check_at(&b, 715, 715);
+
 	/* a composite is made of the image on screen: the pointer is out of it, and stays out while it is flipped again, until the composite is shown */
-	ps5_pointer_lift(&pointer);
+	ps5_pointer_lift(&pointer, b.p.pixels);
 	assert(clean(&b));
 	ps5_pointer_move(&pointer, 710, 710);
 	ps5_pointer_redraw(&pointer);
@@ -111,7 +118,7 @@ int main(void) {
 	check_at(&ours, 705, 705);
 	ps5_pointer_shown(&pointer, ours.p.id);
 	assert(clean(&b));
-	ps5_pointer_lift(&pointer);                                      /* our own picture is never sampled */
+	ps5_pointer_lift(&pointer, b.p.pixels);                          /* the next composite of it: ours is on screen now and keeps the pointer */
 	check_at(&ours, 705, 705);
 	ps5_pointer_show(&pointer, &a.p, true);
 	ps5_pointer_shown(&pointer, a.p.id);
@@ -126,7 +133,7 @@ int main(void) {
 	assert(clean(&a));
 
 	/* a guest mode the display scales up: the image keeps its size and its place on the screen, so its own pixels in the picture */
-	struct picture small = make(5, 1920, 1080, true, true), odd = make(6, 3680, 2070, false, true);
+	struct picture small = make(5, 1920, 1080, true), odd = make(6, 3680, 2070, false);
 	set_cursor(2 * CURSOR, 10);
 	ps5_pointer_move(&pointer, 2010, 1010);
 	ps5_pointer_show(&pointer, &small.p, true);

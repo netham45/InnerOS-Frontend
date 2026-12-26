@@ -3,7 +3,8 @@
  *
  * What it covers is kept and put back before a picture leaves the screen: the guest repaints only what changed in an old buffer, and so does wlroots in ours.  A pixel that no
  * longer holds what was drawn was painted by the picture's owner meanwhile and is left alone.  The GPU must not read a picture with the pointer in it: ps5_pointer_lift takes it
- * out of the guest's image before a composite samples that, and keeps it out until the composite is on its way to the screen.
+ * out of a guest's image before a composite samples that image, and keeps it out until the composite is on its way to the screen.  Only that image loses it: taken out of a
+ * picture on screen that nobody reads, the pointer would be gone for a refresh with every composite.
  *
  * VideoOut's tiles are made of 8x8 pixel blocks that are 256 consecutive bytes (tiling.h); all access is by whole block.  Every call takes the pointer's own lock, which is held for
  * the pixel work only. */
@@ -23,12 +24,12 @@ struct ps5_pointer_picture {
 	uint32_t *pixels;
 	uint32_t width, height;
 	bool bgra;               /* byte order; else RGBA */
-	bool sampled;            /* the compositor's GPU may read it: a guest image */
 };
 
 struct ps5_pointer_kept { uint32_t *under, *drawn; size_t blocks; };
 struct ps5_pointer_spot {
 	bool used;
+	bool lifted;                     /* the GPU reads the picture: no pointer in it until the next frame is shown */
 	struct ps5_pointer_picture picture;
 	int x, y, w, h;                  /* blocks the pointer covers; w == 0: none */
 	struct ps5_pointer_kept kept;    /* w * h blocks */
@@ -44,7 +45,6 @@ struct ps5_pointer {
 	/* the image at the size it has in a picture of that size */
 	uint32_t *fitted;
 	uint32_t fitted_width, fitted_height;
-	bool lifted;
 	/* the picture on screen, the one flipping to it, and the one a failed flip left behind */
 	struct ps5_pointer_spot spot[3];
 	struct ps5_pointer_kept spare;
@@ -70,7 +70,7 @@ bool ps5_pointer_show(struct ps5_pointer *p, const struct ps5_pointer_picture *p
 void ps5_pointer_shown(struct ps5_pointer *p, unsigned id);
 /* The pointer moved or changed.  True when a pixel of a picture on screen changed. */
 bool ps5_pointer_redraw(struct ps5_pointer *p);
-/* The compositor's GPU is about to read the guest's images: they have their own pixels when this returns, until the next frame is shown. */
-void ps5_pointer_lift(struct ps5_pointer *p);
+/* The compositor's GPU is about to read the picture at `pixels`: it has its own pixels when this returns, until the next frame is shown. */
+void ps5_pointer_lift(struct ps5_pointer *p, const uint32_t *pixels);
 
 #endif
