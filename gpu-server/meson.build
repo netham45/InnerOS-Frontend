@@ -1,5 +1,8 @@
 project('ps5wl-gpud', 'c', version: '0.1', default_options: ['c_std=gnu11', 'warning_level=2'])
 cc = meson.get_compiler('c')
+# virglrenderer walks and edits Vulkan's pNext chains through other struct types and is written for this flag (its own meson.build sets it).  Without it the compiler
+# may keep a pNext it read before an edit: a guest's modifier list stayed in the create info of every Vulkan window's image, and RADV made the image linear.
+add_project_arguments('-fno-strict-aliasing', language: 'c')
 threads = dependency('threads')
 src = get_option('vkr_source')
 data_root = get_option('data_root')
@@ -292,6 +295,10 @@ if not meson.is_cross_build()
       test('venus-context-lifecycle', lifecycle, args: ['8', '4'], timeout: 600)
       # Venus memory over guest pages: a GPU fill lands in the guest's pages (tests/venus-guest-memory.c).
       test('venus-guest-memory', executable('venus-guest-memory-test', 'tests/venus-guest-memory.c',
+        link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
+        export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
+      # A Vulkan window's image is laid out as OpenGL and the display read it (tests/venus-window-tiles.c).
+      test('venus-window-tiles', executable('venus-window-tiles-test', 'tests/venus-window-tiles.c',
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
         export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
       # A Venus producer and a GL consumer over the same guest pages, through gpud-host's vtest socket: a pixel check (tests/vtest-venus-gl-pages.c).
