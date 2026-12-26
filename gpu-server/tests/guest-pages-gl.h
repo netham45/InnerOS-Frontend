@@ -64,7 +64,7 @@ static bool guest_pages_gl_start(void)
     unlink(path);
     static const struct ps5wl_gpud_guest_ops ops = {.reserve = ram_reserve, .map = ram_map, .unmap = ram_unmap, .room = ram_room};
     assert(ps5wl_gpud_guest_enable(&ops, NULL) == 0);
-    for (uint32_t i = 0; i < 4; i++) {
+    for (uint32_t i = 0; i < 128; i++) {
         const struct gpud_guest_run chunk = {256 * MIB + i * GPUD_GUEST_CHUNK, GPUD_GUEST_CHUNK};
         assert(gpud_guest_pool_give(i, &chunk, 1) == 0);
     }

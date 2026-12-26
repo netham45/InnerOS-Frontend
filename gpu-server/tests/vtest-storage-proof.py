@@ -70,7 +70,7 @@ def main():
         pool = gp.Conn(tmp / 'vtest', 'pool')
         pool.send(gp.SET_LIMITS, [1 << 30, 0, 1 << 30, 0])
         assert pool.recv(gp.SET_LIMITS, 1) == (0,)
-        for i in range(4):
+        for i in range(256 * MIB // gp.CHUNK):
             assert gp.run_chunks(pool, gp.POOL_GIVE, [i], gp.chunk_runs(i)) == [(0,)]
         def context(name):
             conn = gp.Conn(tmp / 'vtest', name, capset=2)

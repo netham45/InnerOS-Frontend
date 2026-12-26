@@ -28,7 +28,7 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
 #define MIB (UINT64_C(1) << 20)
-#define CHUNKS 24u
+#define CHUNKS 768u
 #define FLEXIBLE (16 * MIB)
 
 /* ---- the heaps, wired as compositor/src/backend/ps5/alloc_site.c does ---- */
@@ -96,16 +96,16 @@ static void *pool_main(void *unused)
         for (uint32_t i = 0; i < CHUNKS && have < wanted; i++) {
             if (given[i]) continue;
             struct gpud_guest_run runs[4];
-            for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * 16 * MIB, 16 * MIB};
+            for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * GPUD_GUEST_CHUNK / 4, GPUD_GUEST_CHUNK / 4};
             CHECK(gpud_guest_pool_give(i, runs, 4) == 0);
             given[i] = true;
             have++;
         }
-        for (uint32_t i = CHUNKS; i-- > 0 && have > wanted;)
-            if (given[i] && gpud_guest_pool_take(i) == 0) {
-                given[i] = false;
-                have--;
-            }
+        for (uint32_t id; id = GPUD_GUEST_CHUNK_ANY, have > wanted && gpud_guest_pool_take(&id, 96) == 0;) {
+            CHECK(given[id]);
+            given[id] = false;
+            have--;
+        }
         bool settled;
         wanted = gpud_guest_pool_wait_wanted(wanted, 50, &settled);
     }
@@ -196,7 +196,7 @@ int main(void)
     CHECK(ps5wl_slab_device_init(1024 * MIB, &dev_spans));
     pthread_t pool;
     CHECK(!pthread_create(&pool, NULL, pool_main, NULL));
-    while (gpud_guest_mapped_bytes() < 4 * GPUD_GUEST_CHUNK) nap();
+    while (gpud_guest_mapped_bytes() < 256 * MIB) nap();
 
     /* flexible memory is full: the process's own blocks go on in guest pages */
     struct block big;
@@ -241,7 +241,7 @@ int main(void)
     do {
         nap();
         ps5wl_slab_device_stats(&ds);
-    } while ((ds.span_live || gpud_guest_mapped_bytes() > before + GPUD_GUEST_CHUNK) && since(&t0) < 5);
+    } while ((ds.span_live || gpud_guest_mapped_bytes() > before + 64 * MIB) && since(&t0) < 5);
     const double back = since(&t0);
     printf("game: device slab %llu MiB, pool %llu MiB before, %llu during, %llu after %.2f s; %llu device blocks outside guest pages\n",
            (unsigned long long)(held_by_game >> 20), (unsigned long long)(before >> 20), (unsigned long long)(during >> 20),
@@ -254,28 +254,30 @@ int main(void)
     /* the session ends: nothing of a guest program is left, the process's own blocks are */
     atomic_store(&pool_stop, true);
     pthread_join(pool, NULL);
+    void *arena;   /* what is not the heap's has to go first */
+    CHECK(ps5wl_arena_alloc(MIB, 0, &arena) == 0);
     unsigned busy = 0;
     for (uint32_t i = 0; i < CHUNKS; i++)
         if (given[i]) {
-            const int rc = gpud_guest_pool_take(i);
+            uint32_t id = i;
+            const int rc = gpud_guest_pool_take(&id, 0);
             CHECK(rc == 0 || rc == EBUSY);
             busy += rc == EBUSY;
             given[i] = rc == EBUSY;
         }
     CHECK(busy);
-    void *arena;   /* what is not the heap's still has to go first */
-    CHECK(ps5wl_arena_alloc(MIB, 0, &arena) == 0);
     gpud_guest_heap_keep();
     uint32_t held = CHUNKS;
     for (uint32_t i = 0; i < CHUNKS; i++)
         if (given[i]) {
-            const int rc = gpud_guest_pool_take(i);
+            uint32_t id = i;
+            const int rc = gpud_guest_pool_take(&id, 0);
             CHECK(rc == 0 || (rc == EBUSY && held == CHUNKS));
             if (rc) held = i;
         }
     CHECK(held < CHUNKS);
     ps5wl_arena_free(arena, MIB);
-    CHECK(gpud_guest_pool_take(held) == 0 && gpud_guest_mapped_bytes() == 0);
+    CHECK(gpud_guest_pool_take(&held, 0) == 0 && gpud_guest_mapped_bytes() == 0);
 
     block_check(&big);
     for (unsigned i = 0; i < 2000; i++) block_check(&small[i]);

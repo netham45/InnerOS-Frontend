@@ -26,7 +26,7 @@ PARAM_BLOB_TICKETS, BLOB_TICKET = 0x10AA, 0x12A
 BLOB_HOST3D = 2
 ENOENT, EBUSY, EINVAL = 2, 16, 22
 MIB = 1 << 20
-CHUNK = 64 * MIB
+CHUNK, ANY_CHUNK = 2 * MIB, 0xffffffff
 failures = []
 
 
@@ -85,7 +85,7 @@ def run_chunks(conn, cmd, lead, runs, per=128):
 
 def chunk_runs(index):
     base = 256 * MIB + index * CHUNK
-    return [(base + (3 - r) * 16 * MIB, 16 * MIB) for r in range(4)]
+    return [(base + (3 - r) * CHUNK // 4, CHUNK // 4) for r in range(4)]
 
 
 def main():
@@ -111,23 +111,23 @@ def main():
             time.sleep(0.05)
         anchor = Conn(tmp / 'vtest', 'anchor')
         anchor.send(GET_PARAM, [PARAM_GUEST_GPU])
-        check('get_param_guest_gpu', anchor.recv(GET_PARAM, 2) == (1, 1))
+        check('get_param_guest_gpu', anchor.recv(GET_PARAM, 2) == (1, 2))
         anchor.send(SET_LIMITS, [3 << 30 & 0xffffffff, 0, 1 << 30, 0])
         check('set_limits', anchor.recv(SET_LIMITS, 1) == (0,))
 
         sub = Conn(tmp / 'vtest', 'pool-subscriber')
         sub.send(POOL_SUBSCRIBE)
-        check('subscribe_initial_wanted_4', sub.recv(POOL_SUBSCRIBE, 1) == (4,))
+        check('subscribe_initial_wanted_256_mib', sub.recv(POOL_SUBSCRIBE, 1) == (256 * MIB // CHUNK,))
 
-        # any free index may be given and any empty chunk taken back, in any order
+        # any free id may be given and any empty chunk taken back, in any order
         for i in (2, 0, 3, 1):
             check('give_chunk_%d' % i, run_chunks(anchor, POOL_GIVE, [i], chunk_runs(i), per=3) == [(0,), (0,)])
         check('give_present_refused', run_chunks(anchor, POOL_GIVE, [2], chunk_runs(5)) == [(EINVAL,)])
         check('give_overlapping_pages_refused', run_chunks(anchor, POOL_GIVE, [6], chunk_runs(1)) == [(EINVAL,)])
-        anchor.send(POOL_TAKE, [1])
-        check('take_middle', anchor.recv(POOL_TAKE, 1) == (0,))
-        anchor.send(POOL_TAKE, [1])
-        check('take_absent_refused', anchor.recv(POOL_TAKE, 1) == (EINVAL,))
+        anchor.send(POOL_TAKE, [1, 0])
+        check('take_middle', anchor.recv(POOL_TAKE, 2) == (0, 1))
+        anchor.send(POOL_TAKE, [1, 0])
+        check('take_absent_refused', anchor.recv(POOL_TAKE, 2) == (EINVAL, 1))
         check('give_again', run_chunks(anchor, POOL_GIVE, [1], chunk_runs(1)) == [(0,)])
         anchor.send(PAGES_RELEASE)
         status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
@@ -330,9 +330,12 @@ def main():
                 status, lo, hi = anchor.recv(PAGES_RELEASE, 3)
                 check('lost_storage_unmapped', (lo | hi << 32) - 4 * CHUNK == mapped, (lo | hi << 32) - 4 * CHUNK)
 
-        for i in (0, 3, 1, 2):
-            anchor.send(POOL_TAKE, [i])
-            check('take_chunk_%d' % i, anchor.recv(POOL_TAKE, 1) == (0,))
+        # the guest is short of memory: what no allocation uses goes back, but for what it can spare
+        taken = []
+        for spare in (2, 2, 2, 0, 0, 0):
+            anchor.send(POOL_TAKE, [ANY_CHUNK, spare])
+            taken.append(anchor.recv(POOL_TAKE, 2))
+        check('take_any', [t[0] for t in taken] == [0, 0, EBUSY, 0, 0, EBUSY] and sorted(t[1] for t in taken if not t[0]) == [0, 1, 2, 3], taken)
         for name, c in (('venus_a', a), ('venus_b', b), ('anchor', anchor)):
             c.send(PING)
             check('alive_' + name, c.recv(PING, 0) == ())

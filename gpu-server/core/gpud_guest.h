@@ -17,7 +17,8 @@
 #else
 #define GPUD_GUEST_RUN_UNIT (UINT64_C(4) << 10)
 #endif
-#define GPUD_GUEST_CHUNK (UINT64_C(64) << 20)       /* LKL_GPU_POOL_CHUNK */
+#define GPUD_GUEST_CHUNK (UINT64_C(2) << 20)        /* LKL_GPU_POOL_CHUNK */
+#define GPUD_GUEST_CHUNK_ANY UINT32_MAX
 #define GPUD_GUEST_RUNS_CHUNK 128u                  /* VT_RUNS_CHUNK: runs per wire message */
 #define GPUD_GUEST_MAX_RUNS 24576u                  /* pieces the guest may have live in total */
 
@@ -68,12 +69,13 @@ void gpud_guest_map_observe(struct gpud_guest_map *map);
 enum gpud_guest_map_state gpud_guest_map_state(const struct gpud_guest_map *map);
 void gpud_guest_map_unobserve(struct gpud_guest_map *map);
 
-/* Pool chunks (POOL_GIVE / POOL_TAKE): chunk i is mapped at the arena base + i * 64 MiB.  Any free index may be given, any present chunk
- * taken back; take answers EBUSY while an arena allocation lies in the chunk. */
-int gpud_guest_pool_give(uint32_t index, const struct gpud_guest_run *runs, uint32_t nruns);
-int gpud_guest_pool_take(uint32_t index);
-/* Chunks the arena wants: those with allocations plus 192 MiB of empty ones (at least 4), plus what a request that found no free run
- * needs, until an allocation succeeds.  wait_wanted returns the current value as soon as it differs from `seen`, or after timeout_ms;
+/* Pool chunks (POOL_GIVE / POOL_TAKE).  The guest names each by an id that is free; take answers EBUSY while an arena allocation lies in the chunk.
+ * GPUD_GUEST_CHUNK_ANY: an empty one, whose id comes back in *id, or EBUSY when the arena has no more than `spare` empty ones.  That number is what the
+ * guest can afford: the arena wants no more until it is told another. */
+int gpud_guest_pool_give(uint32_t id, const struct gpud_guest_run *runs, uint32_t nruns);
+int gpud_guest_pool_take(uint32_t *id, uint32_t spare);
+/* Chunks the arena wants: those with allocations plus up to 192 MiB of empty ones, at least 256 MiB unless the guest can spare less, plus what a request
+ * that found no free run needs, until an allocation succeeds.  wait_wanted returns the current value as soon as it differs from `seen`, or after timeout_ms;
  * *settled = the arena holds exactly that many (the POOL_SUBSCRIBE connection's own thread waits here, never an allocation). */
 uint32_t gpud_guest_pool_wanted(void);
 uint32_t gpud_guest_pool_wait_wanted(uint32_t seen, unsigned timeout_ms, bool *settled);

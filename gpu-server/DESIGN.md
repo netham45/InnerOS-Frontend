@@ -844,9 +844,11 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
 - **Users.**  Venus memory: RESOURCE_CREATE_BLOB_PAGES blobs, imported by host pointer (patch 0199), shared with other Venus contexts and with
   virgl contexts by id (RESOURCE_IMPORT [id, size, 0, 1], patch 0201).  OpenGL textures and buffers: CREATE_GLOBAL_STORAGE, Zink binds the
   pages (ps5wl_storage_take); SIZE_3D asks the driver what a shape needs, with the same scanout hint as the creation.  2D scanouts: windows
-  onto a dumb buffer's pages.  The drivers' own memory: the arena over 64 MiB pool chunks the guest gives (POOL_GIVE any free index,
-  POOL_TAKE any empty chunk); it wants the chunks with allocations plus 192 MiB, and a request no free run fits asks for its size at once and
-  waits for it, bounded, only on a client's own thread.
+  onto a dumb buffer's pages.  The drivers' own memory: the arena over 2 MiB pool chunks the guest gives (POOL_GIVE under any free
+  id; the server puts it as low as it can, or into the row a request waits for).  It wants the chunks with allocations plus what it may keep
+  empty: 192 MiB, or less once the guest says so (POOL_TAKE of any empty chunk carries the number, `spare`); such a TAKE gives the highest empty
+  one, until only that many are left.  A chunk is as large as the guest's own blocks, so one allocation keeps 2 MiB from the guest, not 64.  A
+  request no free run fits asks for its size at once and waits for it, bounded, only on a client's own thread.
 - **Release.**  munmap does not wait for the GPU, so a mapping goes only after every GPU queue that used it passed its free: RADV reports each
   host-pointer BO it creates and its retirement (`ps5wl_host_pointer_imported` / `_retired`), and each holds the mapping in between; a lost
   queue never retires, so its pages are never proved free.  The core proves a Venus blob by id on any connection (RESOURCE_RETIRE kind 6

@@ -279,11 +279,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < 200 && access(sock, F_OK); i++) usleep(25000);
     int rc = 1;
 
-    /* four pool chunks from 256 MiB of guest RAM: the arena the Venus devices' own large blocks come from */
+    /* 256 MiB of pool chunks from 256 MiB of guest RAM: the arena the Venus devices' own large blocks come from */
     const int anchor = connect_to(sock, "anchor");
-    for (uint32_t i = 0; i < 4; i++) {
-        const uint64_t at = 256 * MIB + (uint64_t)i * 64 * MIB;
-        const uint32_t give[] = {i, 1, 0, 1, (uint32_t)at, (uint32_t)(at >> 32), 64 << 20};
+    for (uint32_t i = 0; i < 128; i++) {
+        const uint64_t at = 256 * MIB + (uint64_t)i * 2 * MIB;
+        const uint32_t give[] = {i, 1, 0, 1, (uint32_t)at, (uint32_t)(at >> 32), 2 << 20};
         put(anchor, POOL_GIVE, give, 7);
         uint32_t given;
         reply(anchor, POOL_GIVE, &given, 1);

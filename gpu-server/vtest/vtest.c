@@ -7921,6 +7921,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
 #endif
         r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : p[0] == VCMD_PARAM_BLOB_TICKETS && r[0] ? BLOB_TICKETS : r[0];
+        if (p[0] == VCMD_PARAM_GUEST_GPU && r[0]) r[1] = 2;   /* [1, 2]: pool chunks are 2 MiB, and an empty one can be asked for */
 #ifdef PS5WL_GPUD
         if (p[0] == VCMD_PARAM_RETIRE_PROOF && r[0])
             r[1] = VCMD_RETIRE_PROOF_VERSION;      /* [1, 3]: proofs wait for the work started before their request (virgl_native_ready_snap); guest storage has its own (PAGES) */
@@ -8157,9 +8158,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
         return reply(c, cmd, r, 1);
     case VCMD_POOL_TAKE:
-        if (n != 1) return false;
-        r[0] = (uint32_t)gpud_guest_pool_take(p[0]);
-        return reply(c, cmd, r, 1);
+        if (n != 2) return false;
+        r[1] = p[0];
+        r[0] = (uint32_t)gpud_guest_pool_take(&r[1], p[1]);
+        return reply(c, cmd, r, 2);
     case VCMD_POOL_SUBSCRIBE:
         return !n && guest_pool_subscription(c);
     case VCMD_GUEST_PAGES_RELEASE: {

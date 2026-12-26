@@ -181,8 +181,8 @@ int main(void)
         vkr_context_destroy(early);
         wire_free(&w);
     }
-    /* four pool chunks (guest RAM from 256 MiB): the arena the device's own large blocks come from; then the limits, as the guest sends them */
-    for (uint32_t i = 0; i < 4; i++) {
+    /* 256 MiB of pool chunks (guest RAM from 256 MiB): the arena the device's own large blocks come from; then the limits, as the guest sends them */
+    for (uint32_t i = 0; i < 128; i++) {
         const struct gpud_guest_run chunk = {256 * MIB + i * GPUD_GUEST_CHUNK, GPUD_GUEST_CHUNK};
         assert(gpud_guest_pool_give(i, &chunk, 1) == 0);
     }
@@ -238,6 +238,13 @@ int main(void)
     assert(submit(ctx, &w));
     query_heaps(ctx, &w, &ids, heaps);
     assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10 && heaps[1].budget == heaps[1].size);
+    /* a program that starts beside this one, with little left, is told less; this one's heaps and budget stay what it was told */
+    gpud_guest_set_limits(256 * MIB, UINT64_C(512) << 20);
+    struct vkr_context *late = vkr_context_create(301, retire, 4, "late");
+    assert(late && late->memory_limit == 256 * MIB);
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].size + heaps[1].size == UINT64_C(1) << 30 && heaps[0].budget == heaps[0].size && heaps[1].budget == heaps[1].size);
+    vkr_context_destroy(late);
     printf("venus-guest-memory: heaps: %llu MiB device local, %llu MiB system, one limit\n",
            (unsigned long long)(heaps[0].size / MIB), (unsigned long long)(heaps[1].size / MIB));
     fflush(stdout);
@@ -268,7 +275,7 @@ int main(void)
     assert(gpud_guest_map_state(map) == GPUD_GUEST_UNMAPPED);
     query_heaps(ctx, &w, &ids, heaps);
     assert(heaps[0].usage == 0);
-    assert(gpud_guest_mapped_bytes() == 4 * GPUD_GUEST_CHUNK);
+    assert(gpud_guest_mapped_bytes() == 256 * MIB);
     gpud_guest_map_unobserve(map);
 
     const struct vkr_physical_device *phys = (const void *)vkr_context_get_object(ctx, ids.phys);
@@ -286,7 +293,7 @@ int main(void)
     assert(submit(ctx, &w));
     vkr_context_destroy(ctx);
     wire_free(&w);
-    for (uint32_t i = 0; i < 4; i++) assert(gpud_guest_pool_take(i) == 0);   /* the device gave every block back */
+    for (uint32_t i = 0; i < 128; i++) assert(gpud_guest_pool_take(&(uint32_t){i}, 0) == 0);   /* the device gave every block back */
     assert(gpud_guest_mapped_bytes() == 0);
     puts("venus-guest-memory: GPU fill landed in the guest's pages through a host-pointer import; unmapped after vkFreeMemory");
     return 0;

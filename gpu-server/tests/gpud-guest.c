@@ -304,21 +304,51 @@ static void test_gpu_imports(void)
     gpud_guest_map_unobserve(lost);
 }
 
-/* chunk i of the pool: 64 MiB of guest memory from 512 MiB + i * 64 MiB, given as 4 runs in reverse order */
-static int give(uint32_t index)
+/* pool chunk `id`: 2 MiB of guest memory from 512 MiB + id * 2 MiB, given as 4 runs in reverse order */
+#define CHUNK GPUD_GUEST_CHUNK
+#define SPARE_ALL 96u   /* what the arena keeps empty when the guest has memory: 192 MiB */
+static int give(uint32_t id)
 {
     struct gpud_guest_run runs[4];
-    for (uint32_t r = 0; r < 4; r++)
-        runs[r] = (struct gpud_guest_run){512 * MIB + (uint64_t)index * GPUD_GUEST_CHUNK + (3 - r) * 16 * MIB, 16 * MIB};
-    return gpud_guest_pool_give(index, runs, 4);
+    for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){512 * MIB + id * CHUNK + (3 - r) * CHUNK / 4, CHUNK / 4};
+    return gpud_guest_pool_give(id, runs, 4);
+}
+static int take(uint32_t id) { return gpud_guest_pool_take(&id, SPARE_ALL); }
+/* The guest wants back what it can get and can spare `spare` chunks.  How many came. */
+static unsigned take_back(uint32_t spare, bool *given)
+{
+    unsigned n = 0;
+    for (;; n++) {
+        uint32_t id = GPUD_GUEST_CHUNK_ANY;
+        const int rc = gpud_guest_pool_take(&id, spare);
+        if (rc) {
+            assert(rc == EBUSY);
+            return n;
+        }
+        assert(given[id]);
+        given[id] = false;
+    }
+}
+/* The guest follows the wanted number, with the ids it has free. */
+static unsigned give_wanted(bool *given, unsigned ids)
+{
+    unsigned have = 0, n = 0;
+    for (unsigned i = 0; i < ids; i++) have += given[i];
+    for (unsigned i = 0; i < ids && have < gpud_guest_pool_wanted(); i++) {
+        if (given[i]) continue;
+        assert(give(i) == 0);
+        given[i] = true;
+        have++;
+        n++;
+    }
+    return n;
 }
 
 static void *give_later(void *arg)
 {
-    (void)arg;
     const struct timespec nap = {0, 50 * 1000 * 1000};
     nanosleep(&nap, NULL);
-    for (uint32_t i = 4; i < 12; i++) assert(give(i) == 0);
+    (void)give_wanted(arg, 384);
     return NULL;
 }
 
@@ -342,57 +372,87 @@ void ps5wl_gpud_renderer_wait_end(void *token)
 
 static void test_arena(void)
 {
+    static bool given[384];
     void *va;
     bool settled;
-    assert(gpud_guest_pool_wanted() == 4);
-    assert(ps5wl_arena_alloc(64 << 10, 0, &va) == ENOMEM);          /* no chunk yet: fails at once on a shared thread */
-    assert(gpud_guest_pool_wanted() == 4);
-    assert(gpud_guest_pool_take(0) == EINVAL);
-    /* any free index, in any order; a hole at chunk 1 */
-    assert(give(2) == 0 && give(0) == 0 && give(3) == 0);
-    assert(give(2) == EINVAL);
+    const uint64_t others = gpud_guest_mapped_bytes();               /* the lost-queue mapping of test_gpu_imports */
+    assert(gpud_guest_pool_wanted() == 128);
+    assert(ps5wl_arena_alloc(64 << 10, 0, &va) == ENOMEM);           /* no chunk yet: fails at once on a shared thread */
+    assert(gpud_guest_pool_wanted() == 128);
+    assert(take(0) == EINVAL);
+    /* any ids: the arena puts the chunks one after another */
+    assert(give(7) == 0 && give(3) == 0 && give(9) == 0);
+    assert(give(3) == EINVAL);
     void *a, *b;
-    assert(ps5wl_arena_alloc(1, 0, &a) == 0);                        /* one 64 KiB granule in chunk 0 */
-    assert(ps5wl_arena_alloc(100 * MIB, 0, &b) == 0);                /* never across the missing chunk 1: chunks 2 and 3 */
-    assert((uint8_t *)b - (uint8_t *)a >= (ptrdiff_t)(2 * GPUD_GUEST_CHUNK));
-    ((uint8_t *)b)[100 * MIB - 1] = 0x5a;
-    const uint64_t off = (uint64_t)((uint8_t *)b - (uint8_t *)a) + 100 * MIB - 1;   /* a is at the arena base */
-    const uint64_t chunk = off / GPUD_GUEST_CHUNK, in_chunk = off % GPUD_GUEST_CHUNK;
+    assert(ps5wl_arena_alloc(1, 0, &a) == 0);                        /* one 64 KiB granule, at the arena's base */
+    assert(ps5wl_arena_alloc(5 * MIB, 0, &b) == 0);
+    assert((uint8_t *)b == (uint8_t *)a + (64 << 10));
+    ((uint8_t *)a)[3 * MIB] = 0x5a;                                  /* in the second chunk, id 3: its bytes 1 MiB on, in its second run */
     uint8_t byte;
-    const uint64_t phys = 512 * MIB + chunk * GPUD_GUEST_CHUNK + (3 - in_chunk / (16 * MIB)) * 16 * MIB + in_chunk % (16 * MIB);
-    assert(pread(guest_fd, &byte, 1, (off_t)phys) == 1 && byte == 0x5a);
-    assert(gpud_guest_pool_wanted() == 6);                           /* 3 chunks with allocations + 3 empty */
-    assert(gpud_guest_pool_wait_wanted(6, 10, &settled) == 6 && !settled);
-    assert(give(1) == 0);
-    assert(gpud_guest_pool_take(2) == EBUSY);                        /* b lies in it */
-    ps5wl_arena_free(b, 100 * MIB);
-    assert(gpud_guest_pool_take(2) == 0 && gpud_guest_pool_take(3) == 0);   /* empty chunks go back from the middle */
-    assert(gpud_guest_pool_wanted() == 4);
-    assert(give(2) == 0 && give(3) == 0);
+    assert(pread(guest_fd, &byte, 1, (off_t)(512 * MIB + 3 * CHUNK + CHUNK / 4)) == 1 && byte == 0x5a);
+    assert(take(3) == EBUSY && take(9) == EBUSY);                    /* b lies in them */
+    ps5wl_arena_free(b, 5 * MIB);
+    assert(take(3) == 0 && take(9) == 0 && take(7) == EBUSY);
+    given[7] = true;
+    assert(gpud_guest_pool_wait_wanted(128, 10, &settled) == 128 && !settled);
+    assert(give_wanted(given, 384) == 127);
+    assert(gpud_guest_pool_wait_wanted(128, 10, &settled) == 128 && settled);
 
-    /* a request larger than any free run asks for its size at once (not only "192 MiB free"), and fails on a shared thread */
+    /* A game's driver takes 1,000 blocks of 256 KiB and gives nineteen of twenty back.  What no block uses goes back to a guest that is short, whatever
+     * lies around it: 64 MiB chunks all kept a block (0 of 256 MiB came back). */
+    static void *block[1000];
+    unsigned chunks = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        while (ps5wl_arena_alloc(256 << 10, 0, &block[i])) assert(give_wanted(given, 384) > 0);
+        memset(block[i], (int)i, 256 << 10);
+        (void)give_wanted(given, 384);
+    }
+    assert(gpud_guest_mapped_bytes() - others >= 250 * MIB + 90 * CHUNK);
+    for (unsigned i = 0; i < 1000; i++)
+        if (i % 20) ps5wl_arena_free(block[i], 256 << 10);
+    for (unsigned i = 0; i < 384; i++) chunks += given[i];
+    const unsigned back = take_back(8, given);
+    printf("gpud-guest: 1000 blocks, 50 left: %u of %u chunks of 2 MiB came back to a guest that is short\n", back, chunks);
+    fflush(stdout);
+    assert(gpud_guest_mapped_bytes() - others <= (50 + 1 + 8) * CHUNK);
+    assert(gpud_guest_pool_wanted() <= 50 + 1 + 8 && give_wanted(given, 384) == 0);      /* and the arena does not ask for them again */
+    for (unsigned i = 0; i < 1000; i += 20)
+        for (unsigned k = 0; k < 256 << 10; k += 4093) assert(((uint8_t *)block[i])[k] == (uint8_t)i);
+    /* memory is there again: so are the empty chunks */
+    assert(take_back(SPARE_ALL, given) == 0);
+    assert(give_wanted(given, 384) >= 80);
+
+    /* a request larger than any free run asks for the chunks it needs beside those that are there, at once, and fails on a shared thread */
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == ENOMEM);
-    assert(gpud_guest_pool_wanted() >= 4 + 6);
+    const unsigned more = give_wanted(given, 384);
+    assert(more > 0 && more <= 150);
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);
+    ps5wl_arena_free(b, 300 * MIB);
+    (void)take_back(SPARE_ALL, given);
     /* on a client's own thread it waits, bounded, for the chunks it asked for */
     pthread_t giver;
-    assert(!pthread_create(&giver, NULL, give_later, NULL));
+    assert(!pthread_create(&giver, NULL, give_later, given));
     gpud_guest_arena_wait_scope(true);
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);
     gpud_guest_arena_wait_scope(false);
     pthread_join(giver, NULL);
     ps5wl_arena_free(b, 300 * MIB);
-    for (uint32_t i = 4; i < 12; i++) assert(gpud_guest_pool_take(i) == 0);
+    (void)take_back(SPARE_ALL, given);
     /* an OpenGL client's, under the renderer's lock: lets it go, waits, and has it again */
     renderer_held = true;
-    assert(!pthread_create(&giver, NULL, give_later, NULL));
+    assert(!pthread_create(&giver, NULL, give_later, given));
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0 && renderer_held && renderer_waits == 1);
     pthread_join(giver, NULL);
     renderer_held = false;
     ps5wl_arena_free(b, 300 * MIB);
+    for (unsigned i = 0; i < 1000; i += 20) ps5wl_arena_free(block[i], 256 << 10);
     ps5wl_arena_free(a, 1);
-    assert(gpud_guest_pool_wanted() == 4);
-    for (uint32_t i = 12; i-- > 0; ) assert(gpud_guest_pool_take(i) == 0);
-    assert(gpud_guest_pool_wanted() == 4 && gpud_guest_mapped_bytes() == 64 << 10);   /* only the lost-queue mapping of test_gpu_imports */
+    (void)take_back(SPARE_ALL, given);
+    assert(gpud_guest_pool_wanted() <= 128 + 16);
+    (void)take_back(0, given);
+    for (unsigned i = 0; i < 384; i++) assert(!given[i]);
+    assert(take_back(SPARE_ALL, given) == 0);
+    assert(gpud_guest_pool_wanted() == 128 && gpud_guest_mapped_bytes() == others);
 }
 
 /* A Venus device's own host memory: small blocks from the heap, large ones from the arena only (never the heap), aligned, reallocated
@@ -406,7 +466,7 @@ static void test_host_memory(void)
     void *large = gpud_guest_host_alloc(1 * MIB, 256);
     assert(large && !((uintptr_t)large & 255));
     memset(large, 0x3c, 1 * MIB);
-    assert(gpud_guest_pool_take(0) == EBUSY);                          /* it lies in the first pool chunk (first fit) */
+    assert(take(0) == EBUSY);                                          /* it lies in the first pool chunk (first fit) */
     memset(small, 0x11, 100);
     void *grown = gpud_guest_host_realloc(small, 200 * 1024, 64);     /* heap -> arena, bytes kept */
     assert(grown && ((uint8_t *)grown)[0] == 0x11 && ((uint8_t *)grown)[99] == 0x11);
@@ -414,7 +474,7 @@ static void test_host_memory(void)
     assert(shrunk && ((uint8_t *)shrunk)[49] == 0x11);
     assert(gpud_guest_host_realloc(shrunk, 0, 16) == NULL);           /* size 0 frees */
     gpud_guest_host_free(large);
-    for (uint32_t i = 4; i-- > 0; ) assert(gpud_guest_pool_take(i) == 0);   /* every block went back */
+    for (uint32_t i = 4; i-- > 0; ) assert(take(i) == 0);               /* every block went back */
     assert(gpud_guest_mapped_bytes() == 64 << 10);                    /* only the lost-queue mapping of test_gpu_imports */
 }
 

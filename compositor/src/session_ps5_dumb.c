@@ -158,7 +158,7 @@ static int guest_unmap(void *opaque, void *va, uint64_t bytes, bool keep)
     if (!keep)
         return sceKernelMunmap(va, (size_t)bytes) ? -EIO : 0; /* the views may still reference the pages */
     /* The spare block, or without it a reservation, goes straight over the live views: the range never has a hole another thread's mapping could
-     * land in, and the arena's chunk i stays at base + i * 64 MiB. */
+     * land in, and the arena stays one range. */
     uint8_t *cursor = va;
     while (bytes && spare >= 0) {
         const uint64_t in = (uintptr_t)cursor & (SPARE_BYTES - 1);
