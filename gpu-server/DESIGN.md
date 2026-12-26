@@ -862,8 +862,8 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   gpud's own contexts (the pool's helpers, ctx0, the blitter's) are asked when nobody uses them.  None of it waits for the GPU.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
 - **A killed program.**  Its work can wait for a semaphore it would have signalled or an event it would have set, and `vkDeviceWaitIdle`
-  would never return.  The teardown (patch 0231) waits in steps of 10 ms: the driver ends what waits for a semaphore (Mesa 0221), and
-  events are set, those a command buffer sets too only after 500 ms.  Work that can run runs to its end first, and its fences are answered.
+  would never return.  The teardown (patch 0231) asks the driver every millisecond to end what waits for a semaphore (Mesa 0221) or an
+  event (Mesa 0222), until the queues are idle.  Work that can run runs to its end first, and its fences are answered.
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).  Games see the Vulkan limit as two heaps, as RADV reports a PC's memory (patch 0213):
   two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.

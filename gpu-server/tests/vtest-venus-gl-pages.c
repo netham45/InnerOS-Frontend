@@ -5,7 +5,7 @@
  * Then a Venus context whose live VkDeviceMemory still uses a blob it unref'd: its GUEST_BLOB proof stays pending past 2.5 s while the
  * context lives (no time limit, the context keeps working), and is done once CONTEXT_CLOSING dropped its devices.
  * Then programs that are killed (CONTEXT_CLOSING) with work that waits for a semaphore or an event only they could signal: the fence of that work is
- * answered and their memory proved within a second, while another program's fills go on.  With every context
+ * answered and their memory proved at once (400 ms on a busy machine), while another program's fills go on.  With every context
  * closed GUEST_PAGES_RELEASE must end with nothing mapped.  Exits 77 when Vulkan or the GL renderer is unavailable.
  *   vtest-venus-gl-pages path/to/gpud-host */
 #ifndef _GNU_SOURCE
@@ -231,7 +231,7 @@ static bool killed_program(const char *sock, int anchor, int other, struct wire 
     }
     /* what waited for a semaphore never ran */
     const bool ran = guest_has(0x22222222u, at);
-    const bool ok = fence_ms && fence_ms <= 1000 && memory_ms && memory_ms <= 1000 && ran == (behind != WIRE_SEMAPHORE);
+    const bool ok = fence_ms && fence_ms <= 400 && memory_ms && memory_ms <= 400 && ran == (behind != WIRE_SEMAPHORE);
     printf("%s killed behind %s: fence answered after %u ms, memory free after %u ms (0: never), %u fills of another program, the longest %u ms, its own %s\n",
            ok ? "ok  " : "FAIL", name, fence_ms, memory_ms, fills, longest, ran ? "ran" : "dropped");
     close(bell);

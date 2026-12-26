@@ -968,6 +968,12 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **What waits for a killed program ends (0221).** Submissions can wait for a timeline semaphore that only their program would have signalled. When it is
   gone, the server asks for `vkDeviceEndWaitsPS5WL` (`vkGetDeviceProcAddr`): what can run does, in order; once every queue's first submission waits, the
   command buffers of the queued ones are dropped and their semaphores and fences signalled.
+- **Work that waits for `vkSetEvent` leaves the GPU to the others (0222).** The console's one GPU queue runs every program's work in order, so a wait for an
+  event that only its program can set would stop them all. RADV knows what each event will be when a submission gets to its wait (`radv_event.c`); one that
+  needs a `vkSetEvent` still to come stays in its `vk_queue` until that is called, and is dropped at once when the program is gone. Only a command buffer that
+  shows its program something before it waits (it sets or resets an event, ends a query) goes to the GPU all the same, as the program may look for that first;
+  when the program is gone, the driver sets the event for it. Events the GPU sets itself are left to it. Test: `tests/radv-event-wait.sh`, the real RADV with
+  the PS5 winsys over a GPU model that runs packets in order.
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).

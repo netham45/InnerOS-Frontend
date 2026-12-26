@@ -1,0 +1,865 @@
+radv/ps5: work that waits for vkSetEvent leaves the GPU to the others
+
+The console has one GPU queue for every program, and work on it that waits for a vkSetEvent() stopped them all: until its program called that, and when it
+was killed until the server gave the event up after 500 ms. A program that crashes can take much longer to go.
+
+Work that needs a vkSetEvent() still to come now stays in its vk_queue, like work that waits for a time point, and vkSetEvent() submits it
+(vk_queue::driver_event_wait). RADV knows what an event will be at each wait from what was submitted before and from vkSetEvent and vkResetEvent; an event
+that a command ahead sets needs nobody. When the program is gone, vkDeviceEndWaitsPS5WL drops what still waits there at once.
+
+A command buffer that shows its program something before the wait (sets or resets an event, ends a query) goes to the GPU all the same: the program may look
+for that before it calls vkSetEvent(). When it is gone, such an event is set for it at once, and again as long as the GPU waits, which may reset it first;
+one that the GPU sets itself is left to it. lavapipe stops waiting for events then: everything ahead of its wait has run.
+
+What is submitted after work that waits there may name the same binary semaphores: it takes the payloads it waits for with it, and resets what it signals.
+
+The host model builds again: only the console's devices know their Venus context (0220).
+
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1213,6 +1213,8 @@
+       free(cmd_buffer->utrace.trace);
+    }
+ 
++   util_dynarray_fini(&cmd_buffer->event_ops);
++
+    if (cmd_buffer->qf != RADV_QUEUE_SPARSE) {
+       util_dynarray_fini(&cmd_buffer->ray_history);
+ 
+@@ -1291,6 +1293,7 @@
+    }
+ 
+    cmd_buffer->qf = vk_queue_to_radv(pdev, pool->queue_family_index);
++   cmd_buffer->event_ops = UTIL_DYNARRAY_INIT;
+ 
+    if (cmd_buffer->qf != RADV_QUEUE_SPARSE) {
+       const enum amd_ip_type ip = radv_queue_family_to_ring(pdev, cmd_buffer->qf);
+@@ -1363,6 +1366,8 @@
+    }
+ 
+    util_dynarray_clear(&cmd_buffer->ray_history);
++   util_dynarray_clear(&cmd_buffer->event_ops);
++   cmd_buffer->host_sees = false;
+    radv_gs_compute_bheaps_reset(cmd_buffer, false);
+ 
+    radv_destroy_msrtss_transients(cmd_buffer);
+@@ -10200,6 +10205,13 @@
+ 
+       radv_merge_queue_state(&secondary->queue_state, &primary->queue_state);
+ 
++      util_dynarray_foreach (&secondary->event_ops, struct radv_event_op, op) {
++         struct radv_event_op executed = *op;
++         executed.host_sees |= primary->host_sees;
++         util_dynarray_append(&primary->event_ops, executed);
++      }
++      primary->host_sees |= secondary->host_sees;
++
+       if (!secondary->state.render.has_image_views) {
+          if (primary->state.render.active && (primary->state.dirty & RADV_CMD_DIRTY_GFX12_HIZ_WA_STATE)) {
+             if (pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL) {
+@@ -17560,6 +17572,8 @@
+       return;
+    }
+ 
++   radv_record_event_op(cmd_buffer, event, value ? RADV_EVENT_OP_SET : RADV_EVENT_OP_RESET);
++
+    radv_emit_cache_flush(cmd_buffer);
+ 
+    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 28);
+@@ -17655,6 +17669,7 @@
+       uint64_t va = radv_buffer_get_va(event->bo);
+ 
+       radv_cs_add_buffer(device->ws, cs->b, event->bo);
++      radv_record_event_op(cmd_buffer, event, RADV_EVENT_OP_WAIT);
+ 
+       ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 7);
+ 
+@@ -18369,6 +18384,8 @@
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+    const uint64_t va = pInfo->dstRange.address;
+ 
++   cmd_buffer->host_sees = true;
++
+    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+       radeon_check_space(device->ws, cs->b, 4);
+       ac_emit_sdma_fence(cmd_buffer->cs->b, va, pInfo->marker);
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -662,6 +662,10 @@
+    struct util_dynarray ray_history;
+ 
+    struct list_head msrtss_transients;
++
++   /* struct radv_event_op, and whether the application can see the commands so far run (radv_event.c) */
++   struct util_dynarray event_ops;
++   bool host_sees;
+ };
+ 
+ struct radv_msrtss_transient {
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -26,6 +26,7 @@
+ #include "util/u_debug.h"
+ #include "radv_cs.h"
+ #include "radv_entrypoints.h"
++#include "radv_event.h"
+ #include "radv_formats.h"
+ #include "radv_physical_device.h"
+ #include "radv_shader.h"
+@@ -1454,6 +1455,7 @@
+    simple_mtx_destroy(&device->rt_handles_mtx);
+    simple_mtx_destroy(&device->pso_cache_stats_mtx);
+    simple_mtx_destroy(&device->blit_queue_mtx);
++   simple_mtx_destroy(&device->event_mtx);
+ 
+    radv_destroy_shader_arenas(device);
+    if (device->capture_replay_arena_vas)
+@@ -1508,6 +1510,7 @@
+    device->vk.capture_trace = capture_trace;
+ 
+    device->vk.command_buffer_ops = &radv_cmd_buffer_ops;
++   device->vk.end_event_waits = radv_end_event_waits;
+ 
+    result = radv_device_init_utrace(device);
+    if (result != VK_SUCCESS)
+@@ -1521,6 +1524,8 @@
+    simple_mtx_init(&device->rt_handles_mtx, mtx_plain);
+    simple_mtx_init(&device->pso_cache_stats_mtx, mtx_plain);
+    simple_mtx_init(&device->blit_queue_mtx, mtx_plain);
++   simple_mtx_init(&device->event_mtx, mtx_plain);
++   list_inithead(&device->host_events);
+ 
+    device->rt_handles = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
+ 
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -338,6 +338,11 @@
+ 
+    simple_mtx_t blit_queue_mtx;
+ 
++   /* radv_event.c */
++   simple_mtx_t event_mtx;
++   struct list_head host_events;
++   uint32_t event_pass;
++
+    struct radv_address_binding_tracker *addr_binding_tracker;
+ 
+    struct radv_compiler_info compiler_info;
+--- a/src/amd/vulkan/radv_event.c
++++ b/src/amd/vulkan/radv_event.c
+@@ -13,13 +13,173 @@
+ 
+ #include "tools/radv_rmv.h"
+ #include "radv_buffer.h"
++#include "radv_cmd_buffer.h"
+ #include "radv_device.h"
+ #include "radv_entrypoints.h"
+ #include "radv_event.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_winsys.h"
++#endif
++
++/* The console has one GPU queue for every program. Work on it that waits for a vkSetEvent() stops them all: for as long as its program takes, and for
++ * good when that crashes. So the driver keeps track of what every event will be when a submission gets to its wait, and leaves a submission that needs a
++ * vkSetEvent() in its vk_queue until that is called (radv_queue_event_wait); one of a program that is gone is dropped there.
++ *
++ * Only work that shows the application something before it waits (host_sees: an event, a query) has to go to the GPU all the same: the application may
++ * look for just that before it calls vkSetEvent(). Once the program is gone, those events are set for it (radv_end_event_waits). An event that a command
++ * ahead of the wait sets needs nobody: that runs first. */
++
++void
++radv_record_event_op(struct radv_cmd_buffer *cmd_buffer, struct radv_event *event, enum radv_event_op_type type)
++{
++   const struct radv_event_op op = {
++      .event = event,
++      .type = type,
++      .host_sees = cmd_buffer->host_sees,
++   };
++   util_dynarray_append(&cmd_buffer->event_ops, op);
++
++   if (type != RADV_EVENT_OP_WAIT && event->map)
++      cmd_buffer->host_sees = true;
++}
++
++#define radv_foreach_event_op(op, submit)                                                                              \
++   for (uint32_t _c = 0; _c < (submit)->command_buffer_count; _c++)                                                    \
++      util_dynarray_foreach (&container_of((submit)->command_buffers[_c], struct radv_cmd_buffer, vk)->event_ops,      \
++                             struct radv_event_op, op)
++
++static bool
++radv_submit_has_event_ops(const struct vk_queue_submit *submit)
++{
++   for (uint32_t c = 0; c < submit->command_buffer_count; c++) {
++      if (container_of(submit->command_buffers[c], struct radv_cmd_buffer, vk)->event_ops.size)
++         return true;
++   }
++   return false;
++}
++
++enum vk_queue_event_wait
++radv_queue_event_wait(struct vk_queue *queue, const struct vk_queue_submit *submit)
++{
++   struct radv_device *device = container_of(queue->base.device, struct radv_device, vk);
++   enum vk_queue_event_wait needs = VK_QUEUE_EVENT_WAIT_NONE;
++   bool host_sees = false;
++
++   if (!radv_submit_has_event_ops(submit))
++      return VK_QUEUE_EVENT_WAIT_NONE;
++
++   simple_mtx_lock(&device->event_mtx);
++   const uint32_t pass = ++device->event_pass;
++   for (uint32_t c = 0; c < submit->command_buffer_count && needs != VK_QUEUE_EVENT_WAIT_HOST; c++) {
++      const struct radv_cmd_buffer *cmd_buffer =
++         container_of(submit->command_buffers[c], struct radv_cmd_buffer, vk);
++
++      util_dynarray_foreach (&cmd_buffer->event_ops, struct radv_event_op, op) {
++         struct radv_event *event = op->event;
++
++         if (op->type == RADV_EVENT_OP_WAIT) {
++            const bool inside = event->pass == pass;
++            const bool set = inside ? event->pass_set : event->set || (event->map && *event->map == 1);
++
++            /* An event the application cannot set is one nobody will. */
++            if (!set && (!event->map || !(host_sees || op->host_sees))) {
++               needs = VK_QUEUE_EVENT_WAIT_HOST;
++               break;
++            }
++            if (!inside)
++               needs = VK_QUEUE_EVENT_WAIT_SUBMITTED;
++         }
++         event->pass = pass;
++         event->pass_set = op->type != RADV_EVENT_OP_RESET;
++      }
++      host_sees |= cmd_buffer->host_sees;
++   }
++   simple_mtx_unlock(&device->event_mtx);
++   return needs;
++}
++
++static uint64_t
++radv_completed_seq(struct radv_device *device)
++{
++#ifdef RADV_PS5
++   return radv_ps5_queue_poll(radv_ps5_winsys(device->ws)->queue);
++#else
++   return 0;
++#endif
++}
++
++static void
++radv_event_needs_host(struct radv_device *device, struct radv_event *event, bool needs)
++{
++   if (needs && !event->host_waited)
++      list_addtail(&event->host_link, &device->host_events);
++   else if (!needs && event->host_waited)
++      list_del(&event->host_link);
++   event->host_waited = needs;
++}
++
++void
++radv_events_submit(struct radv_device *device, const struct vk_queue_submit *submit)
++{
++   if (!radv_submit_has_event_ops(submit))
++      return;
++
++   const uint64_t completed = radv_completed_seq(device);
++
++   simple_mtx_lock(&device->event_mtx);
++   radv_foreach_event_op (op, submit) {
++      struct radv_event *event = op->event;
++
++      if (op->type == RADV_EVENT_OP_WAIT) {
++         if (event->wait_seq <= completed)
++            radv_event_needs_host(device, event, false);
++         if (!event->set) {
++            event->sets_owed++;
++            radv_event_needs_host(device, event, true);
++         }
++         event->wait_seq = UINT64_MAX;
++      }
++      event->set = op->type != RADV_EVENT_OP_RESET;
++   }
++   simple_mtx_unlock(&device->event_mtx);
++}
++
++void
++radv_events_submitted(struct radv_device *device, const struct vk_queue_submit *submit)
++{
++#ifdef RADV_PS5
++   if (!radv_submit_has_event_ops(submit))
++      return;
++
++   const uint64_t seq = p_atomic_read(&radv_ps5_winsys(device->ws)->queue->submitted_seq);
++
++   simple_mtx_lock(&device->event_mtx);
++   radv_foreach_event_op (op, submit) {
++      if (op->type == RADV_EVENT_OP_WAIT)
++         op->event->wait_seq = seq;
++   }
++   simple_mtx_unlock(&device->event_mtx);
++#endif
++}
++
++void
++radv_end_event_waits(struct vk_device *vk_device)
++{
++   struct radv_device *device = container_of(vk_device, struct radv_device, vk);
++
++   simple_mtx_lock(&device->event_mtx);
++   list_for_each_entry (struct radv_event, event, &device->host_events, host_link)
++      *event->map = 1;
++   simple_mtx_unlock(&device->event_mtx);
++}
+ 
+ static void
+ radv_destroy_event(struct radv_device *device, const VkAllocationCallbacks *pAllocator, struct radv_event *event)
+ {
++   simple_mtx_lock(&device->event_mtx);
++   radv_event_needs_host(device, event, false);
++   simple_mtx_unlock(&device->event_mtx);
++
+    if (event->bo)
+       radv_bo_destroy(device, &event->base, event->bo);
+ 
+@@ -37,7 +197,7 @@
+    struct radv_event *event;
+    VkResult result;
+ 
+-   event = vk_alloc2(&device->vk.alloc, pAllocator, sizeof(*event), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   event = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*event), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!event)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+@@ -113,8 +273,19 @@
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_SetEvent(VkDevice _device, VkEvent _event)
+ {
++   VK_FROM_HANDLE(radv_device, device, _device);
+    VK_FROM_HANDLE(radv_event, event, _event);
++
++   simple_mtx_lock(&device->event_mtx);
++   if (event->sets_owed)
++      event->sets_owed--;
++   else
++      event->set = true;
+    *event->map = 1;
++   simple_mtx_unlock(&device->event_mtx);
++
++   /* What waited for it in a vk_queue. An error is the queue's: the next submission returns it. */
++   vk_device_flush(&device->vk);
+ 
+    return VK_SUCCESS;
+ }
+@@ -122,8 +293,18 @@
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_ResetEvent(VkDevice _device, VkEvent _event)
+ {
++   VK_FROM_HANDLE(radv_device, device, _device);
+    VK_FROM_HANDLE(radv_event, event, _event);
++
++   const uint64_t completed = radv_completed_seq(device);
++
++   simple_mtx_lock(&device->event_mtx);
++   event->set = false;
+    *event->map = 0;
++   /* A wait that is still on the GPU may not have seen it set. */
++   if (event->wait_seq > completed)
++      radv_event_needs_host(device, event, true);
++   simple_mtx_unlock(&device->event_mtx);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/amd/vulkan/radv_event.h
++++ b/src/amd/vulkan/radv_event.h
+@@ -14,13 +14,44 @@
+ #include "radv_radeon_winsys.h"
+ 
+ #include "vk_object.h"
++#include "vk_queue.h"
+ 
++struct radv_cmd_buffer;
+ struct radv_device;
+ 
+ struct radv_event {
+    struct vk_object_base base;
+    struct radeon_winsys_bo *bo;
+    uint64_t *map;
++
++   /* All below: radv_device::event_mtx */
++
++   /* What it is once everything submitted has run, and every vkSetEvent() that work on the GPU waits for was called. */
++   bool set;
++   /* The vkSetEvent() calls that work on the GPU still waits for. */
++   uint32_t sets_owed;
++   /* A wait on the GPU may need the application: in radv_device::host_events. */
++   bool host_waited;
++   struct list_head host_link;
++   /* The submission of the latest wait. */
++   uint64_t wait_seq;
++   /* What it is within the submission radv_queue_event_wait() looks at. */
++   uint32_t pass;
++   bool pass_set;
++};
++
++enum radv_event_op_type {
++   RADV_EVENT_OP_SET,
++   RADV_EVENT_OP_RESET,
++   RADV_EVENT_OP_WAIT,
++};
++
++/* An event command of a command buffer (radv_cmd_buffer::event_ops) */
++struct radv_event_op {
++   struct radv_event *event;
++   enum radv_event_op_type type;
++   /* radv_cmd_buffer::host_sees at the command */
++   bool host_sees;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(radv_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
+@@ -28,4 +59,16 @@
+ VkResult radv_create_event(struct radv_device *device, const VkEventCreateInfo *pCreateInfo,
+                            const VkAllocationCallbacks *pAllocator, VkEvent *pEvent, bool is_internal);
+ 
++void radv_record_event_op(struct radv_cmd_buffer *cmd_buffer, struct radv_event *event, enum radv_event_op_type type);
++
++/* vk_queue::driver_event_wait */
++enum vk_queue_event_wait radv_queue_event_wait(struct vk_queue *queue, const struct vk_queue_submit *submit);
++
++/* The submission goes to the GPU, and then: it went. */
++void radv_events_submit(struct radv_device *device, const struct vk_queue_submit *submit);
++void radv_events_submitted(struct radv_device *device, const struct vk_queue_submit *submit);
++
++/* vk_device::end_event_waits */
++void radv_end_event_waits(struct vk_device *device);
++
+ #endif /* RADV_EVENT_H */
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2767,6 +2767,8 @@
+       /* video queries don't work like this */
+       return;
+ 
++   cmd_buffer->host_sees = true;
++
+    /* Make sure to sync all previous work if the given command buffer has
+     * pending active queries. Otherwise the GPU might write queries data
+     * after the reset operation.
+@@ -2918,6 +2920,8 @@
+    uint64_t avail_va = va + pool->availability_offset + 4 * query;
+    va += pool->stride * query;
+ 
++   cmd_buffer->host_sees = true;
++
+    /* Do not need to add the pool BO to the list because the query must
+     * currently be active, which means the BO is already in the list.
+     */
+@@ -2972,6 +2976,8 @@
+    const uint64_t va = radv_buffer_get_va(pool->bo);
+    uint64_t query_va = va + pool->stride * query;
+ 
++   cmd_buffer->host_sees = true;
++
+    radv_cs_add_buffer(device->ws, cs->b, pool->bo);
+ 
+    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+@@ -3029,6 +3035,8 @@
+    uint64_t pool_va = radv_buffer_get_va(pool->bo);
+    uint64_t query_va = pool_va + pool->stride * firstQuery;
+ 
++   cmd_buffer->host_sees = true;
++
+    radv_cs_add_buffer(device->ws, cs->b, pool->bo);
+ 
+    radv_emit_cache_flush(cmd_buffer);
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -24,6 +24,7 @@
+ #include "radv_cp_reg_shadowing.h"
+ #include "radv_cs.h"
+ #include "radv_device_memory.h"
++#include "radv_event.h"
+ #include "radv_image.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_semaphore.h"
+@@ -2061,7 +2062,9 @@
+    if (!submission->command_buffer_count) {
+       result = radv_queue_submit_empty(queue, submission);
+    } else {
++      radv_events_submit(device, submission);
+       result = radv_queue_submit_normal(queue, submission);
++      radv_events_submitted(device, submission);
+    }
+ 
+ fail:
+@@ -2153,6 +2156,9 @@
+       vk_queue_enable_submit_thread(&queue->vk);
+    } else {
+       queue->vk.driver_submit = radv_queue_submit;
++#ifdef RADV_PS5
++      queue->vk.driver_event_wait = radv_queue_event_wait;
++#endif
+    }
+ 
+    if (device->utrace.context) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1226,6 +1226,7 @@
+    free(rws);
+ }
+ 
++#ifdef __PROSPERO__
+ /* What the driver itself holds for the devices of a Venus context (query and descriptor pools, upload buffers, shaders, command streams): the
+  * application did not allocate it, and its budget counts it as used, as amdgpu's does. */
+ __attribute__((visibility("default"))) uint64_t ps5wl_radv_context_bytes(uint32_t ctx);
+@@ -1244,6 +1245,7 @@
+    simple_mtx_unlock(&radv_ps5_devices_lock);
+    return bytes;
+ }
++#endif
+ 
+ __attribute__((visibility("default"))) int
+ ps5wl_radv_memory_by_device(char *out, size_t size)
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -1947,6 +1947,12 @@
+    queue->ctx->destroy(queue->ctx);
+ }
+ 
++static void
++lvp_end_event_waits(struct vk_device *device)
++{
++   p_atomic_set(&container_of(device, struct lvp_device, vk)->event_waits_ended, true);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDevice(
+    VkPhysicalDevice                            physicalDevice,
+    const VkDeviceCreateInfo*                   pCreateInfo,
+@@ -1987,6 +1993,7 @@
+ 
+    vk_device_enable_threaded_submit(&device->vk);
+    device->vk.command_buffer_ops = &lvp_cmd_buffer_ops;
++   device->vk.end_event_waits = lvp_end_event_waits;
+ 
+    device->pscreen = physical_device->pscreen;
+ 
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -3218,7 +3218,8 @@
+    for (unsigned i = 0; i < cmd->u.wait_events2.event_count; i++) {
+       VK_FROM_HANDLE(lvp_event, event, cmd->u.wait_events2.events[i]);
+ 
+-      while (event->event_storage != true);
++      /* The queue runs everything in order, so only vkSetEvent can still set it. */
++      while (event->event_storage != true && !p_atomic_read(&state->device->event_waits_ended));
+    }
+ }
+ 
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -217,6 +217,8 @@
+ 
+    struct lvp_queue queue;
+    struct pipe_screen *pscreen;
++   /* vk_device::end_event_waits: nobody is left to call vkSetEvent */
++   bool event_waits_ended;
+    void *noop_fs;
+    simple_mtx_t bda_lock;
+    struct hash_table bda;
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -305,6 +305,12 @@
+     */
+    enum vk_queue_submit_mode submit_mode;
+ 
++   /** Signals the events that work on the GPU waits for and that only the
++    * application would have set, for vk_device_end_waits() (optional).  Called
++    * again and again until the device is idle.
++    */
++   void (*end_event_waits)(struct vk_device *device);
++
+    struct vk_memory_trace_data memory_trace_data;
+ 
+    mtx_t swapchain_private_mtx;
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -686,6 +686,125 @@
+    return VK_SUCCESS;
+ }
+ 
++static enum vk_queue_event_wait
++vk_queue_submit_event_wait(struct vk_queue *queue,
++                           const struct vk_queue_submit *submit)
++{
++   return queue->driver_event_wait ? queue->driver_event_wait(queue, submit)
++                                   : VK_QUEUE_EVENT_WAIT_NONE;
++}
++
++static void
++vk_device_lock_submits(struct vk_device *device)
++{
++   vk_foreach_queue(queue, device)
++      mtx_lock(&queue->submit.mutex);
++}
++
++static void
++vk_device_unlock_submits(struct vk_device *device)
++{
++   vk_foreach_queue(queue, device)
++      mtx_unlock(&queue->submit.mutex);
++}
++
++/* Makes every queued signal of one sync object one of another, or none (NULL).
++ * With every list locked.
++ */
++static void
++vk_device_redirect_signals(struct vk_device *device,
++                           const struct vk_sync *from, struct vk_sync *to)
++{
++   vk_foreach_queue(queue, device) {
++      list_for_each_entry(struct vk_queue_submit, submit,
++                          &queue->submit.submits, link) {
++         for (uint32_t i = 0; i < submit->signal_count; i++) {
++            if (submit->signals[i].sync != from)
++               continue;
++            if (to)
++               submit->signals[i].sync = to;
++            else
++               submit->signals[i--] = submit->signals[--submit->signal_count];
++         }
++      }
++   }
++}
++
++/* Unlike a wait for a time point, one for vkSetEvent() may be followed by
++ * anything that follows a submission: waits for its binary semaphores, new
++ * signals of them, exports.  A binary sync object keeps the state of its last
++ * signal until the next one, so a submission that waits for vkSetEvent(), and
++ * every one after it, takes the payloads it waits for with it here, and resets
++ * what it will signal.  Everyone then sees that the signal is still to come.
++ */
++static VkResult
++vk_queue_submit_hold(struct vk_queue *queue,
++                     struct vk_queue_submit *submit)
++{
++   struct vk_device *device = queue->base.device;
++   VkResult result = VK_SUCCESS;
++
++   if (!queue->driver_event_wait)
++      return VK_SUCCESS;
++
++   vk_device_lock_submits(device);
++
++   const enum vk_queue_event_wait event = queue->driver_event_wait(queue, submit);
++   submit->_held = event == VK_QUEUE_EVENT_WAIT_HOST ||
++                   (event == VK_QUEUE_EVENT_WAIT_SUBMITTED &&
++                    !list_is_empty(&queue->submit.submits));
++   vk_foreach_queue(other, device) {
++      if (!list_is_empty(&other->submit.submits) &&
++          list_last_entry(&other->submit.submits,
++                          struct vk_queue_submit, link)->_held)
++         submit->_held = true;
++   }
++   if (likely(!submit->_held))
++      goto out;
++
++   for (uint32_t i = 0; i < submit->wait_count; i++) {
++      struct vk_sync *sync = submit->waits[i].sync;
++      if ((sync->flags & VK_SYNC_IS_TIMELINE) || submit->_wait_temps[i] != NULL)
++         continue;
++
++      struct vk_sync *temp;
++      result = vk_sync_create(device, sync->type, 0 /* flags */,
++                              0 /* initial value */, &temp);
++      if (unlikely(result != VK_SUCCESS))
++         goto out;
++
++      submit->_wait_temps[i] = temp;
++      submit->waits[i].sync = temp;
++
++      if (vk_sync_wait(device, sync, 0, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS) {
++         result = vk_sync_move(device, temp, sync);
++         if (unlikely(result != VK_SUCCESS))
++            goto out;
++      } else {
++         vk_device_redirect_signals(device, sync, temp);
++      }
++   }
++
++   for (uint32_t i = 0; i < submit->signal_count; i++) {
++      if (submit->signals[i].sync->flags & VK_SYNC_IS_TIMELINE)
++         continue;
++
++      result = vk_sync_reset(device, submit->signals[i].sync);
++      if (unlikely(result != VK_SUCCESS))
++         goto out;
++   }
++
++out:
++   if (unlikely(result != VK_SUCCESS)) {
++      for (uint32_t i = 0; i < submit->wait_count; i++) {
++         if (submit->_wait_temps[i] != NULL)
++            vk_device_redirect_signals(device, submit->_wait_temps[i], NULL);
++      }
++   }
++   vk_device_unlock_submits(device);
++   return result;
++}
++
+ VkResult
+ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
+ {
+@@ -708,7 +827,11 @@
+          /* In emulated timeline mode, only emulated timelines are allowed */
+          if (!vk_sync_type_is_vk_sync_timeline(submit->waits[i].sync->type)) {
+             assert(!(submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE));
+-            continue;
++            /* The signal of a binary semaphore was submitted before the wait,
++             * but may be in a queue still.
++             */
++            if (!submit->_held || submit->_wait_temps[i] == NULL)
++               continue;
+          }
+ 
+          result = vk_sync_wait(queue->base.device,
+@@ -725,6 +848,9 @@
+          }
+       }
+ 
++      if (vk_queue_submit_event_wait(queue, submit) == VK_QUEUE_EVENT_WAIT_HOST)
++         goto done;
++
+       result = vk_queue_submit_final(queue, submit);
+       if (unlikely(result != VK_SUCCESS)) {
+          result = vk_queue_set_lost(queue, "queue::driver_submit failed");
+@@ -757,8 +883,7 @@
+    bool runs = false;
+ 
+    /* With every list held, no submit thread gets past its waits. */
+-   vk_foreach_queue(queue, device)
+-      mtx_lock(&queue->submit.mutex);
++   vk_device_lock_submits(device);
+ 
+    vk_foreach_queue(queue, device) {
+       if (list_is_empty(&queue->submit.submits))
+@@ -768,20 +893,34 @@
+          list_first_entry(&queue->submit.submits,
+                           struct vk_queue_submit, link);
+       if (first->_started ||
+-          vk_sync_wait_many(device, first->wait_count, first->waits,
+-                            VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS)
++          (vk_queue_submit_event_wait(queue, first) != VK_QUEUE_EVENT_WAIT_HOST &&
++           vk_sync_wait_many(device, first->wait_count, first->waits,
++                             VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS))
+          runs = true;
+    }
+ 
+-   vk_foreach_queue(queue, device) {
+-      if (!runs) {
++   if (!runs) {
++      vk_foreach_queue(queue, device) {
+          list_for_each_entry(struct vk_queue_submit, submit,
+-                             &queue->submit.submits, link)
++                             &queue->submit.submits, link) {
+             submit->_ended = true;
++            if (!submit->_held)
++               continue;
++
++            /* The payloads it took (vk_queue_submit_hold) go with it. */
++            for (uint32_t i = 0; i < submit->wait_count; i++) {
++               if (submit->_wait_temps[i] != NULL)
++                  vk_device_redirect_signals(device, submit->_wait_temps[i], NULL);
++            }
++         }
+       }
+-      mtx_unlock(&queue->submit.mutex);
+    }
+ 
++   vk_device_unlock_submits(device);
++
++   if (device->end_event_waits)
++      device->end_event_waits(device);
++
+    vk_device_flush(device);
+ }
+ 
+@@ -1214,6 +1353,10 @@
+       return result;
+ 
+    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
++      result = vk_queue_submit_hold(queue, submit);
++      if (unlikely(result != VK_SUCCESS))
++         goto fail;
++
+       vk_queue_push_submit(queue, submit);
+       return vk_device_flush(queue->base.device);
+ 
+@@ -1285,6 +1428,12 @@
+       return result;
+ 
+    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
++      result = vk_queue_submit_hold(queue, submit);
++      if (unlikely(result != VK_SUCCESS)) {
++         vk_queue_submit_destroy(queue, submit);
++         return result;
++      }
++
+       vk_queue_push_submit(queue, submit);
+       return vk_device_flush(queue->base.device);
+ 
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -42,6 +42,16 @@
+ struct vk_sync_signal;
+ struct vk_sync_timeline_point;
+ 
++/** What the events a submission waits for need, see vk_queue::driver_event_wait */
++enum vk_queue_event_wait {
++   /** It waits for none that is signaled outside of it */
++   VK_QUEUE_EVENT_WAIT_NONE,
++   /** They are signaled, or will be by what was submitted before */
++   VK_QUEUE_EVENT_WAIT_SUBMITTED,
++   /** One of them is signaled by nothing but a vkSetEvent() still to come */
++   VK_QUEUE_EVENT_WAIT_HOST,
++};
++
+ struct vk_queue {
+    struct vk_object_base base;
+ 
+@@ -70,6 +80,17 @@
+     */
+    VkResult (*driver_submit)(struct vk_queue *queue,
+                              struct vk_queue_submit *submit);
++
++   /** Tells what the events a submission waits for need (optional)
++    *
++    * For a driver whose queues share one hardware queue: a submission on it
++    * that waits for vkSetEvent() stops every program.  With this function and
++    * VK_QUEUE_SUBMIT_MODE_DEFERRED such a submission stays in the queue, like
++    * one that waits for a time point, until the driver's vkSetEvent() calls
++    * vk_device_flush().
++    */
++   enum vk_queue_event_wait (*driver_event_wait)(struct vk_queue *queue,
++                                                 const struct vk_queue_submit *submit);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    void (*pf_stamp_submit)(struct vk_queue *queue, struct vk_queue_submit *submit, bool pickup);
+ #endif
+@@ -256,7 +277,9 @@
+  * any more.  As long as anything that is queued can still run, it does, and
+  * this function does nothing.  Once everything that is queued waits, no signal
+  * will ever come: the command buffers and memory binds of those submissions
+- * are dropped, and their semaphores and fences are signaled.
++ * are dropped, and their semaphores and fences are signaled.  What already runs
++ * and waits for an event only the application would have set goes on
++ * (vk_device::end_event_waits).
+  */
+ VKAPI_ATTR void VKAPI_CALL vk_device_end_waits(VkDevice device);
+ 
+@@ -315,6 +338,8 @@
+    bool _started;
+    /* vk_device_end_waits(): nothing but the signals is left of it */
+    bool _ended;
++   /* It waits for vkSetEvent(), or came after a submission that does */
++   bool _held;
+ 
+    bool _has_binary_permanent_semaphore_wait;
+    struct vk_sync **_wait_temps;
