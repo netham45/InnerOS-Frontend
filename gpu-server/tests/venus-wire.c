@@ -306,9 +306,9 @@ unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heap
                                        .device_local = (m->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 };
     for (uint32_t i = 0; i < m->memoryTypeCount; i++) {
         const VkMemoryType *t = &m->memoryTypes[i];
-        if (t->heapIndex >= m->memoryHeapCount || !(t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
-            !!(t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != heaps[t->heapIndex].device_local) return 0;
+        if (t->heapIndex >= m->memoryHeapCount || !!(t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != heaps[t->heapIndex].device_local) return 0;
         heaps[t->heapIndex].types |= 1u << i;
+        if (!(t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) heaps[t->heapIndex].gpu_only |= 1u << i;
     }
     return m->memoryHeapCount;
 }

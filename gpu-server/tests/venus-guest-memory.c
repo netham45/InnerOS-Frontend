@@ -132,7 +132,7 @@ static void window_image(struct vkr_context *ctx, struct wire *w, const struct w
     struct gpud_guest_image note;
     assert(!gpud_guest_map_image(view, &note));
     one_extent = one;
-    wire_window_memory(w, ids, ids->guest_buffer, ids->guest_memory, res, size, 1);
+    wire_window_memory(w, ids, ids->guest_buffer, ids->guest_memory, res, size, WIRE_TYPE_LOCAL);
     assert(submit(ctx, w) && vkr_context_get_object(ctx, ids->guest_memory));
     assert(gpud_guest_map_image(view, &note) == tiled);                 /* the importer's view of the pages tells it */
     if (tiled) {
@@ -220,17 +220,27 @@ int main(void)
 
     /* Programs rank devices and size their pools by the two kinds of heap a GPU has.  Shadow of the Tomb Raider takes a device with a heap that is
      * not device local first, then the one with more device-local memory; lavapipe's one heap is all of the guest's RAM, more than any limit.
-     * The two heaps add up to the limit, each has a type (lavapipe here has one type: two for the guest), and a buffer can use both. */
+     * The two heaps add up to the limit, each has a type (lavapipe here has one type: two for the guest), and a buffer can use both.
+     * One more device-local type is out of the CPU's reach, or Direct3D 12 games are told that the CPU's caches cover all of the GPU's memory and
+     * ask for depth buffers the CPU can write to, which vkd3d-proton refuses (tests/vkd3d-depth-buffer.c).  No buffer lists it. */
     struct wire_heap heaps[16];
     query_heaps(ctx, &w, &ids, heaps);
-    assert(heaps[0].device_local && !heaps[1].device_local && heaps[0].types == 2 && heaps[1].types == 1);
+    assert(heaps[0].device_local && heaps[0].types == (1u << WIRE_TYPE_GPU_ONLY | 1u << WIRE_TYPE_LOCAL) && heaps[0].gpu_only == 1u << WIRE_TYPE_GPU_ONLY);
+    assert(!heaps[1].device_local && heaps[1].types == 1u << WIRE_TYPE_SYSTEM && !heaps[1].gpu_only);
     assert(heaps[0].size + heaps[1].size == UINT64_C(1) << 30 && heaps[1].size == 340 * MIB);
     assert(heaps[0].budget == heaps[0].size && heaps[1].budget == heaps[1].size);
     assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10);            /* the memory of wire_objects, type 0 */
     query(ctx, &w, &ids, wire_buffer_types_query);
-    assert(wire_buffer_types_reply(reply, sizeof(reply)) == 3);
+    assert(wire_buffer_types_reply(reply, sizeof(reply)) == (1u << WIRE_TYPE_SYSTEM | 1u << WIRE_TYPE_LOCAL));
+    /* a program that takes it by its flags gets memory all the same, from the same heap */
+    wire_allocate(&w, &ids, 0x9100, 8 * MIB, WIRE_TYPE_GPU_ONLY);
+    assert(submit(ctx, &w) && vkr_context_get_object(ctx, 0x9100));
+    query_heaps(ctx, &w, &ids, heaps);
+    assert(heaps[0].usage == 8 * MIB && heaps[1].usage == 64 << 10);
+    wire_free_memory(&w, &ids, 0x9100);
+    assert(submit(ctx, &w));
     /* both draw on the one limit: what one heap took beyond its size is gone from the other's budget, and comes back */
-    wire_allocate(&w, &ids, 0x9100, 800 * MIB, 1);
+    wire_allocate(&w, &ids, 0x9100, 800 * MIB, WIRE_TYPE_LOCAL);
     assert(submit(ctx, &w) && vkr_context_get_object(ctx, 0x9100));
     query_heaps(ctx, &w, &ids, heaps);
     assert(heaps[0].usage == 800 * MIB && heaps[0].budget == heaps[0].size && heaps[1].budget == 224 * MIB);
@@ -258,7 +268,7 @@ int main(void)
     assert(vkr_context_create_guest_resource(ctx, res, 64 * 1024, map));
     assert(gpud_guest_map_drop(map) == 0);                   /* the resource holds the pages now */
 
-    wire_guest_fill(&w, &ids, res, 64 * 1024, 1, 0x5a5aa5a5u);        /* type 1: the device-local heap */
+    wire_guest_fill(&w, &ids, res, 64 * 1024, WIRE_TYPE_LOCAL, 0x5a5aa5a5u);
     assert(submit(ctx, &w));
     assert(vkr_context_get_object(ctx, ids.guest_memory));
     for (uint64_t at = 0; at < 48 * 1024; at += 4096)

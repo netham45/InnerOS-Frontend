@@ -227,14 +227,14 @@ static void image(struct program *a, struct program *b, const struct shape *s, u
     assert(gpud_guest_map_create(runs, length > head ? 2 : 1, true, &map) == 0 && gpud_guest_map_child(map, &view) == 0);
     gpud_guest_map_observe(map);
     assert(vkr_context_create_guest_resource(a->ctx, BLOB, length, map));
-    wire_window_memory(&a->w, &a->ids, IMAGE, IMAGE_MEMORY, BLOB, size, 1);
+    wire_window_memory(&a->w, &a->ids, IMAGE, IMAGE_MEMORY, BLOB, size, WIRE_TYPE_LOCAL);
     assert(run(a) && vkr_context_get_object(a->ctx, IMAGE_MEMORY));
     pixels_begin(a, (uint64_t)width * height * 4);
     /* the program that was given it */
     wire_shared_image(&b->w, &b->ids, IMAGE, s->vk, width, height, pitch);
     assert(run(b) && vkr_context_get_object(b->ctx, IMAGE));
     assert(vkr_context_create_guest_resource(b->ctx, BLOB, length, map));
-    wire_window_memory(&b->w, &b->ids, IMAGE, IMAGE_MEMORY, BLOB, size, 1);
+    wire_window_memory(&b->w, &b->ids, IMAGE, IMAGE_MEMORY, BLOB, size, WIRE_TYPE_LOCAL);
     assert(run(b) && vkr_context_get_object(b->ctx, IMAGE_MEMORY));
     pixels_begin(b, (uint64_t)width * height * 4);
 

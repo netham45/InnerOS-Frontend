@@ -869,6 +869,8 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).  Games see the Vulkan limit as two heaps, as RADV reports a PC's memory (patch 0213):
   two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.
+  One device-local type is not host visible, as on a PC (patch 0235): without it vkd3d-proton reports CacheCoherentUMA, and a game that then wants
+  CPU-visible depth buffers (Shadow of the Tomb Raider) gets none.  No resource lists it in its memoryTypeBits, so nobody's memory changes.
   The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC.
   Some games take a device with a system heap before one without, and then the one with more device-local memory, and lavapipe's one heap is
   all of the guest's RAM: with one heap here they draw on the CPU.  Guest memory type indices differ from the host's; vkr translates them.
@@ -878,6 +880,7 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  The protocol update (0233) also knows mesh
   shaders and a few more extensions; they stay off in `vkr_common.c`.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
+  `tests/vkd3d-depth-buffer.c` (by hand: it needs vkd3d-proton built for Linux),
   `tests/vtest-storage-proof.py` (by hand: it needs the patched Zink and a Vulkan layer that reports imports as RADV does, the test bed's
   `testbed/layer` in lkl-freebsd).
 

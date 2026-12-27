@@ -1,0 +1,95 @@
+vkr: one memory type is out of the CPU's reach, as on a PC
+
+Every memory type a guest saw was one the CPU can map, coherently. From that vkd3d-proton tells a Direct3D 12 game that the CPU's caches cover all of
+the GPU's memory (UMA and CacheCoherentUMA), which it never does with RADV on a PC. Shadow of the Tomb Raider (the Windows build) then makes every
+texture in a custom heap the CPU can write to. vkd3d-proton refuses that for depth buffers (E_NOTIMPL), the game goes on without its depth buffer,
+and its first clear reads address 0x18: back to Steam 20 seconds after Play.
+
+The guest now also sees a device-local type that is not host visible, before the host visible one it is a subset of. No buffer or image lists it in
+its memoryTypeBits, so nothing is allocated otherwise than before: the guest's own pages, imported. A program that takes the type by its flags alone
+gets memory of the driver's, guest pages from the arena, counted in the same heap.
+
+Test: tests/venus-guest-memory.c, and with vkd3d-proton itself tests/vkd3d-depth-buffer.c (by hand).
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -327,6 +327,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+    const uint32_t guest_heap = physical_dev->guest_types[alloc_info->memoryTypeIndex].heapIndex;
++   const bool gpu_only =
++      !(physical_dev->guest_types[alloc_info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const uint32_t mem_type_index = physical_dev->guest_type_host[alloc_info->memoryTypeIndex];
+    alloc_info->memoryTypeIndex = mem_type_index;
+    bool window32 = false;
+@@ -402,7 +404,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !gpu_only && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -372,7 +372,12 @@ vkr_physical_device_init_linear(struct vkr_physical_device *pdev)
+ 
+ /* What the guest sees is what RADV reports on a PC: a device-local heap and a system heap, the latter with the cached types and an uncached
+  * one of its own.  Both are guest pages: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every type is host
+- * visible and coherent.
++ * visible and coherent, but one.
++ *
++ * As on a PC, one device-local type is out of the CPU's reach.  Without it vkd3d-proton tells Direct3D 12 games that the CPU's caches cover all
++ * of the GPU's memory (CacheCoherentUMA), which no PC with an AMD GPU says there.  Shadow of the Tomb Raider then asks for CPU-visible depth
++ * buffers, gets none, and crashes when it clears the first.  No buffer or image lists that type (vkr_physical_device_guest_type_bits), so their
++ * memory stays guest pages the guest allocates; memory a program allocates of it all the same is guest pages from the arena.
+  *
+  * Programs rank devices and size their pools by the two kinds.  With one device-local heap a game took lavapipe, whose one heap is all of the
+  * guest's RAM; and it uses at most three quarters of a device-local heap an AMD driver lets the CPU write to, but all of a system heap. */
+@@ -432,6 +437,7 @@ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical
+    }
+    /* In the host's order, a system type before the device-local one it is a subset of, as Vulkan orders types.  A driver whose types are all
+     * cached (lavapipe, on a test bed) has each of them in both heaps. */
++   bool gpu_only = false;
+    for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
+       const bool cached = host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+       /* RADV repeats a type for its 32-bit addresses, the only ones it takes for descriptor heaps.  The PS5's finds such an address for the guest's
+@@ -451,8 +457,17 @@ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical
+       }
+       if (cached || i == uncached)
+          vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_SYSTEM);
+-      if (!cached || uncached == UINT32_MAX)
++      if (!cached || uncached == UINT32_MAX) {
++         if (!gpu_only) {
++            physical_dev->guest_types[physical_dev->guest_type_count] = (VkMemoryType){
++               .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++               .heapIndex = VKR_GUEST_HEAP_LOCAL,
++            };
++            physical_dev->guest_type_host[physical_dev->guest_type_count++] = i;
++            gpu_only = true;
++         }
+          vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_LOCAL);
++      }
+    }
+ }
+ 
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -59,13 +59,14 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ bool
+ vkr_import_window32(bool on);
+ 
+-/* The guest's memoryTypeBits for the host's. */
++/* The guest's memoryTypeBits for the host's: never the type the CPU cannot reach. */
+ static inline uint32_t
+ vkr_physical_device_guest_type_bits(const struct vkr_physical_device *physical_dev, uint32_t host_bits)
+ {
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < physical_dev->guest_type_count; i++) {
+-      if (host_bits & (UINT32_C(1) << physical_dev->guest_type_host[i]))
++      if ((physical_dev->guest_types[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++          (host_bits & (UINT32_C(1) << physical_dev->guest_type_host[i])))
+          bits |= UINT32_C(1) << i;
+    }
+    return bits;
