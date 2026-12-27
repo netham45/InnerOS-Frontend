@@ -1,0 +1,164 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0237] vkr: a program's memory budget counts all of its contexts
+
+A Direct3D 12 game asks DXGI how much memory it uses, and DXGI has a Vulkan context of its own: it was told 0 bytes whatever the
+game's device had allocated.  Shadow of the Tomb Raider frees memory only when its budget is nearly used up, so it never did, filled
+the console's memory, and ended when its next heap was refused.  The guest says which process a context is for, and the usage is
+the sum over the contexts of that process.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -53,6 +53,51 @@ vkr_context_add_instance(struct vkr_context *ctx,
+    }
+ }
+ 
++/* The contexts whose program is known.  A game has several: its DXGI asks for the memory budget on one, its Direct3D 12 device allocates on another. */
++static pthread_mutex_t vkr_programs_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct list_head vkr_programs = { &vkr_programs, &vkr_programs };
++
++void
++vkr_context_set_program(struct vkr_context *ctx, uint64_t program)
++{
++   if (!program)
++      return;
++   assert(!ctx->program);
++   pthread_mutex_lock(&vkr_programs_mutex);
++   ctx->program = program;
++   list_addtail(&ctx->program_head, &vkr_programs);
++   pthread_mutex_unlock(&vkr_programs_mutex);
++}
++
++static void
++vkr_context_add_usage(const struct vkr_context *ctx,
++                      uint64_t (*driver)(uint32_t ctx_id),
++                      uint64_t used[VKR_GUEST_HEAP_COUNT])
++{
++   for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++)
++      used[i] += atomic_load(&ctx->heap_bytes[i]);
++   if (driver)
++      used[VKR_GUEST_HEAP_LOCAL] += driver(ctx->ctx_id);
++}
++
++void
++vkr_context_program_usage(const struct vkr_context *ctx,
++                          uint64_t (*driver)(uint32_t ctx_id),
++                          uint64_t used[VKR_GUEST_HEAP_COUNT])
++{
++   memset(used, 0, VKR_GUEST_HEAP_COUNT * sizeof(used[0]));
++   if (!ctx->program) {
++      vkr_context_add_usage(ctx, driver, used);
++      return;
++   }
++   pthread_mutex_lock(&vkr_programs_mutex);
++   list_for_each_entry (struct vkr_context, other, &vkr_programs, program_head) {
++      if (other->program == ctx->program)
++         vkr_context_add_usage(other, driver, used);
++   }
++   pthread_mutex_unlock(&vkr_programs_mutex);
++}
++
+ void
+ vkr_context_remove_instance(struct vkr_context *ctx, struct vkr_instance *instance)
+ {
+@@ -816,6 +861,12 @@ vkr_context_destroy(struct vkr_context *ctx)
+       return;
+    }
+ #endif
++   if (ctx->program) {
++      pthread_mutex_lock(&vkr_programs_mutex);
++      list_del(&ctx->program_head);
++      pthread_mutex_unlock(&vkr_programs_mutex);
++   }
++
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -71,6 +71,9 @@ struct vkr_context {
+    atomic_uint_fast64_t heap_bytes[VKR_GUEST_HEAP_COUNT];
+    /* what this program was told it can allocate when it started (SET_LIMITS), UINT64_MAX: nothing */
+    uint64_t memory_limit;
++   /* the guest process this context is for, 0: not known, and its place among those that are (vkr_context_program_usage) */
++   uint64_t program;
++   struct list_head program_head;
+    vkr_renderer_retire_fence_callback_type retire_fence;
+ 
+    char *debug_name;
+@@ -170,6 +173,17 @@ vkr_context_create(uint32_t ctx_id,
+                    size_t debug_len,
+                    const char *debug_name);
+ 
++/* The guest process the context is for; once, before its first command. */
++void
++vkr_context_set_program(struct vkr_context *ctx, uint64_t program);
++
++/* The memory usage of the context's program: its live VkDeviceMemory in each of the guest's heaps and what the driver holds for its devices
++ * (`driver`, may be NULL), over all of its contexts. */
++void
++vkr_context_program_usage(const struct vkr_context *ctx,
++                          uint64_t (*driver)(uint32_t ctx_id),
++                          uint64_t used[VKR_GUEST_HEAP_COUNT]);
++
+ void
+ vkr_context_destroy(struct vkr_context *ctx);
+ 
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -265,6 +265,17 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    return !exists;
+ }
+ 
++void
++vkr_renderer_set_program(uint32_t ctx_id, uint64_t program)
++{
++   /* under the lock: the connection's thread calls it, and only its worker may end the context */
++   VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
++   struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
++   if (ctx)
++      vkr_context_set_program(ctx, program);
++   VKR_PF_UNLOCK(pf_lock, pthread_mutex_unlock(&context_registry), ctx_id, VKR_PF_CONTEXT_REGISTRY);
++}
++
+ void
+ vkr_renderer_destroy_context(uint32_t ctx_id)
+ {
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -48,6 +48,10 @@ vkr_renderer_create_context(uint32_t ctx_id,
+                             uint32_t nlen,
+                             const char *name);
+ 
++/* The guest process a new context is for (vkr_context_set_program). */
++void
++vkr_renderer_set_program(uint32_t ctx_id, uint64_t program);
++
+ void
+ vkr_renderer_destroy_context(uint32_t ctx_id);
+ 
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -894,19 +914,15 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+    if (budget) {
+       /* Each heap can take what is left of the one limit, up to its size (Vulkan wants a budget above 0). */
+       const uint64_t limit = vkr_physical_device_guest_memory_limit(ctx, physical_dev);
+-      uint64_t used[VKR_GUEST_HEAP_COUNT], total = 0;
+-      for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++)
+-         total += used[i] = atomic_load(&ctx->heap_bytes[i]);
++      uint64_t used[VKR_GUEST_HEAP_COUNT], (*driver)(uint32_t ctx_id) = NULL;
+ #ifdef PS5WL_PS5
+       /* A PC's driver counts its own buffers too: descriptor pools, uploads, shaders, command streams. */
+       static once_flag once = ONCE_FLAG_INIT;
+       call_once(&once, vkr_driver_context_bytes_resolve);
+-      if (vkr_driver_context_bytes) {
+-         const uint64_t driver = vkr_driver_context_bytes(ctx->ctx_id);
+-         used[VKR_GUEST_HEAP_LOCAL] += driver;
+-         total += driver;
+-      }
++      driver = vkr_driver_context_bytes;
+ #endif
++      vkr_context_program_usage(ctx, driver, used);
++      const uint64_t total = used[VKR_GUEST_HEAP_LOCAL] + used[VKR_GUEST_HEAP_SYSTEM];
+       memset(budget->heapBudget, 0, sizeof(budget->heapBudget));
+       memset(budget->heapUsage, 0, sizeof(budget->heapUsage));
+       for (uint32_t i = 0; i < VKR_GUEST_HEAP_COUNT; i++) {

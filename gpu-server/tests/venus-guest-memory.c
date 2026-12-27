@@ -100,6 +100,44 @@ static int test_room(void *opaque, uint64_t bytes)
     return 1;
 }
 
+/* A Direct3D 12 game asks for its memory budget through DXGI, whose Vulkan context is not the one the game's memory comes from: what either allocates is
+ * used in both, until it is freed, and another program's memory is not. */
+static void one_budget(struct vkr_context *d3d12, struct wire *w, const struct wire_ids *ids)
+{
+    struct vkr_context *dxgi = vkr_context_create(310, retire, 4, "dxgi"), *other = vkr_context_create(311, retire, 5, "other");
+    assert(dxgi && other);
+    vkr_context_set_program(d3d12, 1000);
+    vkr_context_set_program(dxgi, 1000);
+    vkr_context_set_program(other, 1001);
+    wire_setup(w, ids);
+    assert(submit(dxgi, w));
+    wire_setup(w, ids);
+    assert(submit(other, w));
+
+    struct wire_heap heaps[16];
+    query_heaps(dxgi, w, ids, heaps);
+    const uint64_t before = heaps[0].usage, room = heaps[0].budget - heaps[0].usage;
+    wire_allocate(w, ids, 0x9100, 600 * MIB, WIRE_TYPE_LOCAL);
+    assert(submit(d3d12, w) && vkr_context_get_object(d3d12, 0x9100));
+    query_heaps(dxgi, w, ids, heaps);
+    printf("venus-guest-memory: the game's DXGI is told that %llu MiB of %llu are used\n",
+           (unsigned long long)(heaps[0].usage / MIB), (unsigned long long)(heaps[0].budget / MIB));
+    fflush(stdout);
+    assert(heaps[0].usage == before + 600 * MIB && heaps[0].budget - heaps[0].usage == room - 600 * MIB);
+    query_heaps(other, w, ids, heaps);
+    assert(heaps[0].usage == 0 && heaps[1].usage == 0);
+    wire_allocate(w, ids, 0x9101, 32 * MIB, WIRE_TYPE_LOCAL);
+    assert(submit(dxgi, w));
+    query_heaps(d3d12, w, ids, heaps);
+    assert(heaps[0].usage == before + 632 * MIB);
+    vkr_context_destroy(dxgi);
+    query_heaps(d3d12, w, ids, heaps);
+    assert(heaps[0].usage == before + 600 * MIB);
+    wire_free_memory(w, ids, 0x9100);
+    assert(submit(d3d12, w));
+    vkr_context_destroy(other);
+}
+
 /* RADV's answer to which one extent lies behind a VkDeviceMemory; vkr finds it by name. */
 static bool one_extent;
 __attribute__((visibility("default"))) int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size)
@@ -248,6 +286,7 @@ int main(void)
     assert(submit(ctx, &w));
     query_heaps(ctx, &w, &ids, heaps);
     assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10 && heaps[1].budget == heaps[1].size);
+    one_budget(ctx, &w, &ids);
     /* a program that starts beside this one, with little left, is told less; this one's heaps and budget stay what it was told */
     gpud_guest_set_limits(256 * MIB, UINT64_C(512) << 20);
     struct vkr_context *late = vkr_context_create(301, retire, 4, "late");

@@ -871,13 +871,18 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.
   One device-local type is not host visible, as on a PC (patch 0235): without it vkd3d-proton reports CacheCoherentUMA, and a game that then wants
   CPU-visible depth buffers (Shadow of the Tomb Raider) gets none.  No resource lists it in its memoryTypeBits, so nobody's memory changes.
-  The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC.
+  The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC, over all contexts of
+  the guest process (patch 0237, `CONTEXT_INIT` below): a Direct3D 12 game asks through DXGI, whose context has no memory of its own, and frees memory only
+  when it hears that its budget is used up.
   Some games take a device with a system heap before one without, and then the one with more device-local memory, and lavapipe's one heap is
   all of the guest's RAM: with one heap here they draw on the CPU.  Guest memory type indices differ from the host's; vkr translates them.
 - **Descriptor heaps (patch 0234).**  With `VK_EXT_descriptor_heap` a game's descriptors lie in its own memory and copying one is a memcpy; without, each copy is a
   message (Borderlands 4: about 50,000 a frame, 99.6 % of its descriptor messages are copies).  Making a descriptor still asks the driver, and Mesa's Venus waits for each answer.  vkd3d-proton
   3.2 uses heaps wherever they are offered; DXVK does not on Venus.  RADV takes only its 32-bit memory types for a heap, so the guest is offered those too, and the
-  PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  The protocol update (0233) also knows mesh
+  PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  A game that makes thousands of
+  descriptors a frame waits for thousands of answers a frame; on kvmhost (vkd3d-proton, lavapipe) making one takes the game 1.2 to 2.4 us with heaps and
+  0.15 to 0.3 us with sets, and copying one 0.15 and 0.37 us.  Shadow of the Tomb Raider makes about 7,000 a frame, so its Direct3D 12 device is not offered heaps
+  (patch 0238, `vkr_program_wants_descriptor_sets`); such a game is found by `replies=` in the ring's log lines.  The protocol update (0233) also knows mesh
   shaders and a few more extensions; they stay off in `vkr_common.c`.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
   `tests/vkd3d-depth-buffer.c` (by hand: it needs vkd3d-proton built for Linux),
@@ -1173,6 +1178,11 @@ The server only gives a ticket for what it can keep: the address space and the p
 (`gpud_guest_promise`), and `ps5wl_gpu_map_room` tells everyone else that they are taken. A connection holds at most 64 tickets and 256 MiB; both are
 filled up again whenever a blob was made. When there is no room left it gets none, and the guest sends the next blob without one, waits, and passes the refusal
 on. A blob with a ticket that fails all the same (the server is out of heap) is answered with its errno; the core then ends the context.
+
+### The program a Vulkan context is for
+
+`GET_PARAM(0x10AB)` = `[1, 1]`: a Venus `CONTEXT_INIT` may be `[4, program lo, hi]`, the guest process (its tgid) the context is for; 0 or the one-word form
+is a context of its own. Contexts of one program share the usage in the memory budget, not the limit: each keeps what it was told when it started.
 
 ## R4s4Q2 native GPU allocation admission
 

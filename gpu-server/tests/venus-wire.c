@@ -36,8 +36,13 @@ static void end(struct wire *w, struct vn_cs_encoder *enc)
 
 void wire_setup(struct wire *w, const struct wire_ids *ids)
 {
+    wire_setup_as(w, ids, "venus-context-lifecycle", NULL);
+}
+
+void wire_setup_as(struct wire *w, const struct wire_ids *ids, const char *name, const char *engine)
+{
     struct vn_cs_encoder enc = begin(w);
-    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "venus-context-lifecycle", .apiVersion = VK_API_VERSION_1_1 };
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = name, .pEngineName = engine, .apiVersion = VK_API_VERSION_1_1 };
     const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     VkInstance instance = (VkInstance)H(ids->instance);
     vn_encode_vkCreateInstance(&enc, 0, &ici, NULL, &instance);

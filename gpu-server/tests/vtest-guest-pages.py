@@ -23,6 +23,7 @@ IMPORT, RETIRE, RETIRE_LIST = 0x100, 0x110, 0x129
 PARAM_GUEST_GPU = 0x10A7
 SET_LIMITS, SIZE_3D, CREATE_STORAGE, BLOB_PAGES, POOL_GIVE, POOL_TAKE, POOL_SUBSCRIBE, PAGES_RELEASE = 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127
 PARAM_BLOB_TICKETS, BLOB_TICKET = 0x10AA, 0x12A
+PARAM_PROGRAM = 0x10AB
 BLOB_HOST3D = 2
 ENOENT, EBUSY, EINVAL = 2, 16, 22
 MIB = 1 << 20
@@ -37,7 +38,7 @@ def check(name, ok, detail=''):
 
 
 class Conn:
-    def __init__(self, path, name, capset=None):
+    def __init__(self, path, name, capset=None, program=()):
         self.s = socket.socket(socket.AF_UNIX)
         self.s.settimeout(10)
         self.s.connect(str(path))
@@ -46,7 +47,7 @@ class Conn:
         self.send(PROTOCOL_VERSION, [4])
         assert self.recv(PROTOCOL_VERSION, 1) == (4,)
         if capset is not None:
-            self.send(CONTEXT_INIT, [capset])
+            self.send(CONTEXT_INIT, [capset, *program])
 
     def send(self, cmd, words=()):
         self.s.sendall(struct.pack('=II', len(words), cmd) + struct.pack('=%dI' % len(words), *words))
@@ -156,7 +157,9 @@ def main():
         anchor.send(PAGES_RELEASE)
         check('release_busy_with_contexts', anchor.recv(PAGES_RELEASE, 3)[0] == EBUSY)
 
-        b = Conn(tmp / 'vtest', 'venus-b', capset=4)
+        anchor.send(GET_PARAM, [PARAM_PROGRAM])
+        check('programs_offered', anchor.recv(GET_PARAM, 2) == (1, 1))
+        b = Conn(tmp / 'vtest', 'venus-b', capset=4, program=(4711, 0))
         b.send(IMPORT, [res, size, 0, 1])
         check('import_by_id', b.recv(IMPORT, 1) == (0,))
         b.send(IMPORT, [0xffffffff, size, 0, 1])

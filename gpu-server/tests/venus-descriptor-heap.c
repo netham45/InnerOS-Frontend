@@ -246,6 +246,22 @@ static bool program(uint32_t ctx_id, bool twice)
     return true;
 }
 
+/* Shadow of the Tomb Raider makes about 7,000 descriptors a frame and would wait for each with heaps: its Direct3D 12 device comes without them. */
+static int offers_heaps(uint32_t ctx_id, const char *name, const char *engine)
+{
+    ctx = vkr_context_create(ctx_id, retire, 5, "heaps");
+    assert(ctx);
+    wire_ids_init(&ids);
+    wire_setup_as(&w, &ids, name, engine);
+    assert(submit() && vkr_context_get_object(ctx, ids.device));
+    reply = pages(REPLY_RES, 8 * MIB, DATA_BYTES);
+    ASK(heap_wire_extensions_query);
+    const int offered = heap_wire_extension(reply, DATA_BYTES, "VK_EXT_descriptor_heap");
+    vkr_context_destroy(ctx);
+    munmap(reply, DATA_BYTES);
+    return offered;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -261,6 +277,9 @@ int main(void)
     }
     assert(gpud_guest_mapped_bytes() == 0);
     assert(program(301, true));
+    assert(gpud_guest_mapped_bytes() == 0);
+    assert(offers_heaps(302, "SOTTR.exe", "vkd3d") == 0 && offers_heaps(303, "Borderlands4.exe", "vkd3d") == 1 && offers_heaps(304, "vkcube", NULL) == 1);
+    puts("venus-descriptor-heap: a game that makes thousands of descriptors a frame gets descriptor sets");
     assert(gpud_guest_mapped_bytes() == 0);
     wire_free(&w);
     return 0;

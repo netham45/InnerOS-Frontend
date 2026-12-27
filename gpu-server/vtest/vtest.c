@@ -2133,6 +2133,8 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
  * id, n, first, units]: n new tickets, first .. first + n - 1, and units * 64 KiB more of blobs that tickets may pay for.  A ticket is the resource id
  * of one blob to come on this connection.  Room for it is promised (gpud_guest_promise), so the guest's program goes on without the answer. */
 #define VCMD_PARAM_BLOB_TICKETS 0x10aau
+/* [1, 1]: a Venus CONTEXT_INIT may be [4, program lo, hi], the guest process the context is for: the contexts of one program share a memory budget. */
+#define VCMD_PARAM_PROGRAM 0x10abu
 #define VCMD_RESOURCE_CREATE_BLOB_TICKET 0x12au
 #define BLOB_TICKET_UNIT (UINT64_C(64) << 10)
 #define BLOB_TICKET_BYTES GPUD_GUEST_PROMISE_MAX
@@ -7890,7 +7892,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return reply(c, cmd, p, 1);
     case VCMD_GET_PARAM:
         if (n != 1 || !c->version) return false;
-        r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
+        r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT || p[0] == VCMD_PARAM_PROGRAM;
         r[0] |= (p[0] == VCMD_PARAM_GUEST_GPU || p[0] == VCMD_PARAM_BLOB_TICKETS) && gpud_guest_backend_ready();
 #ifdef PS5WL_GPUD
         r[0] |= p[0] == VCMD_PARAM_SUBMIT_STATUS;
@@ -7983,7 +7985,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return ok;
     }
     case VCMD_CONTEXT_INIT:
-        if (n != 1 || !c->version) return false;
+        if ((n != 1 && (n != 3 || p[0] != 4)) || !c->version) return false;
         /* as upstream vtest_context_init: initialising again with the context's own capset is a no-op, another capset is an error */
         if (c->ctx) return p[0] == 4;
 #ifdef PS5WL_GPUD
@@ -8056,6 +8058,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
         if (p[0] != 4 || !venus_offered()) return false;
         c->ctx = gpud_core_context_create(c->name, retire, venus_context_lost, c);
+        if (c->ctx && n == 3) vkr_renderer_set_program(c->ctx, p[1] | (uint64_t)p[2] << 32);
         {
             GPUD_PF_START(at);
             GPUD_PF_MARK(GPUD_VTEST_CONTEXT, at, gpud_pf_request(), gpud_pf_vctx(c), p[0]);
