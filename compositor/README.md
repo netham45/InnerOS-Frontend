@@ -416,7 +416,7 @@ settings (unlisted keys are left to the BOOT recipe):
 
 | Key | Desktop default | Meaning |
 | --- | --- | --- |
-| `sock.dir` | `/system_tmp` | Socket directory for `wayland-0`, `ps5wl-gpu-0`, `ps5wl-gpu-lkl` and `pulse/native` |
+| `sock.dir` | `/system_tmp` | Socket directory for `wayland-0`, `ps5wl-gpu-0`, `ps5wl-gpu-lkl`, `pulse/native` and `guest-run` (the manager runs programs in Linux through it, `src/guest_run.h`) |
 | `result.path` | unset | Absolute path to an atomically replaced JSON file containing `last_session` |
 
 There is no memory split to configure: system RAM and GPU memory are the same

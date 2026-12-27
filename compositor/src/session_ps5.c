@@ -17,6 +17,7 @@
 
 #include "runtime.h"
 #include "session_ops.h"
+#include "guest_run.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
 
@@ -3063,6 +3064,33 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 			(unsigned long long)core->fast_ident_acct);
 }
 
+/* What the manager asks for (guest_run.h): its helper starts the programs that are pinned to the dashboard. */
+static int guest_run_spawn(const char *argv, size_t len, unsigned argc) {
+	struct lkl_ctl_spawn_args s = {
+		.size = sizeof(s), .path = argv, .argv_buf = argv, .argv_len = (uint32_t)len, .argc = argc,
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
+	return rc < 0 ? rc : s.out_linux_errno ? -s.out_linux_errno : s.out_pid;
+}
+static int guest_run_wait(int pid, int *status) {
+	struct lkl_ctl_wait_args w = { .size = sizeof(w), .pid = pid, .options = 1 /* Linux WNOHANG */ };
+	int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+	if (rc < 0)
+		return rc;
+	if (w.out_linux_errno)
+		return -w.out_linux_errno;
+	*status = w.out_status;
+	return w.out_pid == pid;
+}
+static void guest_run_start(void) {
+	static const struct ps5wl_guest_run_ops ops = { .spawn = guest_run_spawn, .wait = guest_run_wait };
+	if (!*ps5wl_runtime.socket_dir)
+		return;
+	int rc = ps5wl_guest_run_start(ps5wl_runtime.socket_dir, &ops);
+	if (rc)
+		wlr_log(WLR_ERROR, "session: the manager cannot start programs in Linux rc=%d", rc);
+}
+
 static int ps5_boot(void *ctx) {
 	(void)ctx;
 	/* A new core BOOT gets a fresh capture. Never reuse the static snapshot
@@ -3183,6 +3211,7 @@ static int ps5_boot(void *ctx) {
 				fastpath_snapshot_log(&core);
 				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns on this CLOCK_MONOTONIC (core clock origin=%llu ns)",
 						(unsigned long long)ps5_guest_clock_origin(), (unsigned long long)core.guest_clock_origin_ns);
+				guest_run_start();
 				return 0;
 			}
 		}
@@ -3678,6 +3707,7 @@ static int ps5_halt_once(unsigned timeout_ms) {
 
 static int ps5_halt(void *ctx, unsigned timeout_ms) {
 	(void)ctx;
+	ps5wl_guest_run_cancel();
 	wlr_log(WLR_INFO, "session: awaiting watchdog BOOT HALT before orderly HALT");
 	ps5_safety_wait_boot_halt(); /* never exit or release donation during a BOOT worker/watchdog HALT */
 	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; capturing pre-HALT diagnostics");
@@ -3733,6 +3763,7 @@ static int ps5_detach(void *ctx) {
 	(void)ctx;
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
+	ps5wl_guest_run_stop();
 	if (guest_diag.running) {
 		/* This point follows a successful HALT. Diagnostic work may still
 		 * finish on its worker, but it must return before DETACH restores
