@@ -104,8 +104,18 @@ bool venus_streams_cancelled(const struct venus_streams *q)
            (q->running && !atomic_load_explicit(q->running, memory_order_acquire));
 }
 
+/* The caller holds the lock. Never backwards. */
+static void show_locked(struct venus_streams *q, uint32_t head)
+{
+    if (head != q->published && seq_ge(head, q->published)) {
+        q->published = head;
+        q->stats.publishes++;
+        if (q->publish) q->publish(q->ring, head);
+    }
+}
+
 /* Never beyond what the producer declared, never beyond the oldest unfinished
- * job's start, never backwards. The caller holds the lock. */
+ * job's start. The caller holds the lock. */
 static void publish_locked(struct venus_streams *q)
 {
     uint32_t limit = atomic_load(&q->ring_head);
@@ -114,11 +124,7 @@ static void publish_locked(struct venus_streams *q)
         const uint32_t start = slot(q, q->head_seq)->start;
         if (!seq_ge(start, limit)) limit = start;
     }
-    if (limit != q->published && seq_ge(limit, q->published)) {
-        q->published = limit;
-        q->stats.publishes++;
-        if (q->publish) q->publish(q->ring, limit);
-    }
+    show_locked(q, limit);
 }
 
 /* Lowest-numbered job whose owner is idle and which has no earlier job of the
@@ -416,6 +422,14 @@ void venus_streams_publish(struct venus_streams *q, uint32_t head)
     JITTER();
     pthread_mutex_lock(&q->lock);
     publish_locked(q);
+    pthread_mutex_unlock(&q->lock);
+}
+
+void venus_streams_answer(struct venus_streams *q, uint32_t head)
+{
+    pthread_mutex_lock(&q->lock);
+    atomic_store(&q->ring_head, head);
+    show_locked(q, head);
     pthread_mutex_unlock(&q->lock);
 }
 

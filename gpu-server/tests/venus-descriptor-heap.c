@@ -2,6 +2,9 @@
  * its own, which is guest pages (a file stands for guest RAM, as in venus-guest-memory.c).  Each draw of a frame reads 8 inputs through its descriptors.  The
  * same frame through descriptor sets, each descriptor copied by a message as vkd3d-proton does without heaps, must give the same results; the messages of both are printed.
  *
+ * The guest makes descriptors on its main ring, where vkr answers them in one step (vkr_descriptor_heap_answer): the answers must be the ones the generated
+ * dispatcher gives, and one without room must end the ring.
+ *
  * Then once more as on the PS5: the driver's memory types come twice, the second time for 32-bit addresses, and a heap takes only those (RADV).  The guest must be
  * offered one, and its pages imported as the first of the two while ps5wl_radv_import_window32 is on (Mesa 0223, whose own test is radv-heap-window.c).  Where the
  * driver cannot do that the extension must be missing.  Exits 77 when the loader or the ICD cannot be used. */
@@ -13,12 +16,14 @@
 #include "vkr_device.h"
 #include "vkr_instance.h"
 #include "vkr_physical_device.h"
+#include "vkr_ring.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MIB (UINT64_C(1) << 20)
@@ -28,7 +33,8 @@
 #define HEAP_BYTES (UINT64_C(1) << 20)
 #define DATA_BYTES (UINT64_C(64) << 10)
 enum { HEAP_BUFFER = 0x100, HEAP_MEMORY, DATA_BUFFER, DATA_MEMORY, HEAP_PIPELINE, TABLE_SETS = 0x1000, DRAW_SETS = 0x2000 };
-enum { REPLY_RES = 0x80000001, HEAP_RES, DATA_RES };
+enum { REPLY_RES = 0x80000001, HEAP_RES, DATA_RES, RING_RES };
+enum { RING_HEAD = 0, RING_TAIL = 64, RING_STATUS = 128, RING_EXTRA = 192, RING_BUFFER = 4096, RING_BYTES = 16384, RING_PAGES = 65536 };
 
 static int guest_fd;
 
@@ -155,6 +161,59 @@ static void check_results(void)
     memset(data, 0, HEAP_WIRE_RESULTS);
 }
 
+/* The commands in `w` as the guest puts them on its ring at `at`, up to the end of the ring's buffer; true once the head is behind them, false when the ring ended. */
+static bool ring_put(uint8_t *mem, uint32_t *at)
+{
+    assert(*at + w.n <= RING_BYTES);
+    memcpy(mem + RING_BUFFER + *at, w.p, w.n);
+    *at += (uint32_t)w.n;
+    wire_reset(&w);
+    __atomic_store_n((uint32_t *)(mem + RING_TAIL), *at, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 100000; i++) {
+        if (__atomic_load_n((uint32_t *)(mem + RING_HEAD), __ATOMIC_ACQUIRE) == *at) return true;
+        if (__atomic_load_n((uint32_t *)(mem + RING_STATUS), __ATOMIC_ACQUIRE) & VK_RING_STATUS_FATAL_BIT_MESA) return false;
+        nanosleep(&(struct timespec){ .tv_nsec = 100000 }, NULL);
+    }
+    assert(!"the ring did not answer");
+    return false;
+}
+
+static void answers_on_the_ring(uint64_t address)
+{
+    enum { ANSWER = 512, BYTES = 256, ROUNDS = 12 };
+    static uint8_t want[ANSWER];
+    uint8_t *const mem = pages(RING_RES, 40 * MIB, RING_PAGES), *const answer = reply + 1024;
+    const struct vkr_ring_layout layout = {
+        .resource = vkr_context_get_resource(ctx, RING_RES), .head = { RING_HEAD, RING_HEAD + 4 }, .tail = { RING_TAIL, RING_TAIL + 4 },
+        .status = { RING_STATUS, RING_STATUS + 4 }, .buffer = { RING_BUFFER, RING_BUFFER + RING_BYTES }, .extra = { RING_EXTRA, RING_EXTRA + 64 },
+    };
+    struct vkr_ring *const ring = vkr_ring_create(&layout, ctx, UINT64_C(1) << 40);
+    assert(ring);
+    ring->id = 7;
+    list_add(&ring->head, &ctx->rings);
+    vkr_ring_start(ring);
+    uint32_t at = 0;
+    for (unsigned i = 0; i < ROUNDS * HEAP_WIRE_KINDS; i++) {
+        const unsigned kind = i % HEAP_WIRE_KINDS;
+        const uint64_t place = address + i / HEAP_WIRE_KINDS * 256;
+        memset(answer, 0x5a, ANSWER);
+        heap_wire_kind_query(&w, &ids, REPLY_RES, 1024, ANSWER, kind, place, BYTES);
+        assert(submit());
+        memcpy(want, answer, ANSWER);
+        memset(answer, 0x5a, ANSWER);
+        heap_wire_kind_query(&w, &ids, REPLY_RES, 1024, ANSWER, kind, place, BYTES);
+        assert(ring_put(mem, &at) && !memcmp(want, answer, ANSWER));
+    }
+    memset(answer, 0x5a, ANSWER);
+    heap_wire_kind_query(&w, &ids, REPLY_RES, 1024, ANSWER, HEAP_WIRE_UNIFORM, address, 1);
+    assert(!ring_put(mem, &at) && vkr_context_get_fatal(ctx));
+    for (unsigned i = 0; i < ANSWER; i++) assert(answer[i] == 0x5a);
+    assert(vkr_ring_stop(ring));
+    vkr_ring_destroy(ring);
+    munmap(mem, RING_PAGES);
+    printf("venus-descriptor-heap: %u descriptors made on the ring, as the dispatcher makes them\n", ROUNDS * HEAP_WIRE_KINDS);
+}
+
 /* false: libvulkan or an ICD could not be used */
 static bool program(uint32_t ctx_id, bool twice)
 {
@@ -237,29 +296,17 @@ static bool program(uint32_t ctx_id, bool twice)
            twice ? "32-bit types" : "plain", DRAWS, HEAP_WIRE_INPUTS, copies, copy_bytes);
 
     /* a reply without room for the driver's descriptor: the context ends, nothing is written past it */
-    heap_wire_descriptor_query(&w, &ids, REPLY_RES, DATA_BYTES, data_address, 4, size - 1);
-    assert(!submit());
+    if (twice) {
+        answers_on_the_ring(data_address);
+    } else {
+        heap_wire_descriptor_query(&w, &ids, REPLY_RES, DATA_BYTES, data_address, 4, size - 1);
+        assert(!submit());
+    }
     vkr_context_destroy(ctx);
     munmap(reply, DATA_BYTES);
     munmap(heap, HEAP_BYTES);
     munmap(data, DATA_BYTES);
     return true;
-}
-
-/* Shadow of the Tomb Raider makes about 7,000 descriptors a frame and would wait for each with heaps: its Direct3D 12 device comes without them. */
-static int offers_heaps(uint32_t ctx_id, const char *name, const char *engine)
-{
-    ctx = vkr_context_create(ctx_id, retire, 5, "heaps");
-    assert(ctx);
-    wire_ids_init(&ids);
-    wire_setup_as(&w, &ids, name, engine);
-    assert(submit() && vkr_context_get_object(ctx, ids.device));
-    reply = pages(REPLY_RES, 8 * MIB, DATA_BYTES);
-    ASK(heap_wire_extensions_query);
-    const int offered = heap_wire_extension(reply, DATA_BYTES, "VK_EXT_descriptor_heap");
-    vkr_context_destroy(ctx);
-    munmap(reply, DATA_BYTES);
-    return offered;
 }
 
 int main(void)
@@ -277,9 +324,6 @@ int main(void)
     }
     assert(gpud_guest_mapped_bytes() == 0);
     assert(program(301, true));
-    assert(gpud_guest_mapped_bytes() == 0);
-    assert(offers_heaps(302, "SOTTR.exe", "vkd3d") == 0 && offers_heaps(303, "Borderlands4.exe", "vkd3d") == 1 && offers_heaps(304, "vkcube", NULL) == 1);
-    puts("venus-descriptor-heap: a game that makes thousands of descriptors a frame gets descriptor sets");
     assert(gpud_guest_mapped_bytes() == 0);
     wire_free(&w);
     return 0;

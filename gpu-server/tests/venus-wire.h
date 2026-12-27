@@ -21,9 +21,8 @@ void wire_ids_init(struct wire_ids *ids);
 void wire_reset(struct wire *w);
 void wire_free(struct wire *w);
 
-/* vkCreateInstance, vkEnumeratePhysicalDevices, vkCreateDevice (one queue), vkGetDeviceQueue2; as the program `name` on the engine `engine` */
+/* vkCreateInstance, vkEnumeratePhysicalDevices, vkCreateDevice (one queue), vkGetDeviceQueue2 */
 void wire_setup(struct wire *w, const struct wire_ids *ids);
-void wire_setup_as(struct wire *w, const struct wire_ids *ids, const char *name, const char *engine);
 /* a command pool and two command buffers, a buffer with memory bound, a descriptor set layout, pool and set (updated), a compute shader module, a pipeline layout and
  * pipeline, a fence */
 void wire_objects(struct wire *w, const struct wire_ids *ids);

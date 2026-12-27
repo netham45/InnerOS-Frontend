@@ -27,9 +27,8 @@
  *    between owners waits for every older job to finish
  *    (venus_streams_ordered), so such commands keep their submit order.
  *
- * The ring head the guest reads never passes the oldest unfinished job's
- * start, so the guest cannot reuse ring or stream storage, nor believe a
- * command done, before its effects are complete. Heads are published from the
+ * The ring head the guest reads stops at the oldest unfinished job's start,
+ * except for an answer (venus_streams_answer). Heads are published from the
  * producer and from the worker that retires the oldest job, always in order.
  */
 struct venus_streams;
@@ -79,6 +78,10 @@ bool venus_streams_touch(struct venus_streams *q, const void *owner);
 bool venus_streams_join_all(struct venus_streams *q);
 /* Producer: every command before `head` has finished or is queued. */
 void venus_streams_publish(struct venus_streams *q, uint32_t head);
+/* Producer: as venus_streams_publish, and the last command before `head` wrote a reply, for which a thread of the guest waits. The head passes the
+ * unfinished jobs: what the guest may reuse after that, the storage of their streams, was copied when they were queued, and a command that depends on a
+ * job waits for it here (touch, join) whatever the head says. */
+void venus_streams_answer(struct venus_streams *q, uint32_t head);
 /* Worker: waits until every job older than `seq` has finished. False when
  * stopped, in which case the caller abandons its job. */
 bool venus_streams_ordered(struct venus_streams *q, uint64_t seq);

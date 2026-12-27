@@ -879,10 +879,11 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
 - **Descriptor heaps (patch 0234).**  With `VK_EXT_descriptor_heap` a game's descriptors lie in its own memory and copying one is a memcpy; without, each copy is a
   message (Borderlands 4: about 50,000 a frame, 99.6 % of its descriptor messages are copies).  Making a descriptor still asks the driver, and Mesa's Venus waits for each answer.  vkd3d-proton
   3.2 uses heaps wherever they are offered; DXVK does not on Venus.  RADV takes only its 32-bit memory types for a heap, so the guest is offered those too, and the
-  PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  A game that makes thousands of
-  descriptors a frame waits for thousands of answers a frame; on kvmhost (vkd3d-proton, lavapipe) making one takes the game 1.2 to 2.4 us with heaps and
-  0.15 to 0.3 us with sets, and copying one 0.15 and 0.37 us.  Shadow of the Tomb Raider makes about 7,000 a frame, so its Direct3D 12 device is not offered heaps
-  (patch 0238, `vkr_program_wants_descriptor_sets`); such a game is found by `replies=` in the ring's log lines.  The protocol update (0233) also knows mesh
+  PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  The wait for an answer cannot go: the
+  guest's stock Mesa asks for one descriptor at a time and the game reads its bytes as soon as the call returns (Shadow of the Tomb Raider: about 7,000 a frame,
+  `replies=` in the ring's log lines).  So the ring answers in one step (patch 0240, `vkr_descriptor_heap_answer`): the reply's place and the descriptor are one
+  command, the head is shown once, and it does not wait for command streams that other threads recorded and a worker still replays
+  (`venus_streams_answer`).  An answer still waits for what lies before it in the ring, a queue submit above all.  The protocol update (0233) also knows mesh
   shaders and a few more extensions; they stay off in `vkr_common.c`.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
   `tests/vkd3d-depth-buffer.c` (by hand: it needs vkd3d-proton built for Linux),

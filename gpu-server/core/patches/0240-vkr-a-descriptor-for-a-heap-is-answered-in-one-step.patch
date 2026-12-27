@@ -1,0 +1,257 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0240] vkr: a descriptor for a heap is answered in one step
+
+With descriptor heaps (0234) a program waits for the renderer whenever it makes a descriptor: Mesa's Venus sends one at a time and hands the bytes of the answer to
+the program at once.  Shadow of the Tomb Raider makes about 7,000 a frame.  The wait is the guest's, its length is ours:
+
+- The ring takes the two commands of a descriptor, the place of the answer and the descriptor, as one, without the generated dispatcher: one look at the reply's
+  buffer instead of a table lookup and four turns of its lock, and a buffer's address and size read where they lie.
+- The head is shown once, behind the answer, and no longer between the two commands: the guest polls that line, so each time costs it and the ring a transfer.
+- A head behind an answer does not wait for the command streams a worker still replays (venus_streams_answer).  That was up to the length of a recording whenever
+  another thread of the game had just ended one.  A stream is copied before it is queued, and what depends on it waits for it on the ring.
+
+Test: tests/venus-descriptor-heap.c, tests/venus-streams.c.
+---
+patching file src/venus/vkr_instance.c
+patching file src/venus/vkr_instance.h
+patching file src/venus/vkr_physical_device.h
+patching file src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_descriptor_heap.c
++++ b/src/venus/vkr_descriptor_heap.c
+@@ -8,6 +8,7 @@
+ #include "venus-protocol/vn_protocol_renderer_descriptor_heap.h"
+ 
+ #include "vkr_context.h"
++#include "vkr_descriptor_update.h"
+ #include "vkr_device.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -103,6 +104,104 @@ vkr_dispatch_vkUnregisterCustomBorderColorEXT(
+    vk->UnregisterCustomBorderColorEXT(args->device, args->index);
+ }
+ 
++enum {
++   /* vkSetReplyCommandStreamMESA: type, flags, pointer, resource, offset, size */
++   ANSWER_STREAM = 4 + 4 + 8 + 4 + 8 + 8,
++   /* the command that writes a descriptor: type, flags, device, pointer */
++   ANSWER_COMMAND = 4 + 4 + 8 + 8,
++   /* of a buffer: structure type, chain, descriptor type, and again as the union's tag, pointer, address, size */
++   ANSWER_RANGE = 4 + 8 + 4 + 4 + 8 + 8 + 8,
++   /* the size of the answer, twice */
++   ANSWER_TAIL = 8 + 8,
++   /* the answer: type, result, size, and then the descriptor */
++   ANSWER_REPLY = 4 + 4 + 8,
++};
++
++bool
++vkr_descriptor_heap_answer(struct vkr_context *ctx, struct vkr_cs_decoder *dec, struct vkr_cs_encoder *enc)
++{
++   const uint8_t *const stream = dec->cur, *const p = stream + ANSWER_STREAM, *info = p + ANSWER_COMMAND;
++   if (dec->end - stream < ANSWER_STREAM + ANSWER_COMMAND + ANSWER_TAIL ||
++       vkr_load_u32(stream) != VK_COMMAND_TYPE_vkSetReplyCommandStreamMESA_EXT || vkr_load_u32(stream + 4) || vkr_load_u64(stream + 8) != 1)
++      return false;
++   const uint32_t type = vkr_load_u32(p);
++   struct vkr_object_ref device;
++   if ((type != VK_COMMAND_TYPE_vkWriteResourceDescriptorMESA_EXT && type != VK_COMMAND_TYPE_vkWriteSamplerDescriptorMESA_EXT) ||
++       vkr_load_u32(p + 4) != VK_COMMAND_GENERATE_REPLY_BIT_EXT || vkr_load_u64(p + 16) != 1 ||
++       !vkr_object_table_find(dec->object_table, vkr_load_u64(p + 8), &device) || device.type != VK_OBJECT_TYPE_DEVICE)
++      return false;
++
++   /* The guest takes the answers' places from one shared buffer after another: this one is known already, and is in use until the answer is written. */
++   const uint64_t offset = vkr_load_u64(stream + 20), size = vkr_load_u64(stream + 28);
++   mtx_lock(&enc->mutex);
++   const struct vkr_resource *const res = enc->stream.resource;
++   if (!res || res->res_id != vkr_load_u32(stream + 16) || size > res->size || offset > res->size - size) {
++      mtx_unlock(&enc->mutex);
++      return false;
++   }
++   enc->stream.offset = offset;
++   enc->stream.size = size;
++   enc->stream.busy = true;
++   mtx_unlock(&enc->mutex);
++   uint8_t *const reply = res->u.data + offset;
++   enc->cur = reply;
++
++   const struct vkr_device *const dev = (const struct vkr_device *)device.obj;
++   VkDescriptorType kind = VK_DESCRIPTOR_TYPE_SAMPLER;
++   VkResourceDescriptorInfoEXT resource;
++   VkDeviceAddressRangeEXT range;
++   VkSamplerCreateInfo sampler;
++   if (type == VK_COMMAND_TYPE_vkWriteSamplerDescriptorMESA_EXT) {
++      dec->cur = info;
++      vn_decode_VkSamplerCreateInfo_temp((struct vn_cs_decoder *)dec, &sampler);
++      if (!vkr_cs_decoder_get_fatal(dec))
++         vn_replace_VkSamplerCreateInfo_handle(&sampler);
++   } else {
++      if (dec->end - info >= ANSWER_RANGE + ANSWER_TAIL)
++         kind = (VkDescriptorType)vkr_load_u32(info + 12);
++      if ((kind == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || kind == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) &&
++          vkr_load_u32(info) == VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT && !vkr_load_u64(info + 4) && vkr_load_u32(info + 16) == (uint32_t)kind &&
++          vkr_load_u64(info + 20) == 1) {
++         range = (VkDeviceAddressRangeEXT){ .address = vkr_load_u64(info + 28), .size = vkr_load_u64(info + 36) };
++         resource = (VkResourceDescriptorInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT, .type = kind, .data.pAddressRange = &range,
++         };
++         dec->cur = info + ANSWER_RANGE;
++      } else {
++         dec->cur = info;
++         vn_decode_VkResourceDescriptorInfoEXT_temp((struct vn_cs_decoder *)dec, &resource);
++         kind = resource.type;
++         if (!vkr_cs_decoder_get_fatal(dec))
++            vn_replace_VkResourceDescriptorInfoEXT_handle(&resource);
++      }
++   }
++
++   size_t bytes = 0;
++   vn_decode_size_t((struct vn_cs_decoder *)dec, &bytes);
++   const uint64_t array = vn_decode_array_size_unchecked((struct vn_cs_decoder *)dec);
++   if (!vkr_cs_decoder_get_fatal(dec)) {
++      const size_t room = (size_t)(enc->end - reply);
++      if (array != bytes || room < ANSWER_REPLY || bytes > room - ANSWER_REPLY)
++         vkr_context_set_fatal(ctx);
++      else if (vkr_descriptor_room(ctx, dev, kind, reply, bytes)) {
++         const VkHostAddressRangeEXT descriptor = { .address = reply + ANSWER_REPLY, .size = bytes };
++         const VkDevice native = dev->base.handle.device;
++         const struct { uint32_t type; VkResult ret; uint64_t size; } head = {
++            type,
++            type == VK_COMMAND_TYPE_vkWriteSamplerDescriptorMESA_EXT ? dev->proc_table.WriteSamplerDescriptorsEXT(native, 1, &sampler, &descriptor)
++                                                                    : dev->proc_table.WriteResourceDescriptorsEXT(native, 1, &resource, &descriptor),
++            bytes,
++         };
++         static_assert(sizeof(head) == ANSWER_REPLY, "the answer's head has no gaps");
++         memcpy(reply, &head, sizeof(head));
++         enc->cur = reply + ANSWER_REPLY + MIN2(align64(bytes, 4), room - ANSWER_REPLY);
++      }
++   }
++   vkr_cs_decoder_reset_temp_pool(dec);
++   vkr_cs_encoder_release(enc);
++   return true;
++}
++
+ void
+ vkr_context_init_descriptor_heap_dispatch(struct vkr_context *ctx)
+ {
+--- a/src/venus/vkr_descriptor_heap.h
++++ b/src/venus/vkr_descriptor_heap.h
+@@ -11,4 +11,14 @@
+ void
+ vkr_context_init_descriptor_heap_dispatch(struct vkr_context *ctx);
+ 
++struct vkr_cs_decoder;
++struct vkr_cs_encoder;
++
++/* A game that makes a descriptor for a heap waits for the answer (Mesa's Venus asks for one at a time), so the main ring takes the two commands of it, the
++ * place of the answer and vkWriteResourceDescriptorMESA or vkWriteSamplerDescriptorMESA, as one, without the generated dispatcher's way.  False: the
++ * decoder is not at such a pair, or the answer goes to another buffer than the last; nothing was done, and the dispatcher takes them.  What is wrong with
++ * the command is fatal to the context, as there. */
++bool
++vkr_descriptor_heap_answer(struct vkr_context *ctx, struct vkr_cs_decoder *dec, struct vkr_cs_encoder *enc);
++
+ #endif /* VKR_DESCRIPTOR_HEAP_H */
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -9,6 +9,7 @@
+ #include <sys/resource.h>
+ #include <time.h>
+ 
++#include "vkr_descriptor_heap.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_lanes.h"
+ #include "gpud_guest.h"
+@@ -252,7 +253,8 @@ vkr_ring_relax(struct vkr_ring *ring, uint64_t last_submit, const struct vkr_rin
+ }
+ 
+ /* Commands that finish quickly and never wait on the GPU, the guest or another
+- * thread: the descriptor traffic that dominates a frame. */
++ * thread: the descriptor traffic that dominates a frame.  A descriptor for a heap comes with its answer's place before it, and the guest waits for it:
++ * showing the head between the two would only take the line the guest reads away from it once more. */
+ static inline bool
+ vkr_ring_cmd_is_bounded(uint32_t cmd_type)
+ {
+@@ -261,6 +263,9 @@ vkr_ring_cmd_is_bounded(uint32_t cmd_type)
+    case VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT:
+    case VK_COMMAND_TYPE_vkFreeDescriptorSets_EXT:
+    case VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT:
++   case VK_COMMAND_TYPE_vkSetReplyCommandStreamMESA_EXT:
++   case VK_COMMAND_TYPE_vkWriteSamplerDescriptorMESA_EXT:
++   case VK_COMMAND_TYPE_vkWriteResourceDescriptorMESA_EXT:
+       return true;
+    default:
+       return false;
+@@ -303,6 +308,19 @@ vkr_ring_publish(struct vkr_ring *ring,
+       vkr_context_publish_ring_head(ctx, ring, head);
+ }
+ 
++/* The command before `head` wrote a reply, and a thread of the guest waits for it: unfinished streams do not hold it. */
++static inline void
++vkr_ring_answer(struct vkr_ring *ring,
++                struct vkr_context *ctx,
++                struct vkr_streams *streams,
++                uint32_t head)
++{
++   if (streams)
++      vkr_streams_answer(streams, head);
++   else
++      vkr_context_publish_ring_head(ctx, ring, head);
++}
++
+ /* The decoder went fatal in the batch: what finished is shown, the rest is not run. */
+ static bool
+ vkr_ring_batch_fatal(struct vkr_ring *ring, struct vkr_context *ctx, struct vkr_streams *streams, bool batch_head, uint32_t published, uint32_t unpublished,
+@@ -379,6 +397,17 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+             return vkr_ring_batch_fatal(ring, head_ctx, streams, true, published, unpublished,
+                                         VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT, ring_head, size);
+       }
++      if (runs && vkr_descriptor_heap_answer(head_ctx, dec, &ring->encoder)) {
++         if (vkr_cs_decoder_get_fatal(dec))
++            return vkr_ring_batch_fatal(ring, head_ctx, streams, true, published, unpublished,
++                                        VK_COMMAND_TYPE_vkWriteResourceDescriptorMESA_EXT, ring_head, size);
++         published = unpublished = ring_head + (uint32_t)(dec->cur - buffer);
++         vkr_ring_answer(ring, head_ctx, streams, published);
++         m->replies++;
++         m->top += 2;
++         m->command_count += 2;
++         continue;
++      }
+       uint32_t cmd_type = UINT32_MAX;
+       if ((size_t)(dec->end - dec->cur) >= sizeof(uint32_t))
+          memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
+@@ -435,8 +464,10 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+       }
+       if (batch_head) {
+          unpublished = cur_ring_head;
+-         if (ring->encoder.cur != reply_before ||
+-             atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst) ||
++         if (ring->encoder.cur != reply_before) {
++            vkr_ring_answer(ring, head_ctx, streams, cur_ring_head);
++            published = cur_ring_head;
++         } else if (atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst) ||
+              cur_ring_head - published >= head_stride) {
+             vkr_ring_publish(ring, head_ctx, streams, cur_ring_head);
+             published = cur_ring_head;
+--- a/src/venus/vkr_streams.c
++++ b/src/venus/vkr_streams.c
+@@ -236,6 +236,12 @@ vkr_streams_publish_head(struct vkr_streams *s, uint32_t head)
+    venus_streams_publish(s->q, head);
+ }
+ 
++void
++vkr_streams_answer(struct vkr_streams *s, uint32_t head)
++{
++   venus_streams_answer(s->q, head);
++}
++
+ static bool
+ join(struct vkr_streams *s, unsigned reason)
+ {
+--- a/src/venus/vkr_streams.h
++++ b/src/venus/vkr_streams.h
+@@ -49,6 +49,8 @@ void vkr_streams_report(struct vkr_streams *s, bool force);
+ void vkr_streams_begin_command(struct vkr_streams *s, uint32_t head);
+ /* Publication of the ring head, held back behind unfinished streams. */
+ void vkr_streams_publish_head(struct vkr_streams *s, uint32_t head);
++/* The command that ends at `head` wrote a reply: shown at once, unfinished streams or not (venus_streams_answer). */
++void vkr_streams_answer(struct vkr_streams *s, uint32_t head);
+ 
+ /* Per-command entry of the ring's dispatch; applies the join rules. */
+ VkCommandTypeEXT vkr_streams_dispatch(struct vn_dispatch_context *dispatch);

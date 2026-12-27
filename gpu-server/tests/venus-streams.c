@@ -225,6 +225,29 @@ static void test_head_hold_back(void)
 }
 
 struct touch_arg { struct venus_streams *q; const void *owner; atomic_bool done, ok; };
+/* A reply is shown past a job that still runs; the head does not go back for it, and moves on when it ends. */
+static void test_answer(void)
+{
+    int a;
+    struct hold h;
+    hold_init(&h);
+    struct venus_streams *q = venus_streams_create(2, NULL, sched_run, &h, &h, sched_head, 0);
+    assert(q);
+    submit(&q, &h, &a, 0, true, false, 0);
+    HOLD_WAIT(&h, started(&h, 0));
+    venus_streams_answer(q, 40);
+    assert(h.nheads == 1 && h.heads[0] == 40 && !venus_streams_idle(q));
+    venus_streams_publish(q, 60);
+    submit(&q, &h, &a, 1, false, false, 60);
+    assert(h.nheads == 1);
+    hold_release(&h, 0);
+    assert(venus_streams_join_all(q));
+    venus_streams_publish(q, 70);
+    for (unsigned i = 1; i < h.nheads; i++) assert(h.heads[i] > h.heads[i - 1]);
+    assert(h.heads[h.nheads - 1] == 70);
+    venus_streams_destroy(q);
+}
+
 static void *touch_thread(void *p)
 {
     struct touch_arg *t = p;
@@ -2884,6 +2907,7 @@ int main(int argc, char **argv)
     }
     test_owner_rules();
     test_head_hold_back();
+    test_answer();
     test_touch_join_ordered();
     test_stop();
     test_capacity();

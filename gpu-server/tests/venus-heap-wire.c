@@ -354,3 +354,29 @@ void heap_wire_frame_heap(struct wire *w, const struct wire_ids *ids, uint64_t p
     frame_end(&enc, ids, cb);
     end(w, &enc);
 }
+
+void heap_wire_kind_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t offset, size_t size, unsigned kind, uint64_t address, size_t bytes)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkCommandStreamDescriptionMESA stream = { .resourceId = res_id, .offset = offset, .size = size };
+    vn_encode_vkSetReplyCommandStreamMESA(&enc, 0, &stream);
+    uint8_t room[256];
+    if (kind == HEAP_WIRE_SAMPLER) {
+        const VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .maxLod = 4.0f };
+        vn_encode_vkWriteSamplerDescriptorMESA(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkDevice)H(ids->device), &sampler, bytes, room);
+        end(w, &enc);
+        return;
+    }
+    const VkDeviceAddressRangeEXT at = { .address = address, .size = 256 };
+    const VkTexelBufferDescriptorInfoEXT texels = { .sType = VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT, .format = VK_FORMAT_R32_UINT, .addressRange = at };
+    VkResourceDescriptorInfoEXT info = { .sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT, .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
+    if (kind == HEAP_WIRE_TEXEL) {
+        info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        info.data.pTexelBuffer = &texels;
+    } else if (kind != HEAP_WIRE_NONE) {
+        if (kind == HEAP_WIRE_UNIFORM) info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        info.data.pAddressRange = &at;
+    }
+    vn_encode_vkWriteResourceDescriptorMESA(&enc, VK_COMMAND_GENERATE_REPLY_BIT_EXT, (VkDevice)H(ids->device), &info, bytes, room);
+    end(w, &enc);
+}

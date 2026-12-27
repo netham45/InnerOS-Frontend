@@ -28,6 +28,9 @@ void heap_wire_size_query(struct wire *w, const struct wire_ids *ids, uint32_t r
 uint64_t heap_wire_size_reply(const void *reply, size_t size);
 void heap_wire_descriptor_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size, uint64_t address, uint64_t range, size_t bytes);
 int heap_wire_descriptor_reply(const void *reply, size_t size, void *descriptor, size_t bytes);
+/* a descriptor of each kind a game makes, for `address`; the answer lies at `offset` of the reply's resource */
+enum { HEAP_WIRE_STORAGE, HEAP_WIRE_UNIFORM, HEAP_WIRE_TEXEL, HEAP_WIRE_NONE, HEAP_WIRE_SAMPLER, HEAP_WIRE_KINDS };
+void heap_wire_kind_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t offset, size_t size, unsigned kind, uint64_t address, size_t bytes);
 
 /* The shader's pipeline over a heap of descriptors `stride` bytes apart (0: the results; the inputs from the one the draw names), and ids->pipeline over
  * descriptor sets, with a pool of `sets` of them. */
