@@ -1,5 +1,5 @@
-/* Mesa patch 0223: a host pointer imported for descriptor heaps has its GPU address in the 32-bit window, over the same pages. The real RADV with the PS5 winsys over its
- * host model; radv-heap-window.sh builds and runs it.
+/* Mesa patches 0223 and 0224: a host pointer imported for descriptor heaps has its GPU address in the 32-bit window, over the same pages, also after the GPU server has put
+ * other pages behind the pointer. The real RADV with the PS5 winsys over its host model; radv-heap-window.sh builds and runs it.
  *   radv-heap-window path/to/libvulkan_radeon.so */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -47,6 +47,20 @@ __attribute__((visibility("default"))) void ps5wl_host_pointer_retired(const voi
     CHECK(bytes == BYTES);
     CHECK(!window_address || !backed(window_address));      /* the owner may unmap the pages now: RADV's mapping of them has gone */
     retired = pointer;
+}
+
+/* what the server does: 2 MiB of the guest's pages, 1 MiB into the pointer's memory, become others of the file */
+struct ps5wl_moved { const void *va; uint64_t bytes; };
+static struct { uint8_t *at; int fd, calls, refuse; } server;
+#define MOVED (UINT64_C(2) << 20)
+static int move_pages(void *data, int back)
+{
+    CHECK(data == &server);
+    server.calls++;
+    if (server.refuse) return server.refuse;
+    if (!back) CHECK(pwrite(server.fd, server.at, MOVED, BYTES) == (ssize_t)MOVED);
+    CHECK(mmap(server.at, MOVED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, server.fd, back ? BYTES / 4 : BYTES) == server.at);
+    return 0;
 }
 
 static VkDevice device;
@@ -139,6 +153,25 @@ int main(int argc, char **argv)
     memcpy(pointer + BYTES - 64, descriptor, to.size);
     CHECK(!memcmp((const void *)(uintptr_t)(window_address + BYTES - 64), descriptor, to.size) && memcmp(descriptor, (uint8_t[64]){0}, to.size));
 
+    /* the server moves pages: the GPU's address in the window has the new ones, with what the old ones held, and nothing else changes */
+    int (*const move)(const struct ps5wl_moved *, uint32_t, uint64_t, int (*)(void *, int), void *) =
+        (int (*)(const struct ps5wl_moved *, uint32_t, uint64_t, int (*)(void *, int), void *))dlsym(radv, "ps5wl_radv_memory_move");
+    CHECK(move);
+    volatile uint32_t *const through = (volatile uint32_t *)(uintptr_t)window_address, *const own = (volatile uint32_t *)pointer;
+    for (uint32_t i = 0; i < BYTES / 8; i += 1024) own[i] = i + 1;
+    server.at = pointer + BYTES / 4;
+    server.fd = fd;
+    const struct ps5wl_moved moved = {server.at, MOVED};
+    server.refuse = ENOMEM;
+    CHECK(move(&moved, 1, 500000000, move_pages, &server) == ENOMEM && server.calls == 1);
+    server.refuse = 0;
+    CHECK(move(&moved, 1, 500000000, move_pages, &server) == 0 && server.calls == 2);
+    for (uint32_t i = 0; i < BYTES / 8; i += 1024) CHECK(through[i] == i + 1 && own[i] == i + 1);
+    own[BYTES / 16 + 7] = 0x5c;                                                                         /* in the moved part: one memory at both addresses, the new one */
+    uint32_t word;
+    CHECK(through[BYTES / 16 + 7] == 0x5c && pread(fd, &word, 4, BYTES + 28) == 4 && word == 0x5c && pread(fd, &word, 4, BYTES / 4 + 28) == 4 && word != 0x5c);
+    CHECK(!memcmp((const void *)(uintptr_t)(window_address + BYTES - 64), descriptor, to.size));
+
     vkDestroyBuffer(device, heap_buffer, NULL);
     vkFreeMemory(device, heap_memory, NULL);
     reap();
@@ -159,6 +192,6 @@ int main(int argc, char **argv)
     vkDestroyBuffer(device, own_buffer, NULL);
     vkFreeMemory(device, own_memory, NULL);
     vkDestroyDevice(device, NULL);
-    puts("radv-heap-window: guest pages for a heap have an address in the 32-bit window; an ordinary import keeps its own");
+    puts("radv-heap-window: guest pages for a heap have an address in the 32-bit window, also after they were moved; an ordinary import keeps its own");
     return 0;
 }

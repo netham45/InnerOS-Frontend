@@ -863,6 +863,12 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   can have several contexts on one connection, each is asked; a connection that is in a request does it itself at the end of that request.
   gpud's own contexts (the pool's helpers, ctx0, the blitter's) are asked when nobody uses them.  None of it waits for the GPU.  GUEST_PAGES_RELEASE answers EBUSY while anything can still change the mapping, then the bytes
   still mapped.
+- **Moving pages.**  The guest lends games the memory it keeps for screen images, which have to be one piece each, and takes it back when an image
+  is made: GUEST_PAGES_MOVE (0x12B, `gpud_guest_move`) names pages of Venus blobs in use and the pages they go to.  gpud maps the new pages
+  aside, RADV lets the GPU run dry and gives it nothing more (`ps5wl_radv_memory_move`, Mesa 0224; at most 500 ms, then the guest asks again), gpud
+  copies and maps the new pages at the same addresses, RADV's own addresses of them follow, and the GPU goes on.  All of it moves or nothing.
+  The guest has taken the pages away from its programs before; vkr's host image copies wait (patch 0239, `ps5wl_guest_write_begin`).  Rings and reply memory (blob id 0),
+  window images and OpenGL storage are never moved: gpud's threads and the compositor use them at any time.
 - **A killed program.**  Its work can wait for a semaphore it would have signalled or an event it would have set, and `vkDeviceWaitIdle`
   would never return.  The teardown (patch 0231) asks the driver every millisecond to end what waits for a semaphore (Mesa 0221) or an
   event (Mesa 0222), until the queues are idle.  Work that can run runs to its end first, and its fences are answered.

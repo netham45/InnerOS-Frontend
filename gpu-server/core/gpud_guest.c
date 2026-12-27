@@ -14,6 +14,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef PS5WL_PS5
+#include <immintrin.h>
+#endif
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -186,10 +189,9 @@ static int run_order(const void *a, const void *b)
 
 /* `runs` sorted by address (run_order): one pass over the table from the first of them, O(claims + runs).  A blob of scattered 4 KiB frames is
  * thousands of runs; removing them one memmove each was quadratic, seconds per blob on the test bed. */
-static void claims_remove(const struct gpud_guest_run *runs, uint32_t nruns)
+static void claims_remove_locked(const struct gpud_guest_run *runs, uint32_t nruns)
 {
     if (!nruns) return;
-    pthread_mutex_lock(&claims_lock);
     size_t w = claim_find(runs[0].addr), j = 0;
     for (size_t i = w; i < claims_n; i++) {
         while (j < nruns && runs[j].addr < claims[i].addr) j++;
@@ -202,16 +204,21 @@ static void claims_remove(const struct gpud_guest_run *runs, uint32_t nruns)
         else claims[w++] = claims[i];
     }
     claims_n = w;
+}
+
+static void claims_remove(const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    pthread_mutex_lock(&claims_lock);
+    claims_remove_locked(runs, nruns);
     pthread_mutex_unlock(&claims_lock);
 }
 
 /* `runs` sorted by address (run_order).  0, EINVAL (a page is already handed over, or named twice in this set: nothing claimed) or ENOMEM.
  * The set is checked against the table by binary search and merged into it in one pass from the end, O(claims + runs log claims). */
-static int claims_add(const struct gpud_guest_run *runs, uint32_t nruns)
+static int claims_add_locked(const struct gpud_guest_run *runs, uint32_t nruns)
 {
     for (uint32_t i = 1; i < nruns; i++)
         if (runs[i].addr < runs[i - 1].addr + runs[i - 1].length) return EINVAL;
-    pthread_mutex_lock(&claims_lock);
     int rc = 0;
     for (uint32_t i = 0; i < nruns && !rc; i++) {
         const size_t at = claim_find(runs[i].addr);
@@ -231,6 +238,13 @@ static int claims_add(const struct gpud_guest_run *runs, uint32_t nruns)
         }
         claims_n += nruns;
     }
+    return rc;
+}
+
+static int claims_add(const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    pthread_mutex_lock(&claims_lock);
+    const int rc = claims_add_locked(runs, nruns);
     pthread_mutex_unlock(&claims_lock);
     return rc;
 }
@@ -289,6 +303,7 @@ struct gpud_guest_map {
     void *base;           /* the range va lies in (va_take), and its size (va - base: the first run's offset into its 2 MiB block) */
     uint64_t reserved;
     struct gpud_guest_run *claimed;  /* the runs handed over (claims_add), in address order, released when the pages are unmapped; NULL: a window */
+    struct gpud_guest_run *placed;   /* the same as they lie from va on (imports_lock); as many, a move may cut some of both */
     uint32_t nclaimed;
     bool gl;              /* counted in gl_bytes */
     struct gpud_guest_image image;
@@ -422,7 +437,7 @@ static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool cl
     int rc = runs_bytes(runs, nruns, &bytes);
     if (rc) return rc;
     struct gpud_guest_map *map = calloc(1, sizeof(*map));
-    struct gpud_guest_run *claimed = claim ? malloc(nruns * sizeof(*claimed)) : NULL;
+    struct gpud_guest_run *claimed = claim ? malloc(2 * nruns * sizeof(*claimed)) : NULL;
     if (!map || (claim && !claimed)) {
         free(map);
         free(claimed);
@@ -431,6 +446,7 @@ static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool cl
     if (claim) {   /* the claims and their release take the runs in address order */
         memcpy(claimed, runs, nruns * sizeof(*claimed));
         qsort(claimed, nruns, sizeof(*claimed), run_order);
+        memcpy(claimed + nruns, runs, nruns * sizeof(*claimed));
     }
     rc = claim ? claims_add(claimed, nruns) : 0;
     if (rc) {
@@ -438,6 +454,12 @@ static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool cl
         free(claimed);
         return rc;
     }
+    map->claimed = claimed;
+    map->placed = claimed ? claimed + nruns : NULL;
+    map->nclaimed = claimed ? nruns : 0;
+    atomic_init(&map->holds, 1);
+    atomic_init(&map->refs, 1);
+    atomic_init(&map->state, GPUD_GUEST_MAPPED);
     atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
     const bool large = bytes >= VA_BLOCK;
     const uint64_t lead = large ? runs[0].addr & (VA_BLOCK - VA_UNIT) : 0;
@@ -468,13 +490,6 @@ static int map_create(const struct gpud_guest_run *runs, uint32_t nruns, bool cl
         free(claimed);
         return rc;
     }
-    if (claim) {
-        map->claimed = claimed;
-        map->nclaimed = nruns;
-    }
-    atomic_init(&map->holds, 1);
-    atomic_init(&map->refs, 1);
-    atomic_init(&map->state, GPUD_GUEST_MAPPED);
     *out = map;
     return 0;
 }
@@ -566,6 +581,225 @@ enum gpud_guest_map_state gpud_guest_map_state(const struct gpud_guest_map *map)
 void gpud_guest_map_unobserve(struct gpud_guest_map *map)
 {
     map_put(map);
+}
+
+/* ---- other pages behind a map ----
+ * A copy and new mappings at the same addresses.  Nobody may use the old pages between the two: the guest's programs do not (their kernel took the pages away from them before
+ * it asked), the GPU stands still (ps5wl_radv_memory_move), and gpud's own writes keep out (ps5wl_guest_write_begin). */
+#define MOVE_WAIT_NS (UINT64_C(500) * 1000000)      /* for the GPU to come to rest: nothing more is drawn meanwhile */
+
+struct move_piece {
+    struct gpud_guest_map *map;
+    uint8_t *va;
+    uint64_t from, to, bytes;
+    uint8_t *copy;          /* where `to` is mapped meanwhile */
+};
+struct move {
+    struct move_piece *piece;
+    uint32_t n;
+    bool writes_out;        /* write_lock is held */
+};
+static pthread_mutex_t move_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t write_lock = PTHREAD_RWLOCK_INITIALIZER;
+static ps5wl_memory_move_fn *memory_move;
+
+EXPORT void ps5wl_guest_write_begin(void) { pthread_rwlock_rdlock(&write_lock); }
+EXPORT void ps5wl_guest_write_end(void) { pthread_rwlock_unlock(&write_lock); }
+
+void gpud_guest_set_memory_move(ps5wl_memory_move_fn *fn) { memory_move = fn; }
+
+#ifdef PS5WL_PS5
+/* The CPU's caches may hold older bytes than the GPU wrote, and the GPU does not look into them: read past them, write past them. */
+__attribute__((target("clflushopt,avx"))) static void copy_pages(uint8_t *to, const uint8_t *from, uint64_t bytes)
+{
+    for (uint64_t at = 0; at < bytes; at += 4096) {
+        for (unsigned line = 0; line < 4096; line += 64) _mm_clflushopt((void *)(from + at + line));
+        _mm_mfence();
+        for (unsigned i = 0; i < 4096; i += 32)
+            _mm256_stream_si256((__m256i *)(to + at + i), _mm256_load_si256((const __m256i *)(from + at + i)));
+    }
+    _mm_sfence();
+}
+#else
+static void copy_pages(uint8_t *to, const uint8_t *from, uint64_t bytes) { memcpy(to, from, (size_t)bytes); }
+#endif
+
+/* ps5wl_memory_move_fn's `move` */
+static int move_run(void *data, int back)
+{
+    struct move *m = data;
+    if (!m->writes_out) {
+        pthread_rwlock_wrlock(&write_lock);
+        m->writes_out = true;
+    }
+    for (uint32_t i = 0; !back && i < m->n; i++) copy_pages(m->piece[i].copy, m->piece[i].va, m->piece[i].bytes);
+    uint32_t placed = 0;
+    int rc = 0;
+    while (!back && placed < m->n && !rc) {
+        const struct move_piece *p = &m->piece[placed++];
+        rc = be_map(p->va, p->to, p->bytes);
+    }
+    if (!back && !rc) return 0;
+    if (back) placed = m->n;
+    while (placed--)        /* the old pages still have everything */
+        if (be_map(m->piece[placed].va, m->piece[placed].from, m->piece[placed].bytes)) return EIO;
+    return back ? 0 : ENOMEM;
+}
+
+struct move_pair { uint64_t from, to, bytes, at; };   /* at: where `to` lies in the copy's range */
+
+static int pair_order(const void *a, const void *b)
+{
+    const uint64_t x = ((const struct move_pair *)a)->from, y = ((const struct move_pair *)b)->from;
+    return x < y ? -1 : x > y;
+}
+
+/* The parts of the live maps that lie in `pairs` (by address), a map's in the order of its addresses, each map held once for all of its own.  How many bytes; the caller drops the holds. */
+static uint64_t move_find(const struct move_pair *pairs, uint32_t npairs, uint8_t *copy, struct move *m)
+{
+    uint64_t found = 0;
+    size_t cap = 0;
+    pthread_mutex_lock(&imports_lock);
+    for (size_t l = 0; l < live_n; l++) {
+        struct gpud_guest_map *map = live[l];
+        uint8_t *va = map->va;
+        bool held = false;
+        for (uint32_t r = 0; r < map->nclaimed; va += map->placed[r++].length) {
+            const uint64_t start = map->placed[r].addr, end = start + map->placed[r].length;
+            uint32_t lo = 0, hi = npairs;
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2;
+                if (pairs[mid].from + pairs[mid].bytes <= start) lo = mid + 1;
+                else hi = mid;
+            }
+            for (; lo < npairs && pairs[lo].from < end; lo++) {
+                const struct move_pair *p = &pairs[lo];
+                const uint64_t a = p->from > start ? p->from : start, b = p->from + p->bytes < end ? p->from + p->bytes : end;
+                if (!grow((void **)&m->piece, &cap, m->n + 1, sizeof(*m->piece)) || (!held && !gpud_guest_map_try_hold(map))) goto out;
+                held = true;
+                m->piece[m->n++] = (struct move_piece){map, va + (a - start), a, p->to + (a - p->from), b - a, copy + p->at + (a - p->from)};
+                found += b - a;
+            }
+        }
+    }
+out:
+    pthread_mutex_unlock(&imports_lock);
+    return found;
+}
+
+/* The runs of a map with its n pieces moved, as they lie, then once more by address; *count of them.  NULL: no memory. */
+static struct gpud_guest_run *move_runs(const struct gpud_guest_map *map, const struct move_piece *piece, uint32_t n, uint32_t *count)
+{
+    const uint32_t most = map->nclaimed + 2 * n;
+    struct gpud_guest_run *runs = malloc(2 * (size_t)most * sizeof(*runs));
+    uint32_t k = 0;
+    if (!runs) return NULL;
+    for (uint32_t r = 0; r < map->nclaimed; r++) {
+        uint64_t at = map->placed[r].addr;
+        const uint64_t end = at + map->placed[r].length;
+        for (; n && piece->from >= at && piece->from < end; piece++, n--) {
+            if (piece->from > at) runs[k++] = (struct gpud_guest_run){at, piece->from - at};
+            runs[k++] = (struct gpud_guest_run){piece->to, piece->bytes};
+            at = piece->from + piece->bytes;
+        }
+        if (at < end) runs[k++] = (struct gpud_guest_run){at, end - at};
+    }
+    memcpy(runs + k, runs, k * sizeof(*runs));
+    qsort(runs, k, sizeof(*runs), run_order);
+    *count = k;
+    return runs;
+}
+
+int gpud_guest_move(const struct gpud_guest_run *runs, uint32_t nruns)
+{
+    uint64_t bytes, at = 0;
+    if (runs_bytes(runs, nruns, &bytes) || bytes % 2) return EINVAL;
+    bytes /= 2;
+    uint32_t half = 0;
+    while (at < bytes) at += runs[half++].length;
+    if (at != bytes) return EINVAL;
+    const struct gpud_guest_run *to = runs + half;
+    const uint32_t nto = nruns - half;
+
+    struct gpud_guest_run *claimed = malloc(nto * sizeof(*claimed));
+    struct move_pair *pairs = malloc(nruns * sizeof(*pairs));
+    struct ps5wl_moved *moved = NULL;
+    struct { struct gpud_guest_map *map; struct gpud_guest_run *runs; uint32_t n; } *maps = NULL;
+    struct move m = {0};
+    uint32_t npairs = 0, nmaps = 0;
+    void *copy = NULL;
+    int rc = claimed && pairs ? 0 : ENOMEM;
+    if (!rc) {
+        memcpy(claimed, to, nto * sizeof(*claimed));
+        qsort(claimed, nto, sizeof(*claimed), run_order);
+        rc = claims_add(claimed, nto);
+    }
+    if (rc) {
+        free(claimed);
+        free(pairs);
+        return rc;
+    }
+    uint64_t f_done = 0, t_done = 0;
+    at = 0;
+    for (uint32_t f = 0, t = 0; at < bytes; ) {
+        const uint64_t f_left = runs[f].length - f_done, t_left = to[t].length - t_done, step = f_left < t_left ? f_left : t_left;
+        pairs[npairs++] = (struct move_pair){runs[f].addr + f_done, to[t].addr + t_done, step, at};
+        at += step;
+        if ((f_done += step) == runs[f].length) f++, f_done = 0;
+        if ((t_done += step) == to[t].length) t++, t_done = 0;
+    }
+    qsort(pairs, npairs, sizeof(*pairs), pair_order);
+
+    pthread_mutex_lock(&move_lock);
+    atomic_fetch_add_explicit(&creating, 1, memory_order_acq_rel);
+    /* the new pages are mapped before the GPU has to stand still */
+    rc = va_take(bytes, VA_BLOCK, 0, &copy);
+    if (!rc) rc = place_runs(copy, to, nto);
+    if (!rc && move_find(pairs, npairs, copy, &m) != bytes) rc = EAGAIN;
+    if (!rc && (!(moved = malloc(m.n * sizeof(*moved))) || !(maps = malloc(m.n * sizeof(*maps))))) rc = ENOMEM;
+    for (uint32_t i = 0, end; !rc && i < m.n; i = end) {
+        for (end = i; end < m.n && m.piece[end].map == m.piece[i].map; end++)
+            moved[end] = (struct ps5wl_moved){m.piece[end].va, m.piece[end].bytes};
+        maps[nmaps].map = m.piece[i].map;
+        maps[nmaps].runs = move_runs(m.piece[i].map, m.piece + i, end - i, &maps[nmaps].n);
+        if (!maps[nmaps].runs) rc = ENOMEM;
+        else nmaps++;
+    }
+    if (!rc) rc = memory_move ? memory_move(moved, m.n, MOVE_WAIT_NS, move_run, &m) : move_run(&m, 0);
+    if (m.writes_out) pthread_rwlock_unlock(&write_lock);
+    if (!rc) {
+        pthread_mutex_lock(&imports_lock);
+        pthread_mutex_lock(&claims_lock);
+        claims_remove_locked(claimed, nto);
+        for (uint32_t i = 0; i < nmaps; i++) claims_remove_locked(maps[i].map->claimed, maps[i].map->nclaimed);
+        for (uint32_t i = 0; i < nmaps; i++) {
+            struct gpud_guest_map *map = maps[i].map;
+            free(map->claimed);
+            map->claimed = maps[i].runs;
+            map->placed = maps[i].runs + maps[i].n;
+            map->nclaimed = maps[i].n;
+            maps[i].runs = NULL;
+            /* no memory: these pages are then not known as handed over, which only a second hand-over would show */
+            (void)claims_add_locked(map->claimed, map->nclaimed);
+        }
+        pthread_mutex_unlock(&claims_lock);
+        pthread_mutex_unlock(&imports_lock);
+    } else if (rc != EIO) {
+        claims_remove(claimed, nto);
+    }
+    /* the spare block goes back behind the copy's range; when that fails the new pages stay mapped there too, beside the maps they are part of now */
+    if (copy) (void)va_give(copy, bytes);
+    for (uint32_t i = 0; i < m.n; i++)
+        if (!i || m.piece[i].map != m.piece[i - 1].map) (void)gpud_guest_map_drop(m.piece[i].map);
+    atomic_fetch_sub_explicit(&creating, 1, memory_order_acq_rel);
+    pthread_mutex_unlock(&move_lock);
+    for (uint32_t i = 0; i < nmaps; i++) free(maps[i].runs);
+    free(maps);
+    free(moved);
+    free(m.piece);
+    free(pairs);
+    free(claimed);
+    return rc;
 }
 
 void gpud_guest_map_set_image(struct gpud_guest_map *map, const struct gpud_guest_image *image)

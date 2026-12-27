@@ -29,6 +29,15 @@ void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes);
  * each mapping it makes at an address of its own (32-bit window and capture/replay aliases of arena buffers). */
 int ps5wl_gpu_map_room(uint64_t bytes);
 void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes);
+/* RADV's, looked up by gpud (NULL: a driver without a GPU of its own).  Other pages come behind mapped addresses: once the GPU has run what it was given, `move(data, 0)`
+ * is called while it is given nothing more, then every address RADV made for the same pages (32-bit window, sparse bindings) is mapped again from the moved ones.  When
+ * that fails, `move(data, 1)` puts the old pages back.  0; EAGAIN: the GPU was still at work after timeout_ns, nothing was called; what `move` returned; ENOMEM: all is as
+ * before; EIO: it is not, some address may have either.  No RADV lock held, not from inside a bind. */
+struct ps5wl_moved { const void *va; uint64_t bytes; };
+typedef int ps5wl_memory_move_fn(const struct ps5wl_moved *moved, uint32_t count, uint64_t timeout_ns, int (*move)(void *data, int back), void *data);
+/* Around every write of the CPU to a guest program's device memory (vkr's host image copies): no pages are moved meanwhile.  It may not wait for the GPU inside. */
+void ps5wl_guest_write_begin(void);
+void ps5wl_guest_write_end(void);
 /* RADV, for a buffer of a device outside the arena that direct memory has no room for (Mesa 0219): a block of the process heap's guest pages, 64 KiB
  * aligned, or NULL; RADV maps it for the GPU at an address of its own.  In the compositor's executable (alloc_site.c). */
 void *ps5wl_guest_block_alloc(uint64_t bytes);
