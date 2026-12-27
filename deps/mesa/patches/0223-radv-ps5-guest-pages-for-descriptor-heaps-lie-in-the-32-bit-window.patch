@@ -1,0 +1,202 @@
+radv/ps5: guest pages for descriptor heaps have an address in the 32-bit window
+
+Shaders reach a descriptor heap through a 32-bit pointer, so its memory has to lie in the window; a Venus program's memory is the guest's pages, imported at the
+address the GPU server mapped them at. While the server says so (ps5wl_radv_import_window32, for the importing thread) RADV maps the pages of a host pointer
+again in the window's arena, as it does for the server's own arena memory, and that is the buffer's GPU address; the CPU keeps the pointer. The window address
+goes when the GPU is done with the buffer, before the owner hears of it.
+
+Only the winsys changes, so the shader cache id stays.
+
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+index a787c10..3c8e63b 100644
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -7,6 +7,7 @@
+ 		ps5wl_radv_pf_*;
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_reap_retired;
++		ps5wl_radv_import_window32;
+ 		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index ba692cc..993f672 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -512,6 +512,14 @@ radv_ps5_buffer_unmap(struct radeon_winsys *rws, struct radeon_winsys_bo *base,
+    bo->placed = NULL;
+ }
+ 
++static _Thread_local bool radv_ps5_import_window32;
++
++void
++ps5wl_radv_import_window32(int on)
++{
++   radv_ps5_import_window32 = on;
++}
++
+ static VkResult
+ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size, unsigned priority,
+                          struct radeon_winsys_bo **out_bo)
+@@ -533,7 +541,11 @@ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size
+    bo->ws = ws;
+    bo->imported = true;
+    bo->memory = (struct radv_ps5_memory){.cpu = pointer, .bytes = size, .physical = -1};
+-   bo->base.va = va;
++   if (radv_ps5_import_window32 && !radv_ps5_memory_import_window(pointer, size, &bo->memory)) {
++      free(bo);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
+    bo->base.size = size;
+    bo->base.is_local = false;
+    bo->base.use_global_list = true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+index 8b2020e..9164ede 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1347,6 +1347,53 @@ radv_ps5_arena_words_free(void *words, uint64_t bytes)
+    ps5wl_arena_free(words, align64(bytes, RADV_PS5_ARENA_GRANULE));
+ }
+ 
++/* A window range goes back to a reservation. */
++static void
++radv_ps5_window_vacate(uint8_t *base, uint32_t granule, uint32_t granules)
++{
++   void *at = base;
++   if (sceKernelReserveVirtualRange(&at, granules * RADV_PS5_WINDOW_ARENA_GRANULE, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) != 0 || at != base)
++      fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n", (void *)base);
++   radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
++}
++
++bool
++radv_ps5_memory_import_window(void *pointer, uint64_t bytes, struct radv_ps5_memory *out)
++{
++   if (!radv_ps5_window_replay_ready || !radv_ps5_arena_alias_room(bytes))
++      return false;
++   /* A large import keeps its place in 2 MiB: where the pointer's memory is in blocks of that size, the window's page tables have large leaves too. */
++   const uint64_t unit = bytes >= RADV_PS5_LARGE_BYTES ? RADV_PS5_LARGE_BYTES : RADV_PS5_WINDOW_ARENA_GRANULE;
++   const uint64_t lead = (uintptr_t)pointer & (unit - 1);
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(lead + bytes, RADV_PS5_WINDOW_ARENA_GRANULE);
++   const uint32_t granule =
++      radv_ps5_granules_take_top(&radv_ps5_window_replay, granules, (uint32_t)(unit / RADV_PS5_WINDOW_ARENA_GRANULE));
++   if (granule == UINT32_MAX)
++      return false;
++   uint8_t *const base = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)granule * RADV_PS5_WINDOW_ARENA_GRANULE);
++   if (!radv_ps5_direct_map_va((uint64_t)(uintptr_t)pointer, 0, bytes, radv_ps5_va_direct_extent, NULL, radv_ps5_map_gpu_piece, base + lead)) {
++      radv_ps5_window_vacate(base, granule, granules);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){
++      .cpu = base + lead,
++      .bytes = bytes,
++      .physical = -1,
++      .arena = pointer,
++      .granule = granule,
++      .granules = granules,
++      .window_replay = true,
++   };
++   return true;
++}
++
++void
++radv_ps5_memory_release_window(const struct radv_ps5_memory *memory)
++{
++   radv_ps5_window_vacate((uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)memory->granule * RADV_PS5_WINDOW_ARENA_GRANULE),
++                          memory->granule, memory->granules);
++}
++
+ static void
+ radv_ps5_memory_free_arena(struct radv_ps5_memory *memory)
+ {
+@@ -2256,6 +2303,33 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
++bool
++radv_ps5_memory_import_window(void *pointer, uint64_t bytes, struct radv_ps5_memory *out)
++{
++   const uint64_t lead = (uintptr_t)pointer & (RADV_PS5_WINDOW_GRANULE - 1);
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(lead + bytes, RADV_PS5_WINDOW_GRANULE);
++   const uint32_t granule = radv_ps5_granules_take(&radv_ps5_window, granules, 1);
++   if (granule == UINT32_MAX)
++      return false;
++   uint8_t *const at = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)granule * RADV_PS5_WINDOW_GRANULE) + lead;
++   /* From an old size of 0 it maps the pages of a shared mapping a second time. */
++   if (mremap(pointer, 0, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, at) != at) {
++      radv_ps5_granules_give(&radv_ps5_window, granule, granules);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){
++      .cpu = at, .bytes = bytes, .physical = -1, .arena = pointer, .granule = granule, .granules = granules, .window_replay = true,
++   };
++   return true;
++}
++
++void
++radv_ps5_memory_release_window(const struct radv_ps5_memory *memory)
++{
++   mmap(memory->cpu, memory->bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
++   radv_ps5_granules_give(&radv_ps5_window, memory->granule, memory->granules);
++}
++
+ int
+ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index db6d2fe..8a59c2b 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -210,6 +210,18 @@ uint64_t radv_ps5_memory_pool_bytes(void);
+  * RADV lock held. Every imported buffer is retired once, unless the queue is lost: then never, the GPU may still reach the pages. */
+ extern void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes) __attribute__((weak));
+ extern void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes) __attribute__((weak));
++/* For the GPU server: while on, the host pointers this thread imports are memory for descriptor heaps, which shaders reach through 32-bit
++ * pointers. The GPU gets the same pages at an address in the 32-bit window; the CPU keeps the pointer. */
++__attribute__((visibility("default"))) void ps5wl_radv_import_window32(int on);
++/* The pages at pointer, mapped again in the window: out->cpu; out->arena keeps the pointer. false: no room. */
++bool radv_ps5_memory_import_window(void *pointer, uint64_t bytes, struct radv_ps5_memory *out);
++void radv_ps5_memory_release_window(const struct radv_ps5_memory *memory);
++/* The owner's pointer of an import, whatever address the GPU has it at. */
++static inline void *
++radv_ps5_memory_owner_pointer(const struct radv_ps5_memory *memory)
++{
++   return memory->arena ? memory->arena : (void *)memory->cpu;
++}
+ /* For the GPU server's proofs (radv_ps5_winsys.c): retires what the GPU has finished with, now, without waiting. */
+ __attribute__((visibility("default"))) void ps5wl_radv_reap_retired(void);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index d59e4db..568dd72 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -477,12 +477,15 @@ radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
+          if (!radv_ps5_vrange_release(&bo->memory) && bo->ws)
+             radv_ps5_device_lost_mark(bo->ws);
+       } else if (bo->imported) {
+-         /* The owner's memory: only what RADV made of it goes, its sparse aliases; then the owner may unmap it. */
++         /* The owner's memory: only what RADV made of it goes, its sparse aliases and its address in the window; then the owner may unmap it. */
+ #ifdef __PROSPERO__
+          ps5_prt_forget(&bo->memory);
+ #endif
++         void *const pointer = radv_ps5_memory_owner_pointer(&bo->memory);
++         if (bo->memory.window_replay)
++            radv_ps5_memory_release_window(&bo->memory);
+          if (ps5wl_host_pointer_retired)
+-            ps5wl_host_pointer_retired(bo->memory.cpu, bo->memory.bytes);
++            ps5wl_host_pointer_retired(pointer, bo->memory.bytes);
+       } else {
+          radv_ps5_memory_free(&bo->memory);
+       }
+diff --git a/src/vulkan/vulkan.sym b/src/vulkan/vulkan.sym
+index 1f5222e..e6edff3 100644
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -15,6 +15,7 @@
+ 		radv_ps5_queue_wait_unlocked;
+ 		# The GPU server's retire proofs (patch 0199; also in vulkan_ps5.sym).
+ 		ps5wl_radv_reap_retired;
++		ps5wl_radv_import_window32;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.

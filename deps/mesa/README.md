@@ -977,6 +977,8 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
+  Memory for descriptor heaps is the exception (0223): shaders reach a heap through a 32-bit pointer, so while the server says so (`ps5wl_radv_import_window32`)
+  the pages are mapped again in the 32-bit window, and that is the GPU address. Test: `tests/radv-heap-window.sh`.
   `ps5wl_radv_memory_direct` reports such memory when it is one physical extent (a screen buffer the guest gave one piece), so its image can be scanned out.
   A screen buffer in several pieces is exported by the address of the server's mapping instead, and the compositor composites it (0205).
 - **Sparse binds (0140)** map the direct memory behind a buffer that has none of its own, one map per physically continuous run, and the aperture records

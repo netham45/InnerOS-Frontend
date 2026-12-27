@@ -1,0 +1,529 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a game writes its descriptors into its own memory (VK_EXT_descriptor_heap)
+
+A Direct3D 12 game copies tens of thousands of descriptors a frame, and vkd3d-proton sent each as a vkUpdateDescriptorSets message through Venus' one ring and its
+lock.  With descriptor heaps (vkd3d-proton 3.2 uses them wherever they are offered) a copy is a memcpy in the game, into pages the GPU reads.  Only making a
+descriptor still asks the driver.
+
+virglrenderer's change (be3e8272, with the checks of 8746136f and b4056332), and what our guest pages need:
+- RADV reaches heaps through 32-bit pointers, so it takes only its 32-bit memory types for them.  The guest never saw those (0213): guest pages are an import,
+  which had no such address.  The PS5's RADV now finds the pages one in its window (Mesa 0223), and the guest sees the types, behind the ones it had.
+- A RADV that cannot do that (any other one) does not offer the extension: a heap would have no memory type.
+- A reply too small for the driver's descriptor ends the context.
+
+Of what the protocol update brings only VK_EXT_descriptor_heap and VK_KHR_shader_untyped_pointers, which its shaders use, are offered.  Mesh shaders, cooperative
+matrices, the small float formats, unsized uniform arrays and VK_KHR_robustness2 (guests have the EXT) are not: no program was ever run with them on the console.
+
+Test: tests/venus-descriptor-heap.c.
+---
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index 8f8b1e65..00be1009 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -1591,6 +1591,54 @@ vkr_dispatch_vkCmdSetAttachmentFeedbackLoopEnableEXT(
+    VKR_CMD_CALL(CmdSetAttachmentFeedbackLoopEnableEXT, args, args->aspectMask);
+ }
+ 
++static void
++vkr_dispatch_vkCmdDrawMeshTasksEXT(UNUSED struct vn_dispatch_context *dispatch,
++                                   struct vn_command_vkCmdDrawMeshTasksEXT *args)
++{
++   VKR_CMD_CALL(CmdDrawMeshTasksEXT, args, args->groupCountX, args->groupCountY,
++                args->groupCountZ);
++}
++
++static void
++vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT(
++   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_command_vkCmdDrawMeshTasksIndirectEXT *args)
++{
++   VKR_CMD_CALL(CmdDrawMeshTasksIndirectEXT, args, args->buffer, args->offset,
++                args->drawCount, args->stride);
++}
++
++static void
++vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT(
++   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_command_vkCmdDrawMeshTasksIndirectCountEXT *args)
++{
++   VKR_CMD_CALL(CmdDrawMeshTasksIndirectCountEXT, args, args->buffer, args->offset,
++                args->countBuffer, args->countBufferOffset, args->maxDrawCount,
++                args->stride);
++}
++
++static void
++vkr_dispatch_vkCmdBindSamplerHeapEXT(UNUSED struct vn_dispatch_context *dispatch,
++                                     struct vn_command_vkCmdBindSamplerHeapEXT *args)
++{
++   VKR_CMD_CALL(CmdBindSamplerHeapEXT, args, args->pBindInfo);
++}
++
++static void
++vkr_dispatch_vkCmdBindResourceHeapEXT(UNUSED struct vn_dispatch_context *dispatch,
++                                      struct vn_command_vkCmdBindResourceHeapEXT *args)
++{
++   VKR_CMD_CALL(CmdBindResourceHeapEXT, args, args->pBindInfo);
++}
++
++static void
++vkr_dispatch_vkCmdPushDataEXT(UNUSED struct vn_dispatch_context *dispatch,
++                              struct vn_command_vkCmdPushDataEXT *args)
++{
++   VKR_CMD_CALL(CmdPushDataEXT, args, args->pPushDataInfo);
++}
++
+ void
+ vkr_context_init_command_pool_dispatch(struct vkr_context *ctx)
+ {
+@@ -1839,4 +1887,16 @@ vkr_context_init_command_buffer_dispatch(struct vkr_context *ctx)
+    /* VK_EXT_attachment_feedback_loop_dynamic_state */
+    dispatch->dispatch_vkCmdSetAttachmentFeedbackLoopEnableEXT =
+       vkr_dispatch_vkCmdSetAttachmentFeedbackLoopEnableEXT;
++
++   /* VK_EXT_mesh_shader */
++   dispatch->dispatch_vkCmdDrawMeshTasksEXT = vkr_dispatch_vkCmdDrawMeshTasksEXT;
++   dispatch->dispatch_vkCmdDrawMeshTasksIndirectEXT =
++      vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT;
++   dispatch->dispatch_vkCmdDrawMeshTasksIndirectCountEXT =
++      vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT;
++
++   /* VK_EXT_descriptor_heap */
++   dispatch->dispatch_vkCmdBindSamplerHeapEXT = vkr_dispatch_vkCmdBindSamplerHeapEXT;
++   dispatch->dispatch_vkCmdBindResourceHeapEXT = vkr_dispatch_vkCmdBindResourceHeapEXT;
++   dispatch->dispatch_vkCmdPushDataEXT = vkr_dispatch_vkCmdPushDataEXT;
+ }
+diff --git a/src/venus/vkr_common.c b/src/venus/vkr_common.c
+index e3c17187..417b45dd 100644
+--- a/src/venus/vkr_common.c
++++ b/src/venus/vkr_common.c
+@@ -137,6 +137,7 @@ static const struct vn_info_extension_table vkr_extension_table = {
+    .KHR_shader_quad_control = true,
+    .KHR_shader_relaxed_extended_instruction = true,
+    .KHR_shader_subgroup_uniform_control_flow = true,
++   .KHR_shader_untyped_pointers = true,
+    .KHR_workgroup_memory_explicit_layout = true,
+    /* EXT extensions */
+    .EXT_attachment_feedback_loop_dynamic_state = true,
+@@ -155,6 +156,7 @@ static const struct vn_info_extension_table vkr_extension_table = {
+    .EXT_depth_clip_control = true,
+    .EXT_depth_clip_enable = true,
+    .EXT_depth_range_unrestricted = true,
++   .EXT_descriptor_heap = true,
+    .EXT_dynamic_rendering_unused_attachments = true,
+    .EXT_extended_dynamic_state3 = true,
+    .EXT_external_memory_acquire_unmodified = true,
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index fe77db2a..18f953d1 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -17,6 +17,7 @@
+ #include "vkr_command_buffer.h"
+ #include "vkr_context.h"
+ #include "vkr_cs.h"
++#include "vkr_descriptor_heap.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device.h"
+ #include "vkr_device_memory.h"
+@@ -104,6 +105,7 @@ vkr_context_init_dispatch(struct vkr_context *ctx)
+    vkr_context_init_sampler_dispatch(ctx);
+    vkr_context_init_sampler_ycbcr_conversion_dispatch(ctx);
+ 
++   vkr_context_init_descriptor_heap_dispatch(ctx);
+    vkr_context_init_descriptor_set_layout_dispatch(ctx);
+    vkr_context_init_descriptor_pool_dispatch(ctx);
+    vkr_context_init_descriptor_set_dispatch(ctx);
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index b37b5ed9..a2f4c698 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -469,15 +469,34 @@ vkr_cs_decoder_alloc_temp_array(struct vkr_cs_decoder *dec, size_t size, size_t
+ static inline void *
+ vkr_cs_decoder_get_blob_storage(struct vkr_cs_decoder *dec, size_t size)
+ {
+-   return unlikely(size > (size_t)(dec->end - dec->cur)) ? NULL : (void *)dec->cur;
++   if (unlikely(size > (size_t)(dec->end - dec->cur))) {
++      vkr_log("decoder requested blob storage %zu exceeds %zu", size,
++              (size_t)(dec->end - dec->cur));
++      vkr_cs_decoder_set_fatal(dec);
++      return NULL;
++   }
++
++   return (void *)dec->cur;
+ }
+ 
+ static inline void *
+ vkr_cs_encoder_get_blob_storage(struct vkr_cs_encoder *enc, size_t offset, size_t size)
+ {
+-   return unlikely(offset + size > (size_t)(enc->end - enc->cur))
+-             ? NULL
+-             : (void *)(enc->cur + offset);
++   size_t end_offset;
++   if (unlikely(__builtin_add_overflow(offset, size, &end_offset))) {
++      vkr_log("encoder overflow with %zu requested at offset %zu", size, offset);
++      vkr_cs_encoder_set_fatal(enc);
++      return NULL;
++   }
++
++   if (unlikely(end_offset > (size_t)(enc->end - enc->cur))) {
++      vkr_log("encoder requested blob storage %zu + %zu exceeds %zu", offset, size,
++              (size_t)(enc->end - enc->cur));
++      vkr_cs_encoder_set_fatal(enc);
++      return NULL;
++   }
++
++   return (void *)(enc->cur + offset);
+ }
+ 
+ static inline bool
+diff --git a/src/venus/vkr_descriptor_heap.c b/src/venus/vkr_descriptor_heap.c
+new file mode 100644
+index 00000000..0e0ef6f0
+--- /dev/null
++++ b/src/venus/vkr_descriptor_heap.c
+@@ -0,0 +1,124 @@
++/*
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vkr_descriptor_heap.h"
++
++#include "venus-protocol/vn_protocol_renderer_descriptor_heap.h"
++
++#include "vkr_context.h"
++#include "vkr_device.h"
++#include "vkr_physical_device.h"
++
++/* The driver writes a descriptor of its own size, whatever room the guest names in its reply. */
++static bool
++vkr_descriptor_room(struct vkr_context *ctx, const struct vkr_device *dev,
++                    VkDescriptorType type, const void *data, size_t size)
++{
++   const struct vkr_physical_device *physical_dev = dev->physical_device;
++   if (data && size >= physical_dev->proc_table.GetPhysicalDeviceDescriptorSizeEXT(
++                          physical_dev->base.handle.physical_device, type))
++      return true;
++   vkr_log("a descriptor of type %d does not fit in %zu bytes", (int)type, size);
++   vkr_context_set_fatal(ctx);
++   return false;
++}
++
++static void
++vkr_dispatch_vkWriteSamplerDescriptorMESA(
++   struct vn_dispatch_context *dispatch,
++   struct vn_command_vkWriteSamplerDescriptorMESA *args)
++{
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   if (!vkr_descriptor_room(dispatch->data, dev, VK_DESCRIPTOR_TYPE_SAMPLER, args->pData, args->dataSize))
++      return;
++   vn_replace_vkWriteSamplerDescriptorMESA_args_handle(args);
++
++   VkHostAddressRangeEXT descriptor = {
++      .address = args->pData,
++      .size = args->dataSize,
++   };
++   args->ret =
++      vk->WriteSamplerDescriptorsEXT(args->device, 1, args->pSampler, &descriptor);
++}
++
++static void
++vkr_dispatch_vkWriteResourceDescriptorMESA(
++   struct vn_dispatch_context *dispatch,
++   struct vn_command_vkWriteResourceDescriptorMESA *args)
++{
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   if (!vkr_descriptor_room(dispatch->data, dev, args->pResource->type, args->pData, args->dataSize))
++      return;
++   vn_replace_vkWriteResourceDescriptorMESA_args_handle(args);
++
++   VkHostAddressRangeEXT descriptor = {
++      .address = args->pData,
++      .size = args->dataSize,
++   };
++   args->ret =
++      vk->WriteResourceDescriptorsEXT(args->device, 1, args->pResource, &descriptor);
++}
++
++static void
++vkr_dispatch_vkGetImageOpaqueCaptureDataEXT(
++   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_command_vkGetImageOpaqueCaptureDataEXT *args)
++{
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   vn_replace_vkGetImageOpaqueCaptureDataEXT_args_handle(args);
++   args->ret = vk->GetImageOpaqueCaptureDataEXT(args->device, args->imageCount,
++                                                args->pImages, args->pDatas);
++}
++
++static void
++vkr_dispatch_vkRegisterCustomBorderColorEXT(
++   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_command_vkRegisterCustomBorderColorEXT *args)
++{
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   vn_replace_vkRegisterCustomBorderColorEXT_args_handle(args);
++   args->ret = vk->RegisterCustomBorderColorEXT(args->device, args->pBorderColor,
++                                                args->requestIndex, args->pIndex);
++}
++
++static void
++vkr_dispatch_vkUnregisterCustomBorderColorEXT(
++   UNUSED struct vn_dispatch_context *dispatch,
++   struct vn_command_vkUnregisterCustomBorderColorEXT *args)
++{
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vn_device_proc_table *vk = &dev->proc_table;
++
++   vn_replace_vkUnregisterCustomBorderColorEXT_args_handle(args);
++   vk->UnregisterCustomBorderColorEXT(args->device, args->index);
++}
++
++void
++vkr_context_init_descriptor_heap_dispatch(struct vkr_context *ctx)
++{
++   struct vn_dispatch_context *dispatch = &ctx->dispatch;
++
++   dispatch->dispatch_vkWriteSamplerDescriptorMESA =
++      vkr_dispatch_vkWriteSamplerDescriptorMESA;
++   dispatch->dispatch_vkWriteResourceDescriptorMESA =
++      vkr_dispatch_vkWriteResourceDescriptorMESA;
++   dispatch->dispatch_vkGetImageOpaqueCaptureDataEXT =
++      vkr_dispatch_vkGetImageOpaqueCaptureDataEXT;
++   dispatch->dispatch_vkRegisterCustomBorderColorEXT =
++      vkr_dispatch_vkRegisterCustomBorderColorEXT;
++   dispatch->dispatch_vkUnregisterCustomBorderColorEXT =
++      vkr_dispatch_vkUnregisterCustomBorderColorEXT;
++
++   dispatch->dispatch_vkWriteSamplerDescriptorsEXT = NULL;
++   dispatch->dispatch_vkWriteResourceDescriptorsEXT = NULL;
++}
+diff --git a/src/venus/vkr_descriptor_heap.h b/src/venus/vkr_descriptor_heap.h
+new file mode 100644
+index 00000000..05c97e6d
+--- /dev/null
++++ b/src/venus/vkr_descriptor_heap.h
+@@ -0,0 +1,14 @@
++/*
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_DESCRIPTOR_HEAP_H
++#define VKR_DESCRIPTOR_HEAP_H
++
++#include "vkr_common.h"
++
++void
++vkr_context_init_descriptor_heap_dispatch(struct vkr_context *ctx);
++
++#endif /* VKR_DESCRIPTOR_HEAP_H */
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 5e7014d6..81ff76f9 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -329,6 +329,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    const uint32_t guest_heap = physical_dev->guest_types[alloc_info->memoryTypeIndex].heapIndex;
+    const uint32_t mem_type_index = physical_dev->guest_type_host[alloc_info->memoryTypeIndex];
+    alloc_info->memoryTypeIndex = mem_type_index;
++   bool window32 = false;
+ 
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR, or for guest pages into
+     * VkImportMemoryHostPointerInfoEXT, in place */
+@@ -342,6 +343,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+       const struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+       if (res && res->fd_type == VIRGL_RESOURCE_GUEST_PAGES) {
++         /* RADV imports a host pointer as the type the 32-bit one repeats, and finds it an address for descriptor heaps. */
++         if (physical_dev->window_types & (UINT32_C(1) << mem_type_index)) {
++            alloc_info->memoryTypeIndex = physical_dev->window_type_of[mem_type_index];
++            window32 = true;
++         }
+          args->ret = vkr_device_memory_guest_import(dev, alloc_info, res, res_info, &guest_import);
+          if (args->ret != VK_SUCCESS)
+             return;
+@@ -482,7 +488,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
+    }
+ 
++   if (window32)
++      vkr_import_window32(true);
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++   if (window32)
++      vkr_import_window32(false);
+    if (!mem) {
+       virgl_error("vkr: vkAllocateMemory failed ctx=%u bytes=%" PRIu64 " memory_type=%u reply=%u ret=%d",
+                   ctx->ctx_id, (uint64_t)alloc_info->allocationSize, alloc_info->memoryTypeIndex,
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7e9d703a..d2204b9d 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_physical_device.h"
+ 
++#include <dlfcn.h>
++
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
+ #include "vkr_context.h"
+@@ -390,6 +392,35 @@ vkr_physical_device_add_guest_memory_type(struct vkr_physical_device *physical_d
+    physical_dev->guest_type_host[physical_dev->guest_type_count++] = host_type;
+ }
+ 
++static void (*vkr_radv_import_window32)(int on);
++
++static void
++vkr_import_window32_resolve(void)
++{
++   vkr_radv_import_window32 = (void (*)(int))dlsym(RTLD_DEFAULT, "ps5wl_radv_import_window32");
++}
++
++bool
++vkr_import_window32(bool on)
++{
++   static once_flag once = ONCE_FLAG_INIT;
++   call_once(&once, vkr_import_window32_resolve);
++   if (vkr_radv_import_window32)
++      vkr_radv_import_window32(on);
++   return vkr_radv_import_window32 != NULL;
++}
++
++static void
++vkr_physical_device_hide_extension(struct vkr_physical_device *physical_dev, const char *name)
++{
++   for (uint32_t i = 0; i < physical_dev->extension_count; i++) {
++      if (!strcmp(physical_dev->extensions[i].extensionName, name)) {
++         physical_dev->extensions[i] = physical_dev->extensions[--physical_dev->extension_count];
++         return;
++      }
++   }
++}
++
+ static void
+ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical_dev)
+ {
+@@ -402,14 +433,22 @@ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical
+    /* In the host's order, a system type before the device-local one it is a subset of, as Vulkan orders types.  A driver whose types are all
+     * cached (lavapipe, on a test bed) has each of them in both heaps. */
+    for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
+-      /* RADV repeats a type for its 32-bit addresses, which the guest's pages (an import) cannot have: a program that picked it by its flags
+-       * would have its allocation refused. */
+-      bool repeated = false;
+-      for (uint32_t n = 0; n < i; n++)
+-         repeated |= host->memoryTypes[n].propertyFlags == host->memoryTypes[i].propertyFlags;
+-      if (repeated)
+-         continue;
+       const bool cached = host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      /* RADV repeats a type for its 32-bit addresses, the only ones it takes for descriptor heaps.  The PS5's finds such an address for the guest's
++       * pages (an import); with another driver a program that picked the type by its flags would have its allocation refused, and heaps no memory. */
++      uint32_t first = 0;
++      while (host->memoryTypes[first].propertyFlags != host->memoryTypes[i].propertyFlags)
++         first++;
++      if (first < i) {
++         if (vkr_import_window32(false)) {
++            physical_dev->window_types |= UINT32_C(1) << i;
++            physical_dev->window_type_of[i] = first;
++            vkr_physical_device_add_guest_memory_type(physical_dev, i, cached ? VKR_GUEST_HEAP_SYSTEM : VKR_GUEST_HEAP_LOCAL);
++         } else {
++            vkr_physical_device_hide_extension(physical_dev, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
++         }
++         continue;
++      }
+       if (cached || i == uncached)
+          vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_SYSTEM);
+       if (!cached || uncached == UINT32_MAX)
+@@ -1033,6 +1072,20 @@ vkr_dispatch_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(
+       args->physicalDevice, args->pTimeDomainCount, args->pTimeDomains);
+ }
+ 
++static void
++vkr_dispatch_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
++   UNUSED struct vn_dispatch_context *ctx,
++   struct vn_command_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR *args)
++{
++   struct vkr_physical_device *physical_dev =
++      vkr_physical_device_from_handle(args->physicalDevice);
++   struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++
++   vn_replace_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_args_handle(args);
++   args->ret = vk->GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
++      args->physicalDevice, args->pPropertyCount, args->pProperties);
++}
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceFragmentShadingRatesKHR(
+    UNUSED struct vn_dispatch_context *ctx,
+@@ -1061,6 +1114,20 @@ vkr_dispatch_vkGetPhysicalDeviceMultisamplePropertiesEXT(
+                                                  args->pMultisampleProperties);
+ }
+ 
++static void
++vkr_dispatch_vkGetPhysicalDeviceDescriptorSizeEXT(
++   UNUSED struct vn_dispatch_context *ctx,
++   struct vn_command_vkGetPhysicalDeviceDescriptorSizeEXT *args)
++{
++   struct vkr_physical_device *physical_dev =
++      vkr_physical_device_from_handle(args->physicalDevice);
++   struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
++
++   vn_replace_vkGetPhysicalDeviceDescriptorSizeEXT_args_handle(args);
++   args->ret =
++      vk->GetPhysicalDeviceDescriptorSizeEXT(args->physicalDevice, args->descriptorType);
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx)
+ {
+@@ -1113,6 +1180,10 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx)
+    dispatch->dispatch_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR =
+       vkr_dispatch_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR;
+ 
++   /* VK_KHR_cooperative_matrix */
++   dispatch->dispatch_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
++      vkr_dispatch_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR;
++
+    /* VK_KHR_fragment_shading_rate */
+    dispatch->dispatch_vkGetPhysicalDeviceFragmentShadingRatesKHR =
+       vkr_dispatch_vkGetPhysicalDeviceFragmentShadingRatesKHR;
+@@ -1120,4 +1191,8 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx)
+    /* VK_EXT_sample_locations */
+    dispatch->dispatch_vkGetPhysicalDeviceMultisamplePropertiesEXT =
+       vkr_dispatch_vkGetPhysicalDeviceMultisamplePropertiesEXT;
++
++   /* VK_EXT_descriptor_heap */
++   dispatch->dispatch_vkGetPhysicalDeviceDescriptorSizeEXT =
++      vkr_dispatch_vkGetPhysicalDeviceDescriptorSizeEXT;
+ }
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 71e08f64..9bddddb4 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -36,6 +36,9 @@ struct vkr_physical_device {
+    uint32_t guest_type_count;
+    VkMemoryType guest_types[VK_MAX_MEMORY_TYPES];
+    uint32_t guest_type_host[VK_MAX_MEMORY_TYPES];
++   /* The host types RADV repeats for its 32-bit addresses, where descriptor heaps lie, and the type each one repeats. */
++   uint32_t window_types;
++   uint32_t window_type_of[VK_MAX_MEMORY_TYPES];
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+@@ -52,6 +55,10 @@ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysic
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 
++/* While on, the host pointers this thread imports get an address in RADV's 32-bit window too, which is their GPU address (Mesa 0223). */
++bool
++vkr_import_window32(bool on);
++
+ /* The guest's memoryTypeBits for the host's. */
+ static inline uint32_t
+ vkr_physical_device_guest_type_bits(const struct vkr_physical_device *physical_dev, uint32_t host_bits)

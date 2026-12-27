@@ -179,7 +179,7 @@ external-fd extensions:
   renderer instance/device versions. `vn_instance.c:174-185` also checks the
   negotiated protocol XML version.
 - `V:src/venus/venus-protocol/vulkan_core.h:72-75` pins renderer protocol
-  headers to Vulkan **1.4.307**. Mesa's newer API headers do not imply the wire
+  headers to Vulkan **1.4.343** (patch 0233). Mesa's newer API headers do not imply the wire
   peer supports every newer command/extension.
 - `V:src/venus/vkr_device.c:130-155` appends
   `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, and
@@ -872,6 +872,11 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC.
   Some games take a device with a system heap before one without, and then the one with more device-local memory, and lavapipe's one heap is
   all of the guest's RAM: with one heap here they draw on the CPU.  Guest memory type indices differ from the host's; vkr translates them.
+- **Descriptor heaps (patch 0234).**  With `VK_EXT_descriptor_heap` a game's descriptors lie in its own memory and copying one is a memcpy; without, each copy is a
+  message (Borderlands 4: about 50,000 a frame, 99.6 % of its descriptor messages are copies).  Making a descriptor still asks the driver, and Mesa's Venus waits for each answer.  vkd3d-proton
+  3.2 uses heaps wherever they are offered; DXVK does not on Venus.  RADV takes only its 32-bit memory types for a heap, so the guest is offered those too, and the
+  PS5's RADV finds the imported pages an address in its 32-bit window (Mesa 0223).  A RADV without that offers no heaps.  The protocol update (0233) also knows mesh
+  shaders and a few more extensions; they stay off in `vkr_common.c`.
 - **Tests (kvmhost).**  `tests/gpud-guest.c`, `tests/venus-guest-memory.c`, `tests/vtest-guest-pages.py`, `tests/vtest-venus-gl-pages.c`,
   `tests/vtest-storage-proof.py` (by hand: it needs the patched Zink and a Vulkan layer that reports imports as RADV does, the test bed's
   `testbed/layer` in lkl-freebsd).

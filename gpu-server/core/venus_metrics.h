@@ -24,7 +24,7 @@ void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *stats,
 
 /* Matches vn_dispatch_table, checked at its ring call site. The extra slot
  * collects malformed opcodes without using them as array indexes. */
-enum { VENUS_OPCODE_COUNT = 331, VENUS_TOP = 8 };
+enum { VENUS_OPCODE_COUNT = 346, VENUS_TOP = 8 };
 enum venus_stage {
     VENUS_QUEUE_SUBMIT, VENUS_FENCE_WAIT, VENUS_TIMELINE_WAIT, VENUS_DEVICE_IDLE,
     VENUS_ALLOC, VENUS_EXPORT, VENUS_IOCTL, VENUS_MMAP, VENUS_SHMEM, VENUS_STAGE_COUNT,

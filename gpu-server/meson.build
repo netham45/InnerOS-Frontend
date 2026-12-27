@@ -64,7 +64,7 @@ ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
-venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'pipeline_jobs', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'streams', 'transport']
+venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_heap', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'pipeline_jobs', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'streams', 'transport']
 sources = []
 foreach name : venus
   sources += src/'src/venus/vkr_' + name + '.c'
@@ -287,7 +287,7 @@ if not meson.is_cross_build()
     if get_option('venus_driver_dir') != ''
       # Guest-side encoders: the Venus driver's generated protocol headers and Mesa's newer Vulkan headers, in their own translation unit (tests/venus-wire.c).
       driver = get_option('venus_driver_dir')
-      venus_wire = static_library('venus-wire', 'tests/venus-wire.c', c_args: ['-w'],
+      venus_wire = static_library('venus-wire', 'tests/venus-wire.c', 'tests/venus-heap-wire.c', c_args: ['-w'],
         include_directories: [include_directories('tests/venus-driver-shim'), include_directories(driver / 'src/virtio/venus-protocol', driver / 'include')])
       lifecycle = executable('venus-context-lifecycle-test', 'tests/venus-context-lifecycle.c',
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
@@ -295,6 +295,10 @@ if not meson.is_cross_build()
       test('venus-context-lifecycle', lifecycle, args: ['8', '4'], timeout: 600)
       # Venus memory over guest pages: a GPU fill lands in the guest's pages (tests/venus-guest-memory.c).
       test('venus-guest-memory', executable('venus-guest-memory-test', 'tests/venus-guest-memory.c',
+        link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
+        export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
+      # Descriptor heaps over guest pages, and the same frame through descriptor sets (vkr 0234).
+      test('venus-descriptor-heap', executable('venus-descriptor-heap-test', 'tests/venus-descriptor-heap.c',
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
         export_dynamic: true, override_options: ['b_ndebug=false']), env: ['PS5WL_NO_EXTERNAL_FD=true'], timeout: 120)
       # A Vulkan window's image is laid out as OpenGL and the display read it (tests/venus-window-tiles.c).
