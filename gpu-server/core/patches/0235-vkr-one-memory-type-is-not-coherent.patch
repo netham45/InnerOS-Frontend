@@ -1,0 +1,77 @@
+vkr: one memory type is not coherent, so Direct3D 12 games see an AMD APU
+
+Every memory type a guest saw was one the CPU can map, coherently. From that vkd3d-proton tells a Direct3D 12 game that the GPU shares the CPU's
+memory (UMA) and that the CPU's caches cover it (CacheCoherentUMA). On the second answer Shadow of the Tomb Raider (the Windows build) makes every
+texture in a custom heap the CPU can write to. vkd3d-proton refuses that for depth buffers (E_NOTIMPL, whatever Vulkan offers), the game goes on
+without its depth buffer, and its first clear reads address 0x18: back to Steam 20 seconds after Play. For other textures it keeps a linear buffer
+beside the image and copies between them.
+
+The first answer is true and saves copies: told no, the same game copies every block of the buffer pool it fills for a frame into a second,
+device-local buffer before the GPU reads it; told yes, the GPU reads the block itself. So the answers are now those of an AMD APU on Windows: UMA, but not CacheCoherentUMA. The guest also sees a device-local
+type that is host visible and not coherent, before the coherent one it is a subset of. No buffer or image lists it in its memoryTypeBits, so nothing
+is allocated otherwise than before. A program that takes the type by its flags alone gets the same guest pages as from the coherent one.
+
+Test: tests/venus-guest-memory.c, and with vkd3d-proton itself tests/vkd3d-depth-buffer.c (by hand).
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -372,7 +372,12 @@ vkr_physical_device_init_linear(struct vkr_physical_device *pdev)
+ 
+ /* What the guest sees is what RADV reports on a PC: a device-local heap and a system heap, the latter with the cached types and an uncached
+  * one of its own.  Both are guest pages: its Mesa allocates host-visible memory from its own pages ("guest vram"), so every type is host
+- * visible and coherent.
++ * visible, and all but one say that they are coherent.
++ *
++ * From the types vkd3d-proton answers whether the GPU shares the CPU's memory (UMA: all are host visible) and whether the CPU's caches cover it
++ * (CacheCoherentUMA: all are coherent too).  Told the first, games skip copies into device-local buffers.  Told the second, Shadow of the Tomb
++ * Raider asks for CPU-visible depth buffers, which vkd3d-proton always refuses, and crashes when it clears the first.  An AMD APU on Windows
++ * says yes and no.  No buffer or image lists the type that is not coherent (vkr_physical_device_guest_type_bits).
+  *
+  * Programs rank devices and size their pools by the two kinds.  With one device-local heap a game took lavapipe, whose one heap is all of the
+  * guest's RAM; and it uses at most three quarters of a device-local heap an AMD driver lets the CPU write to, but all of a system heap. */
+@@ -432,6 +437,7 @@ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical
+    }
+    /* In the host's order, a system type before the device-local one it is a subset of, as Vulkan orders types.  A driver whose types are all
+     * cached (lavapipe, on a test bed) has each of them in both heaps. */
++   bool incoherent = false;
+    for (uint32_t i = 0; i < host->memoryTypeCount; i++) {
+       const bool cached = host->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+       /* RADV repeats a type for its 32-bit addresses, the only ones it takes for descriptor heaps.  The PS5's finds such an address for the guest's
+@@ -451,8 +457,17 @@ vkr_physical_device_init_guest_memory_types(struct vkr_physical_device *physical
+       }
+       if (cached || i == uncached)
+          vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_SYSTEM);
+-      if (!cached || uncached == UINT32_MAX)
++      if (!cached || uncached == UINT32_MAX) {
++         if (!incoherent) {
++            physical_dev->guest_types[physical_dev->guest_type_count] = (VkMemoryType){
++               .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
++               .heapIndex = VKR_GUEST_HEAP_LOCAL,
++            };
++            physical_dev->guest_type_host[physical_dev->guest_type_count++] = i;
++            incoherent = true;
++         }
+          vkr_physical_device_add_guest_memory_type(physical_dev, i, VKR_GUEST_HEAP_LOCAL);
++      }
+    }
+ }
+ 
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -59,13 +59,14 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ bool
+ vkr_import_window32(bool on);
+ 
+-/* The guest's memoryTypeBits for the host's. */
++/* The guest's memoryTypeBits for the host's: never the type that is not coherent. */
+ static inline uint32_t
+ vkr_physical_device_guest_type_bits(const struct vkr_physical_device *physical_dev, uint32_t host_bits)
+ {
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < physical_dev->guest_type_count; i++) {
+-      if (host_bits & (UINT32_C(1) << physical_dev->guest_type_host[i]))
++      if ((physical_dev->guest_types[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
++          (host_bits & (UINT32_C(1) << physical_dev->guest_type_host[i])))
+          bits |= UINT32_C(1) << i;
+    }
+    return bits;

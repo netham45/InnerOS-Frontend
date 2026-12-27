@@ -259,19 +259,20 @@ int main(void)
     /* Programs rank devices and size their pools by the two kinds of heap a GPU has.  Shadow of the Tomb Raider takes a device with a heap that is
      * not device local first, then the one with more device-local memory; lavapipe's one heap is all of the guest's RAM, more than any limit.
      * The two heaps add up to the limit, each has a type (lavapipe here has one type: two for the guest), and a buffer can use both.
-     * One more device-local type is out of the CPU's reach, or Direct3D 12 games are told that the CPU's caches cover all of the GPU's memory and
-     * ask for depth buffers the CPU can write to, which vkd3d-proton refuses (tests/vkd3d-depth-buffer.c).  No buffer lists it. */
+     * The CPU can map every type (wire_memory_reply), so Direct3D 12 games are told that the GPU shares the CPU's memory and skip copies.  One more
+     * device-local type is not coherent, or they are told that the CPU's caches cover all of that memory too and ask for depth buffers the CPU can
+     * write to, which vkd3d-proton refuses (tests/vkd3d-depth-buffer.c).  No buffer lists it. */
     struct wire_heap heaps[16];
     query_heaps(ctx, &w, &ids, heaps);
-    assert(heaps[0].device_local && heaps[0].types == (1u << WIRE_TYPE_GPU_ONLY | 1u << WIRE_TYPE_LOCAL) && heaps[0].gpu_only == 1u << WIRE_TYPE_GPU_ONLY);
-    assert(!heaps[1].device_local && heaps[1].types == 1u << WIRE_TYPE_SYSTEM && !heaps[1].gpu_only);
+    assert(heaps[0].device_local && heaps[0].types == (1u << WIRE_TYPE_INCOHERENT | 1u << WIRE_TYPE_LOCAL) && heaps[0].incoherent == 1u << WIRE_TYPE_INCOHERENT);
+    assert(!heaps[1].device_local && heaps[1].types == 1u << WIRE_TYPE_SYSTEM && !heaps[1].incoherent);
     assert(heaps[0].size + heaps[1].size == UINT64_C(1) << 30 && heaps[1].size == 340 * MIB);
     assert(heaps[0].budget == heaps[0].size && heaps[1].budget == heaps[1].size);
     assert(heaps[0].usage == 0 && heaps[1].usage == 64 << 10);            /* the memory of wire_objects, type 0 */
     query(ctx, &w, &ids, wire_buffer_types_query);
     assert(wire_buffer_types_reply(reply, sizeof(reply)) == (1u << WIRE_TYPE_SYSTEM | 1u << WIRE_TYPE_LOCAL));
     /* a program that takes it by its flags gets memory all the same, from the same heap */
-    wire_allocate(&w, &ids, 0x9100, 8 * MIB, WIRE_TYPE_GPU_ONLY);
+    wire_allocate(&w, &ids, 0x9100, 8 * MIB, WIRE_TYPE_INCOHERENT);
     assert(submit(ctx, &w) && vkr_context_get_object(ctx, 0x9100));
     query_heaps(ctx, &w, &ids, heaps);
     assert(heaps[0].usage == 8 * MIB && heaps[1].usage == 64 << 10);

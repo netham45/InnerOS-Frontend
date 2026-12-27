@@ -49,11 +49,11 @@ void wire_destroy_shader_modules(struct wire *w, const struct wire_ids *ids, uin
 struct wire_heap {
     uint64_t size, budget, usage;
     uint32_t types;       /* the memory types that allocate from it, as bits */
-    uint32_t gpu_only;    /* those the CPU cannot reach */
+    uint32_t incoherent;  /* those the CPU can map but that are not coherent */
     int device_local;
 };
 /* the types a guest sees over lavapipe, which has one */
-enum { WIRE_TYPE_SYSTEM, WIRE_TYPE_GPU_ONLY, WIRE_TYPE_LOCAL };
+enum { WIRE_TYPE_SYSTEM, WIRE_TYPE_INCOHERENT, WIRE_TYPE_LOCAL };
 void wire_memory_query(struct wire *w, const struct wire_ids *ids, uint32_t res_id, size_t size);
 unsigned wire_memory_reply(const void *reply, size_t size, struct wire_heap heaps[16]);
 /* vkGetBufferMemoryRequirements of the buffer of wire_objects: its memoryTypeBits */

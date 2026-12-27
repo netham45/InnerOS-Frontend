@@ -875,8 +875,10 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
 - **Limits.**  SET_LIMITS gives the Vulkan heap games are told (a heap of 0 offers no Venus) and the video memory OpenGL reports, in the
   capset and in the memory-info query (patch 0203).  Games see the Vulkan limit as two heaps, as RADV reports a PC's memory (patch 0213):
   two thirds device local, one third system memory with the cached types and an uncached one.  Both are guest pages under the one limit.
-  One device-local type is not host visible, as on a PC (patch 0235): without it vkd3d-proton reports CacheCoherentUMA, and a game that then wants
-  CPU-visible depth buffers (Shadow of the Tomb Raider) gets none.  No resource lists it in its memoryTypeBits, so nobody's memory changes.
+  All types are host visible, so vkd3d-proton reports UMA and Direct3D 12 games skip copies into device-local buffers.  One device-local type is not
+  coherent (patch 0235), so it does not report CacheCoherentUMA: a game that then wants CPU-visible depth buffers (Shadow of the Tomb Raider) gets
+  none, as vkd3d-proton always refuses those.  An AMD APU on Windows gives the same two answers.  No resource lists that type in its memoryTypeBits,
+  so nobody's memory changes.
   The usage in the memory budget is the game's allocations plus what RADV holds for its devices (patch 0230), as amdgpu's is on a PC, over all contexts of
   the guest process (patch 0237, `CONTEXT_INIT` below): a Direct3D 12 game asks through DXGI, whose context has no memory of its own, and frees memory only
   when it hears that its budget is used up.

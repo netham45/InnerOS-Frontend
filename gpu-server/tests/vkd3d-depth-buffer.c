@@ -1,8 +1,9 @@
 /* A depth buffer as Shadow of the Tomb Raider makes it under Proton (Direct3D 12, vkd3d-proton), through a guest's Venus and gpud.  The game asks
  * whether the CPU's caches cover the GPU's memory (CacheCoherentUMA) and, told yes, makes every texture in memory the CPU can write to.
- * vkd3d-proton refuses that for depth buffers (E_NOTIMPL), and the game clears the one it did not get.  So: the answer must be no (vkr patch 0235: one
- * memory type is out of the CPU's reach), and a depth buffer of its own and one placed in a heap, made the way that answer asks for, must be
- * cleared and read back.
+ * vkd3d-proton refuses that for depth buffers (E_NOTIMPL), and the game clears the one it did not get.  It also asks whether the GPU shares the CPU's
+ * memory (UMA) and, told no, copies its buffers into device-local ones.  So: the answers must be yes to UMA and no to CacheCoherentUMA (vkr patch
+ * 0235: one memory type is not coherent), and a depth buffer of its own and one placed in a heap, made the way they ask for, must be cleared and
+ * read back.
  *
  * By hand: it needs vkd3d-proton built for Linux (V: its source, B: its build folder) and a Mesa Venus driver.
  *   cc -I$V/include -I$V/khronos/Vulkan-Headers/include -I$B/include -o vkd3d-depth-buffer vkd3d-depth-buffer.c -L$B/libs/d3d12 -lvkd3d-proton-d3d12 -lvkd3d-proton-d3d12core
@@ -119,7 +120,7 @@ int main(void)
     clear_and_check(depth, "a depth buffer in a heap");
     ID3D12Resource_Release(depth);
     ID3D12Heap_Release(heap);
-    if (arch.UMA || arch.CacheCoherentUMA) need(E_FAIL, "memory the CPU cannot reach");
+    if (!arch.UMA || arch.CacheCoherentUMA) need(E_FAIL, "UMA without CacheCoherentUMA");
     ID3D12CommandQueue_Release(queue);
     ID3D12Device_Release(device);
     puts("vkd3d-depth-buffer: PASS");
