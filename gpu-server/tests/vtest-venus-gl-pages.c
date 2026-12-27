@@ -399,11 +399,14 @@ int main(int argc, char **argv)
 
     close(gl);
     close(venus);
-    for (uint32_t i = 0; i < 4; i++) {                   /* once the closed contexts' devices are gone, the chunks are empty */
+    for (uint32_t i = 0; i < 128; i++) {                   /* once the closed contexts' devices are gone, the chunks are empty */
         uint32_t taken = 1;
         for (int tries = 0; tries < 400 && taken; tries++) {
-            put(anchor, 0x125, &i, 1);
-            reply(anchor, 0x125, &taken, 1);
+            const uint32_t take[] = {i, 0};
+            uint32_t answer[2];
+            put(anchor, 0x125, take, 2);
+            reply(anchor, 0x125, answer, 2);
+            taken = answer[0];
             if (taken) usleep(10000);
         }
         if (taken) {
