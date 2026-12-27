@@ -1540,7 +1540,8 @@ near-full pickup and matched notify-to-pickup, without timestamps on individual
 commands or object/seqno locks. A window still reports native thread CPU time.
 Vulkan output and per-command head/seqno publication are unchanged.
 
-The profile is **on by default** (as the pf `power_trace` is), so a slow or hung load's log already says where the ring threads spent it: one batch in 256 is timed
+The release build profile (`INNEROS_PROFILE=release`, [`env/profile.sh`](../env/profile.sh)) compiles all of this out; lanes and stream workers stay.
+In the profiled build the profile is **on by default** (as the pf `power_trace` is), so a slow or hung load's log already says where the ring threads spent it: one batch in 256 is timed
 (`gpud venus sampled_ops`/`sampled_slow`; a ring that batches rarely, the 16 KiB compile rings, is timed in full; a timed batch does not use the nested fast path
 below, so 1/256 of the main ring's batches take the generic path) and the PC sampler covers every ring (`gpud venus pc ... op=<VK_COMMAND_TYPE>`: about 125
 samples a second over all rings, each a signal to a ring thread inside a batch, reported every 10 s as the 24 hottest (ring thread, command, leaf PC) bins).

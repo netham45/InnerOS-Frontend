@@ -16,11 +16,17 @@
 #include <stdlib.h>
 #include <pthread.h>
 
+/* 0 (the release build profile): the calls into the SDK allocator are not timed. */
+#ifndef PS5WL_ALLOC_CENSUS
+#define PS5WL_ALLOC_CENSUS 1
+#endif
+
 void __real_free(void *ptr);
 size_t __real_malloc_usable_size(void *ptr);
 
 static inline bool pow2(size_t v) { return v && !(v & (v - 1)); }
 
+#if PS5WL_ALLOC_CENSUS
 /* Time spent in the SDK allocator, by request size (see ps5wl_heap_route.h).  The calls are serialised by the SDK's mutex, so a few relaxed atomics beside them cost nothing
  * the lock does not already; the ticks include the wait for it. */
 static _Atomic uint64_t rs_calls[PS5WL_ROUTE_BUCKETS], rs_ticks[PS5WL_ROUTE_BUCKETS], rs_slow[PS5WL_ROUTE_BUCKETS], rs_slow_ticks[PS5WL_ROUTE_BUCKETS], rs_max[PS5WL_ROUTE_BUCKETS],
@@ -187,6 +193,7 @@ unsigned ps5wl_route_inflight(struct ps5wl_route_inflight *out, unsigned n, uint
 	}
 	return have;
 }
+#endif
 
 
 /* 0 not started, 1 starting, 2 started. */
@@ -246,12 +253,16 @@ static bool owned_free(void *ptr, uintptr_t site)
 /* A pointer the SDK allocator made (libc's own allocations), handed back to it. */
 static void foreign_free(void *ptr)
 {
+#if PS5WL_ALLOC_CENSUS
 	const uint64_t t0 = rs_now();
 	const uintptr_t site = (uintptr_t)__builtin_return_address(0);
 	const int slot = if_enter(5, t0, site);
 	__real_free(ptr);
 	if_leave(slot);
 	rs_note(5, t0, site);
+#else
+	__real_free(ptr);
+#endif
 }
 
 static void *aligned_block(size_t alignment, size_t size)
@@ -376,8 +387,10 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 {
 	route_ready();
 	void *ptr = block_alloc(size);
+#if PS5WL_ALLOC_CENSUS
 	if (!ptr)
 		atomic_fetch_add_explicit(&rs_cxx[rs_bucket(size)], 1, memory_order_relaxed);
+#endif
 	return ptr;
 }
 

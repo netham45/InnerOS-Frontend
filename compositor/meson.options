@@ -44,8 +44,10 @@ option('display_pipe', type: 'boolean', value: false,
        description: 'Opt-in guest present -> done -> flip latency instrumentation of the compositor share (per-frame stage stamps keyed by the zero-copy present seq, log2-us histograms, a 32-frame ring, shm route, guest cursor legs, main-loop figures), printed as `display-pipe ...` lines every 15 s; compiled out by default')
 option('radv_debug', type: 'string', value: '',
   description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
+option('profiling', type: 'boolean', value: true,
+  description: 'false (the release build profile, INNEROS_PROFILE=release): no periodic CPU sampler. pf_capture and alloc_census have options of their own')
 option('alloc_census', type: 'boolean', value: true,
-  description: 'Heap accounting: every malloc/mmap of the executable (and of the Mesa DSOs built with the allocation wrappers) booked to its call site, thread and owner context (common/census), reported as pf HEAP_* records, fe/host-memory heap lines and stall dumps; on by default, false builds without')
+  description: 'Heap accounting: every malloc/mmap of the executable (and of the Mesa DSOs built with the allocation wrappers) booked to its call site, thread and owner context (common/census), reported as pf HEAP_* records, fe/host-memory heap lines and stall dumps; on by default, false builds without (the process heap itself stays)')
 option('build_version', type: 'string', value: 'dev',
   description: 'The frontend release tag, printed in the first log line and every minute (ps5wl identity); CI passes the tag')
 option('build_commit', type: 'string', value: '',

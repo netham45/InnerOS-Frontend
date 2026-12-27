@@ -1,0 +1,20 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0236] vkr: the release build profile does not time the ring
+
+A command the ring thread runs itself is timed with two TSC reads for a log line (venus_inline_note).
+PS5WL_PROFILING=0 (core/venus_metrics.h) leaves both out.
+
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -317,9 +317,9 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+          atomic_store_explicit(m->pc_op, op_type, memory_order_relaxed);
+       }
+       /* Every command that is not descriptor traffic is timed (two tick reads): the longest of them in a window is what the ring thread was away for (venus_inline_note). */
+-      const uint64_t inline_start = inline_timed ? venus_tick() : 0;
++      const uint64_t inline_start = PS5WL_PROFILING && inline_timed ? venus_tick() : 0;
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
+-      if (inline_timed)
++      if (PS5WL_PROFILING && inline_timed)
+          venus_inline_note(m, cmd_type, venus_tick() - inline_start);
+       /* A command that wrote a reply: the guest waits for it (vn_relax yields a syscall each round on the console), counted per window (venus_metrics replies). */
+       if (ring->encoder.cur != reply_before)

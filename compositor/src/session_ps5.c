@@ -56,9 +56,7 @@ typedef struct __stack_t stack_t;
  * not export mallctl. Never require a missing symbol just for diagnostics. */
 extern int mallctl(const char *, void *, size_t *, void *, size_t)
 		__attribute__((weak));
-#if PS5WL_ALLOC_CENSUS
 #include "backend/ps5/alloc_site.h"
-#endif
 /* Sony libc heap totals. The SDK import library exports malloc_stats_fast without a header; the argument follows the SDK's
  * SceLibcMallocManagedSize convention [INFERENCE: layout from that convention]. libc checks size/version and returns nonzero on a mismatch.
  * Also the allocator sample when mallctl is absent (D4: mallctl answered 78 in every sample). */
@@ -2354,8 +2352,8 @@ static void host_memory_sample(void) {
 		wlr_log(WLR_INFO, "census: libc-heap rc=%d system=%zu system_max=%zu inuse=%zu inuse_max=%zu", heap_rc, heap.current_system,
 				heap.max_system, heap.current_inuse, heap.max_inuse);
 	}
-	ps5wl_alloc_site_report();   /* executable allocations (compositor, wlroots, gpud, vrend) by call site */
 #endif
+	ps5wl_alloc_site_report();   /* the loaded modules, the process heap and, with the census, its allocations by call site */
 	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
 			count, page_size,
 			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],

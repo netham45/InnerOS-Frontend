@@ -226,7 +226,7 @@ void venus_profile_start(void)
     }
     /* Lanes are an execution mode, not a profiler: honour them even when the
      * Venus profiling gate is off. Only timing and PC sampling need the gate. */
-    bool profiling = true;
+    bool profiling = PS5WL_PROFILING;
 #if PS5WL_PF
     profiling = ps5pf_enabled("venus");
 #endif

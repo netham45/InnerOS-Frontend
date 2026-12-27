@@ -133,6 +133,11 @@ def main():
     pf_capture = os.environ.get('PS5WL_PF', '0')
     if pf_capture not in ('0', '1'):
         p.error('PS5WL_PF must be 0 or 1')
+    profiling = os.environ.get('PS5WL_PROFILING', '1')
+    if profiling not in ('0', '1'):
+        p.error('PS5WL_PROFILING must be 0 or 1')
+    if profiling == '0' and (a.phase_hist or a.submit_pc_profile or pf_capture == '1'):
+        p.error('PS5WL_PROFILING=0 leaves no room for --phase-hist, --submit-pc-profile or PS5WL_PF=1')
     if pf_capture == '1' and a.target != 'ps5':
         p.error('PS5WL_PF=1 requires the ps5 target')
     if timeline and a.target != 'ps5':
@@ -172,6 +177,7 @@ def main():
                 'phase_hist': a.phase_hist, 'data_root': data_root,
                 **({'timeline': True} if timeline else {}),
                 **({'pf_capture': True} if pf_capture == '1' else {}),
+                **({'profiling': False} if profiling == '0' else {}),
                 **({'draw_sections': True} if a.draw_sections else {}),
                 **({'log_fwd': True} if a.log_fwd else {}),
                 **({'capture': True} if a.capture else {})}
@@ -200,6 +206,7 @@ def main():
                 ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0') +
                 ' -DPS5WL_GPUD_SUBMIT_PC_PROFILE=' + ('1' if a.submit_pc_profile else '0') +
                 ' -DPS5WL_GPUD_PHASE_HIST=' + ('1' if a.phase_hist else '0') +
+                (' -DPS5WL_PROFILING=0 -DPS5WL_GPUD_SLOW_REQUEST=0' if profiling == '0' else '') +
                 ' -DPS5WL_GPUD_DRAW_SECTIONS=' + ('1' if a.draw_sections else '0') +
                 ' -DPS5WL_GPUD_LOG_FWD=' + ('1' if a.log_fwd else '0') +
                 ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0')]

@@ -59,6 +59,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_POWER_TRACE=' + (get_option('power_trace') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_PROFILING=' + (get_option('profiling') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_MESA_CACHE_STATS=' + (get_option('mesa_cache_stats') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_ALLOC_CENSUS=' + (get_option('alloc_census') ? '1' : '0'), '-DPS5WL_PROCESS_ALLOC=0', language: 'c')
@@ -115,26 +116,24 @@ if meson.is_cross_build()
     # every thread this executable creates registers with gpud's stall registry (fatal-signal wait report, stall sampler): thread_register.c
     sources += ['src/backend/ps5/thread_register.c']
     ps5wl_only_link_args += ['-Wl,--wrap=pthread_create']
-    # The session needs the routed heap below (flexible memory, then guest pages): without it every block would be the SDK allocator's, whose pages are wired
-    # from domain 0.
-    if not get_option('alloc_census')
-      error('-Dsession=true needs -Dalloc_census=true (the process heap: common/bigheap)')
-    endif
+    # The process heap (flexible memory, then guest pages): without it every block would be the SDK allocator's, whose pages are wired from domain 0.
+    # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
+    # relocations already bound inside the Mesa shared objects or libc.
+    # ps5wl_census.c also holds the module table that the fatal handler names code addresses with; its ledger is compiled in only with alloc_census.
+    sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', 'src/mmap_census.c',
+      '../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_bigheap_ps5.c', '../common/bigheap/ps5wl_heap_route.c', '../common/bigheap/ps5wl_slab.c']
+    includes += include_directories('../common/census', '../common/bigheap')
+    add_project_arguments('-fno-omit-frame-pointer', language: 'c')   # the fatal handler walks frames
+    ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size',
+      '-Wl,--wrap=mmap', '-Wl,--wrap=munmap', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=memalign',
+      '-Wl,--export-dynamic-symbol=ps5wl_malloc', '-Wl,--export-dynamic-symbol=ps5wl_calloc', '-Wl,--export-dynamic-symbol=ps5wl_realloc',
+      '-Wl,--export-dynamic-symbol=ps5wl_free', '-Wl,--export-dynamic-symbol=ps5wl_posix_memalign', '-Wl,--export-dynamic-symbol=ps5wl_aligned_alloc',
+      '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size',
+      '-Wl,--export-dynamic-symbol=ps5wl_guest_block_alloc', '-Wl,--export-dynamic-symbol=ps5wl_guest_block_free',
+      '-Wl,--export-dynamic-symbol=ps5wl_cxx_new', '-Wl,--export-dynamic-symbol=ps5wl_free_owned']
     if get_option('alloc_census')
-      # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
-      # relocations already bound inside the Mesa shared objects or libc.
-      sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', '../common/census/ps5wl_heap_account.c', 'src/mmap_census.c',
-        '../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_bigheap_ps5.c', '../common/bigheap/ps5wl_heap_route.c', '../common/bigheap/ps5wl_slab.c']
-      includes += include_directories('../common/census', '../common/bigheap')
-      add_project_arguments('-fno-omit-frame-pointer', language: 'c')
-      ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size',
-        '-Wl,--wrap=mmap', '-Wl,--wrap=munmap', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=memalign',
-        '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module',
-        '-Wl,--export-dynamic-symbol=ps5wl_malloc', '-Wl,--export-dynamic-symbol=ps5wl_calloc', '-Wl,--export-dynamic-symbol=ps5wl_realloc',
-        '-Wl,--export-dynamic-symbol=ps5wl_free', '-Wl,--export-dynamic-symbol=ps5wl_posix_memalign', '-Wl,--export-dynamic-symbol=ps5wl_aligned_alloc',
-        '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size',
-        '-Wl,--export-dynamic-symbol=ps5wl_guest_block_alloc', '-Wl,--export-dynamic-symbol=ps5wl_guest_block_free',
-        '-Wl,--export-dynamic-symbol=ps5wl_cxx_new', '-Wl,--export-dynamic-symbol=ps5wl_free_owned']
+      sources += ['../common/census/ps5wl_heap_account.c']
+      ps5wl_only_link_args += ['-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module']
     endif
     includes += include_directories(fs.parent(get_option('rammap_c')))
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)

@@ -49,28 +49,32 @@ runs:
             pf_capture=${PS5WL_PF:-1}
             [[ "$pf_capture" == 0 || "$pf_capture" == 1 ]]
             echo "PS5WL_PF=$pf_capture" >> "$GITHUB_ENV"
+            # The release build profile (env/profile.sh) has cache families of its own: the registry keeps the newest entries of each, and a
+            # compiler seed holds one profile's objects. The native Mesa tools are the same in both.
+            family= seed=cc-v2
+            if [[ "${INNEROS_PROFILE:-profiled}" == release ]]; then family=release- seed=cc-v2r; fi
             # Pins per artefact: the lock file as a whole is never hashed.
             pins() { jq -cS --argjson in "$1" --argjson names "$2" '[.dependencies[] | select((.name | IN($names[])) == $in)]' deps/versions.lock.json; }
             base_pins=$(pins false '["virglrenderer","libepoxy","vulkan-tools","llvm"]')
             mesa_pins=$(pins true '["mesa","pacbrew-mesa","vulkan-tools","llvm"]')
             base=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$BASE_RECIPE" "$base_pins" "$PS5WL_DATA_ROOT" "$pf_capture" | sha256sum | cut -d' ' -f1)
-            recipe=$(printf '%s\n' "$base" "$MESA_RECIPE" "$mesa_pins" "$PS5WL_GPU_TIMELINE" | sha256sum | cut -d' ' -f1)
+            recipe=$(printf '%s\n' "$base" "$MESA_RECIPE" "$mesa_pins" "$PS5WL_GPU_TIMELINE" "${PS5WL_HEAP_ACCOUNTING:-1}" | sha256sum | cut -d' ' -f1)
             paths=$'build/host/sysroot\nbuild/host/sources\nbuild/ps5/sysroot\nbuild/ps5/cross.ini\nbuild/ps5/native.ini\nbuild/ps5/runtime\nbuild/ps5/pulseaudio\nbuild/mesa/sources\nbuild/mesa/tools\nbuild/mesa/ps5'
             cap=300000000
             native=$(printf '%s\n' "$image_id" 'mesa-native' | sha256sum | cut -d' ' -f1)
             cross=$(printf '%s\n' "$image_id" "$SDK_PIN" 'prospero-freebsd' | sha256sum | cut -d' ' -f1)
             {
               echo "FRONTEND_NATIVE_SEED=cc-v2-frontend-mesa-$platform-$native-"
-              echo "FRONTEND_PS5_SEED=cc-v2-frontend-ps5-$platform-$cross-"
-              echo "FRONTEND_BASE_KEY=frontend-ps5-base-v3-$base"
+              echo "FRONTEND_PS5_SEED=$seed-frontend-ps5-$platform-$cross-"
+              echo "FRONTEND_BASE_KEY=frontend-ps5-${family}base-v3-$base"
               printf 'FRONTEND_BASE_PATHS<<EOF\n%s\nEOF\n' $'build/host/sysroot\nbuild/host/sources\nbuild/ps5/sysroot\nbuild/ps5/cross.ini\nbuild/ps5/native.ini\nbuild/ps5/pulseaudio'
-              echo "FRONTEND_GPUD_SEED=cc-v2-frontend-gpud-$platform-$cross-"
+              echo "FRONTEND_GPUD_SEED=$seed-frontend-gpud-$platform-$cross-"
             } >> "$GITHUB_ENV"
             make sdk
             ;;
           *) exit 2 ;;
         esac
-        printf 'FRONTEND_DEPS_KEY=frontend-%s-deps-v%s-%s\nFRONTEND_DEPS_CAP=%s\nFRONTEND_DEPS_PATHS<<EOF\n%s\nEOF\n' "${PROFILE%-ci}" "$deps_version" "$recipe" "$cap" "$paths" >> "$GITHUB_ENV"
+        printf 'FRONTEND_DEPS_KEY=frontend-%s-%sdeps-v%s-%s\nFRONTEND_DEPS_CAP=%s\nFRONTEND_DEPS_PATHS<<EOF\n%s\nEOF\n' "${PROFILE%-ci}" "${family:-}" "$deps_version" "$recipe" "$cap" "$paths" >> "$GITHUB_ENV"
     - name: Restore Frontend dependency outputs
       if: inputs.mode == 'prepare'
       id: deps

@@ -123,6 +123,9 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||
         { echo 'PS5WL_PROFILE must be 0 or 1' >&2; exit 2; }
     args+=("-Dprofile=$([[ ${PS5WL_PROFILE:-0} == 1 ]] && echo true || echo false)")
+    [[ ${PS5WL_PROFILING:-1} == 0 || ${PS5WL_PROFILING:-1} == 1 ]] ||
+        { echo 'PS5WL_PROFILING must be 0 or 1' >&2; exit 2; }
+    args+=("-Dprofiling=$([[ ${PS5WL_PROFILING:-1} == 1 ]] && echo true || echo false)")
     [[ ${PS5WL_PF:-0} == 0 || ${PS5WL_PF:-0} == 1 ]] ||
         { echo 'PS5WL_PF must be 0 or 1' >&2; exit 2; }
     args+=("-Dpf_capture=$([[ ${PS5WL_PF:-0} == 1 ]] && echo true || echo false)")
@@ -133,7 +136,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}" "-Dradv_debug=${PS5WL_RADV_DEBUG:-}")
     args+=("-Ddisplay_pipe=${PS5WL_DISPLAY_PIPE:-false}")
-    args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-true}")   # heap accounting by thread/owner/module (common/census), on in releases; PS5WL_ALLOC_CENSUS=false for a build without
+    args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-true}")   # heap accounting by thread/owner/module (common/census), on in profiled builds; PS5WL_ALLOC_CENSUS=false for a build without
     args+=("-Dflip_timing=${PS5WL_FLIP_TIMING:-false}")
     # The identity line of the log (src/build_identity.h); every option set explicitly, Meson retains omitted prior ones.
     args+=("-Dbuild_version=${PS5WL_BUILD_VERSION:-dev}" "-Dbuild_commit=${PS5WL_BUILD_COMMIT:-}" "-Dcore_tag=${PS5WL_CORE_TAG:-unknown}" "-Dcore_blob_sha=${PS5WL_CORE_BLOB_SHA:-}")

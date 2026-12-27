@@ -5,6 +5,8 @@ if [[ $# == 0 ]]; then set -- bash; fi
 if [[ ${PS5WL_BUILD_ENV:-} == 1 ]]; then
     exec "$@"
 fi
+# The build profile sets the PS5WL_ switches that go into the container.
+if [[ -n ${INNEROS_PROFILE:-} ]]; then source "$repo/env/profile.sh"; fi
 command -v podman >/dev/null || { echo 'env/run requires rootless Podman' >&2; exit 1; }
 # Host Python only reads bootstrap metadata; all compilation runs in the image.
 readarray -t config < <(python3 - "$repo/env/env.lock.json" "$repo/env/Containerfile" <<'PY'

@@ -8,6 +8,11 @@
 
 #include "venus_place.h"
 
+/* 0 (the release build profile, INNEROS_PROFILE=release): the Venus rings are neither timed nor sampled. */
+#ifndef PS5WL_PROFILING
+#define PS5WL_PROFILING 1
+#endif
+
 #define VENUS_INTERVAL_NS UINT64_C(15000000000)
 /* Per-context native queue progress, read without taking renderer locks. */
 struct venus_sparse_stats {
@@ -148,6 +153,7 @@ static inline uint64_t venus_tick_cpu(unsigned *cpu)
  * sibling or a migration a capture could not see before). Slot VENUS_CPU_SLOTS - 1 also takes every CPU number past it. */
 static inline void venus_cpu_note(struct venus_metrics *m, unsigned cpu, uint64_t ticks, uint32_t bytes)
 {
+    if (!PS5WL_PROFILING) return;
     struct venus_cpu_stat *s = &m->cpu[cpu < VENUS_CPU_SLOTS ? cpu : VENUS_CPU_SLOTS - 1];
     s->batches++;
     s->ticks += ticks;
@@ -157,6 +163,7 @@ static inline void venus_cpu_note(struct venus_metrics *m, unsigned cpu, uint64_
 
 static inline void venus_span_add(struct venus_span *span, uint64_t elapsed)
 {
+    if (!PS5WL_PROFILING) return;
     span->count++;
     span->ticks += elapsed;
     if (elapsed > span->max) span->max = elapsed;

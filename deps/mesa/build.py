@@ -183,8 +183,7 @@ def main():
         options_scanout = '-DPS5WL_PS5_SCANOUT=1'
         if os.environ.get('PS5WL_GPU_TIMELINE') == '1':
             options_scanout += ' -DPS5WL_GPU_TIMELINE=1'
-        if pf_capture == '1':
-            options_scanout += ' -DPS5WL_PF=1 -I' + shlex.quote(str(ROOT / 'common/ps5log'))
+        pf_flags = ' -DPS5WL_PF=1 -I' + shlex.quote(str(ROOT / 'common/ps5log'))
     else:
         options_scanout = None
     if args.target == 'prepare':
@@ -236,6 +235,8 @@ def main():
         else:
             options += ['-Dradv-u_trace=false']
     census_dso = bool(args.profile_dso_alloc)
+    wrap_dso = False
+    id_options = None
     if args.target == 'host-model':
         if args.driver != 'radv':
             parser.error('host-model requires --driver=radv')
@@ -269,23 +270,31 @@ def main():
                        not x.startswith(('-Dc_args=', '-Dcpp_args='))]
             # heap accounting (common/census + the pf HEAP_* records): the production PS5 RADV/Zink build carries the DSO allocation wrappers too, so the heap of
             # libvulkan/libgallium/libEGL is booked to the thread and Venus context that allocated it.  The wrapper reports to the payload's exports (weak: a payload
-            # without them just does not report).  PS5WL_HEAP_ACCOUNTING=0 builds without; --profile-dso-alloc is the separate prefix for the census compositor.
+            # without them just does not report).  PS5WL_HEAP_ACCOUNTING=0 (the release build profile) leaves out the reports and keeps the process heap;
+            # --profile-dso-alloc is the separate prefix for the census compositor.
+            wrap_dso = True
             census_dso = census_dso or os.environ.get('PS5WL_HEAP_ACCOUNTING', '1') == '1'
             # census build: the DSO wrapper walks the frame-pointer chain of the allocating Mesa function
-            frame = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls' if census_dso else ''
-            options += ['-Dc_args=' + options_scanout + frame,
-                        '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + options_scanout + frame]
+            frame_flags = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls'
+
+            def flags(pf, frame):
+                extra = options_scanout + (pf_flags if pf else '') + (frame_flags if frame else '')
+                return ['-Dc_args=' + extra, '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + extra]
+            # No profiling flag can change a shader binary, so the shader cache ids are always those of the profiled build: a user who changes from one
+            # build profile to the other keeps the shader caches.
+            id_options = options + flags(True, True)
+            options += flags(pf_capture == '1', census_dso)
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
     if args.driver == 'radv' and args.target in ('host-model', 'ps5'):
         # The cache id covers what can change a shader binary, not every patch byte (deps/mesa/cache_id.py).
-        options += cache_id_options(src, args.target, options, env)
+        options += cache_id_options(src, args.target, id_options or options, env)
     name = ('ps5-alloc-site' if args.profile_dso_alloc else
             'host-model' if args.target == 'host-model' else
             target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
-    if census_dso:
+    if wrap_dso:
         # Only the shared Mesa links get the wrapper object (cross/compiler.sh).  Its references to the compositor's exports (census events, the
         # big-heap allocator ps5wl_malloc & co.) are weak: a payload without them loads, does not report, and keeps every DSO allocation on the SDK
         # allocator; so the links keep --no-undefined.
@@ -293,7 +302,7 @@ def main():
         sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
         # -fexceptions: a full payload heap throws std::bad_alloc out of the wrapped operator new, through the wrapper's frame.
         run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fexceptions', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
-             '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=1', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
+             '-DPS5WL_DSO_CENSUS=' + str(int(census_dso)), '-DPS5WL_DSO_ROUTE=1', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
         env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
         # The C++ operator new / delete forms the SDK exports (libSceLibcInternal) are wrapped too: ps5_alloc_dso_wrap.c sends a `new` to the payload's heaps (std::bad_alloc when they are full) and
         # every delete form first asks whether the block is the payload's.  All delete forms must be here: a slab block must never reach an unwrapped one.
@@ -303,7 +312,8 @@ def main():
                       '_ZdlPvSt11align_val_tRKSt9nothrow_t', '_ZdaPvSt11align_val_tRKSt9nothrow_t', '_ZdlPvmRKSt9nothrow_t', '_ZdaPvmRKSt9nothrow_t',
                       '_ZdlPvmSt11align_val_t', '_ZdaPvmSt11align_val_t']
         env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = ','.join(
-            ['malloc', 'calloc', 'realloc', 'free', 'posix_memalign', 'aligned_alloc', 'memalign', 'malloc_usable_size', 'mmap', 'munmap'] + cxx_new + cxx_delete)
+            ['malloc', 'calloc', 'realloc', 'free', 'posix_memalign', 'aligned_alloc', 'memalign', 'malloc_usable_size'] +
+            (['mmap', 'munmap'] if census_dso else []) + cxx_new + cxx_delete)
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':

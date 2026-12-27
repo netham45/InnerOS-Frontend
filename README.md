@@ -62,8 +62,14 @@ and separate host/PS5 dependency snapshots in
 authenticated apt package selection. The PS5 snapshot is taken before Core
 selection; the workflow still builds the compositor against the selected
 Core and checks its seal and receipts before publishing the snapshot.
-Profiling release builds default to `PS5WL_PF=1`; `PS5WL_PF=0` excludes
-profiling at compile time. At runtime the launcher passes `INNEROS_PF` as a
+Every release has two builds of the frontend: `INNEROS_PROFILE=profiled` and
+`INNEROS_PROFILE=release`, which has no profiling compiled in. [`env/profile.sh`](env/profile.sh)
+sets the switches of each; `INNEROS_PROFILE=release env/run ...` builds one locally.
+[What a profile leaves out](https://github.com/netham45/InnerOS-Kernel/blob/master/docs/BUILD_PROFILES.md)
+is listed in InnerOS-Kernel. Both have the same shader cache ids. The release build's
+files have the prefix `release-` in the GitHub release.
+
+In a profiled build the launcher passes `INNEROS_PF` at runtime as a
 comma-separated list of enabled sources. Unset means all enabled; an empty
 string means all disabled. Frontend sources are `comp` (compositor records),
 `gpud` (server and virgl records, including lane drains), `radv` (GPU

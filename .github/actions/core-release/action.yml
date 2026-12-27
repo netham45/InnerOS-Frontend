@@ -7,6 +7,9 @@ inputs:
   token:
     description: Optional Contents read token for the private Kernel repository
     required: false
+  profile:
+    description: Build profile of the core, profiled or release (its assets have the prefix release-, which the staged files lose)
+    default: profiled
 runs:
   using: composite
   steps:
@@ -14,9 +17,11 @@ runs:
       shell: bash
       env:
         CORE_TAG: ${{ inputs.tag }}
+        PROFILE: ${{ inputs.profile }}
       run: |
-        # The blob is a pure function of the Kernel tag.
-        echo "key=frontend-core-v1-$(printf '%s' "$CORE_TAG" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        # The blob is a pure function of the Kernel tag and the profile.
+        case $PROFILE in profiled) family=frontend-core-v1 ;; release) family=frontend-core-release-v1 ;; *) exit 2 ;; esac
+        echo "key=$family-$(printf '%s' "$CORE_TAG" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
         echo 'paths<<EOF
         build/core-release/lkl-core-ps5.blob
         build/core-release/abi-seal.json
@@ -40,13 +45,17 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         RUN_TOKEN: ${{ inputs.token || github.token }}
         GH_HOST: github.com
+        PROFILE: ${{ inputs.profile }}
       shell: bash
       run: |
         core=build/core-release
-        assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
-                core.manifest.json frontend-session-src.tar.gz)
+        prefix=
+        artifact=inneros-core
+        if [[ "$PROFILE" == release ]]; then prefix=release- artifact=inneros-core-release; fi
+        assets=("$prefix"{lkl-core-ps5.blob,abi-seal.json,core-abi-headers.tar.gz,core.manifest.json}
+                frontend-session-src.tar.gz)
         if [[ "$CORE_TAG" == run-* ]]; then
-          GH_TOKEN="$RUN_TOKEN" gh run download "${CORE_TAG#run-}" --repo "$CORE_REPO" --name inneros-core --dir "$core"
+          GH_TOKEN="$RUN_TOKEN" gh run download "${CORE_TAG#run-}" --repo "$CORE_REPO" --name "$artifact" --dir "$core"
           GH_TOKEN="$RUN_TOKEN" gh run download "${CORE_TAG#run-}" --repo "$CORE_REPO" --name inneros-loader --dir "$core"
         elif [[ -n "$GH_TOKEN" ]]; then
           patterns=()
@@ -60,6 +69,9 @@ runs:
               --output "$core/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
           done
         fi
+        if [[ -n "$prefix" && "$CORE_TAG" != run-* ]]; then
+          for file in "$core/$prefix"*; do mv "$file" "$core/${file##*/"$prefix"}"; done
+        fi
     - name: Publish the Core release assets to the CI cache
       if: steps.cache.outputs.hit != 'true'
       uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
@@ -71,11 +83,14 @@ runs:
     - name: Unpack and verify the pinned Core release
       env:
         CORE_REPO: netham45/InnerOS-Kernel
+        PROFILE: ${{ inputs.profile }}
       shell: bash
       run: |
         core=build/core-release
         inputs=build/ps5/session-inputs
-        jq -e --arg repo "$CORE_REPO" '.repo == $repo and (.commit | test("^[0-9a-f]{40}$"))' "$core/core.manifest.json" >/dev/null
+        # A core from before the profiles is a profiled one.
+        jq -e --arg repo "$CORE_REPO" --arg profile "$PROFILE" \
+          '.repo == $repo and (.commit | test("^[0-9a-f]{40}$")) and (.profile // "profiled") == $profile' "$core/core.manifest.json" >/dev/null
         tar -xzf "$core/core-abi-headers.tar.gz" -C "$core"
         mkdir -p "$inputs" "$core/ps5"
         tar -xzf "$core/frontend-session-src.tar.gz" -C "$inputs"

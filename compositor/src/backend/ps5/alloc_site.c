@@ -119,6 +119,7 @@ bool ps5wl_host_heap_on_guest_pages(void) {
 	return own.units || device.units;
 }
 
+#if PS5WL_ALLOC_CENSUS
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
 	if (!ptr) return;
 	uintptr_t pcs[PS5WL_CENSUS_DEPTH];
@@ -126,6 +127,11 @@ static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
 	const size_t usable = ps5wl_malloc_usable_size((void *)ptr);
 	ps5wl_census_alloc(ptr, usable ? usable : size, pcs);
 }
+static inline void note_free(const void *ptr) { if (ptr) ps5wl_census_free(ptr); }
+#else
+static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) { (void)ptr; (void)size; (void)frame; }
+static inline void note_free(const void *ptr) { (void)ptr; }
+#endif
 
 size_t __wrap_malloc_usable_size(void *ptr) { return ps5wl_malloc_usable_size(ptr); }
 __attribute__((noinline)) void *__wrap_malloc(size_t size) {
@@ -142,13 +148,13 @@ __attribute__((noinline)) void *__wrap_realloc(void *old, size_t size) {
 	void *ptr = ps5wl_realloc(old, size);
 	/* A failed nonzero resize leaves old live; a zero-size NULL result consumes old on this FreeBSD allocator. */
 	if (ptr || size == 0) {
-		if (old) ps5wl_census_free(old);
+		note_free(old);
 		note_alloc(ptr, size, (uintptr_t)__builtin_frame_address(0));
 	}
 	return ptr;
 }
 __attribute__((noinline)) void __wrap_free(void *ptr) {
-	if (ptr) ps5wl_census_free(ptr);
+	note_free(ptr);
 	ps5wl_free(ptr);
 }
 __attribute__((noinline)) int __wrap_posix_memalign(void **out, size_t alignment, size_t size) {
@@ -167,6 +173,7 @@ __attribute__((noinline)) void *__wrap_memalign(size_t alignment, size_t size) {
 	return ptr;
 }
 
+#if PS5WL_ALLOC_CENSUS
 /* mmap_census.c (always built into the session payload) keeps the executable-made-mapping table the vmmap sampler joins with; with the census on
  * its __wrap_mmap/__wrap_munmap are compiled out (one definition) and these feed both. */
 __attribute__((noinline)) void *__wrap_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset) {
@@ -198,11 +205,11 @@ void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintp
 		note_alloc(new_ptr, size, frame);
 		break;
 	case PS5WL_REALLOC:
-		if (old_ptr) ps5wl_census_free(old_ptr);
+		note_free(old_ptr);
 		note_alloc(new_ptr, size, frame);
 		break;
 	case PS5WL_FREE:
-		if (old_ptr) ps5wl_census_free(old_ptr);
+		note_free(old_ptr);
 		break;
 	case PS5WL_ANON_MMAP:
 		if (new_ptr && size) {
@@ -221,6 +228,7 @@ void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintp
 void ps5wl_alloc_site_dso_module(const void *ehdr) {
 	ps5wl_census_module_from_elf(ehdr, "dso");
 }
+#endif
 
 static void emit(void *ctx, const char *line) {
 	(void)ctx;
@@ -249,8 +257,10 @@ void ps5wl_alloc_site_report(void) {
 		emit(NULL, module_line);
 		modules_logged++;
 	}
+#if PS5WL_ALLOC_CENSUS
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
+#endif
 	static const char *const heap_names[3] = { "flexible", "guest", "device" };
 	struct ps5wl_bigheap_stats heap_stats[3];
 	ps5wl_bigheap_stats(ps5wl_bigheap_flexible, &heap_stats[0]);
@@ -280,6 +290,7 @@ void ps5wl_alloc_site_report(void) {
 		(unsigned long long)s.double_frees,
 		(unsigned long long)s.span_reused, (unsigned long long)(s.pool_spans * (PS5WL_SLAB_SPAN >> 10)));
 	emit(NULL, line);
+#if PS5WL_ALLOC_CENSUS
 	/* What still reaches the SDK allocator's one mutex, and the TSC ticks inside it (the wait for the mutex included): the cost the Venus compile rings pay per size class. */
 	struct ps5wl_route_stats r;
 	ps5wl_route_stats_get(&r);
@@ -352,6 +363,7 @@ void ps5wl_alloc_site_report(void) {
 			emit(NULL, line);
 		}
 	}
+#endif
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
 	for (unsigned h = 0; h < 3; h++) {

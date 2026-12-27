@@ -26,8 +26,15 @@ env:
   # Runtime setting for the launcher, not a compiled-in socket path.
   INNEROS_RUNTIME_DIR: /data/inneros/run/sock
 
+# Every tag builds two profiles (InnerOS-Kernel docs/BUILD_PROFILES.md): profiled, and release without any profiling, each against the
+# kernel release's core of the same profile. In the published release the files of the release profile have the same names with
+# "release-" before them.
 jobs:
   compositor:
+    name: compositor (${{ matrix.profile }})
+    strategy:
+      matrix:
+        profile: [profiled, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     permissions:
@@ -37,14 +44,16 @@ jobs:
       CORE_REPO: netham45/InnerOS-Kernel
       PS5WL_ZC_TRACE: 'false'
       PS5WL_GPUD_HOST3D: '1'
-      # On in every build: the per-request phase, vrend fence and virgl-lock histograms are the SotTR frame-time breakdown (about 0.1-0.5 us per request, see gpud_phase_hist.h).
-      PS5WL_GPUD_PHASE_HIST: '1'
-      # vrend draw-section timing (phase-hist draw-sections line; about 7 rdtsc per draw) to split the per-draw cost in heavy loads.
-      PS5WL_GPUD_DRAW_SECTIONS: '1'
+      INNEROS_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Set the switches of the build profile
+        run: |
+          before=$(compgen -e PS5WL_)
+          . env/profile.sh
+          comm -13 <(sort <<< "$before") <(compgen -e PS5WL_ | sort) | while read -r name; do echo "$name=${!name}"; done | tee -a "$GITHUB_ENV"
       - name: Free space for the cross-build
         # Detached: a cache-hit build needs little disk, and an uncached one runs long enough for this
         # to finish underneath it (it took 87 s in the foreground of every run).
@@ -91,6 +100,7 @@ jobs:
         with:
           tag: ${{ env.CORE_TAG }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
+          profile: ${{ matrix.profile }}
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
@@ -174,6 +184,7 @@ jobs:
           manifest = {
               'repo': os.environ['GITHUB_REPOSITORY'],
               'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'profile': os.environ['INNEROS_PROFILE'],
               'files': files,
               'features': features,
               'build_inputs': {
@@ -198,7 +209,9 @@ jobs:
           }
           (output / 'frontend.manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           PY
-      # A changed id empties every user's shader cache. A release that means to says so: the tagged commit's
+      - name: Verify that the build is of its profile
+        run: python3 .github/check_profile.py "$INNEROS_PROFILE" "$RUNNER_TEMP/frontend-release"
+      # Both profiles have the same ids. A changed id empties every user's shader cache. A release that means to says so: the tagged commit's
       # message has the line "Shader-cache-reset: intended" (manual runs: the cache_reset_intended input).
       # It also records the new ids in that file; a manual run of the same source prints them.
       - name: Check the shader cache ids against env/shader-cache-ids.json
@@ -207,7 +220,7 @@ jobs:
         run: python3 .github/shader_cache_ids.py "$RUNNER_TEMP/frontend-release"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inneros-frontend
+          name: ${{ matrix.profile == 'release' && 'inneros-frontend-release' || 'inneros-frontend' }}
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
       - uses: ./.github/actions/ci-dependencies
@@ -227,7 +240,13 @@ jobs:
         with:
           name: inneros-frontend
           path: release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: inneros-frontend-release
+          path: release-profile
       - name: Publish the frontend release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease -- "$GITHUB_REF_NAME" release/*
+        run: |
+          for file in release-profile/*; do mv "$file" "release/release-${file##*/}"; done
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease -- "$GITHUB_REF_NAME" release/*

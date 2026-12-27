@@ -12,6 +12,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* 0 (the release build profile): only the module table, which the fatal handler resolves code addresses with. */
+#ifndef PS5WL_ALLOC_CENSUS
+#define PS5WL_ALLOC_CENSUS 1
+#endif
+
 #define SHARDS 64u
 #define SLOTS_PER_SHARD (1u << 15)
 #define SHARD_FULL_AT (SLOTS_PER_SHARD / 4u * 3u)
@@ -65,14 +70,36 @@ struct class_counter {
     char pad[48];
 };
 
+static struct mod modules[MAX_MODULES];
+static atomic_uint module_count, module_lock;
+
+static inline void cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static inline int trylock(atomic_uint *l)
+{
+    for (unsigned i = 0; i < LOCK_SPINS; ++i) {
+        unsigned expected = 0;
+        if (atomic_compare_exchange_weak_explicit(l, &expected, 1, memory_order_acquire, RELAXED))
+            return 1;
+        cpu_pause();
+    }
+    return 0;
+}
+
+static inline void unlock(atomic_uint *l) { atomic_store_explicit(l, 0, memory_order_release); }
+
+#if PS5WL_ALLOC_CENSUS
 static struct shard shards[SHARDS];
 static struct site sites[SITES];
 static struct seg segs[MAP_SEGS];
 static atomic_uint seg_lock;
 static struct class_counter classes[PS5WL_CENSUS_CLASSES];
 static struct class_counter xclasses[PS5WL_CENSUS_CLASSES];   /* cross-thread frees by size class (cumulative) */
-static struct mod modules[MAX_MODULES];
-static atomic_uint module_count, module_lock;
 static atomic_flag reporting = ATOMIC_FLAG_INIT;
 static atomic_ullong missed_lock, table_full, site_full, unmatched_free, replaced, xfree_n, xfree_bytes;
 
@@ -157,26 +184,6 @@ static inline uint32_t thread_tag(void)
     atomic_fetch_add_explicit(&tslot_full, 1, RELAXED);
     return 0;
 }
-
-static inline void cpu_pause(void)
-{
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#endif
-}
-
-static inline int trylock(atomic_uint *l)
-{
-    for (unsigned i = 0; i < LOCK_SPINS; ++i) {
-        unsigned expected = 0;
-        if (atomic_compare_exchange_weak_explicit(l, &expected, 1, memory_order_acquire, RELAXED))
-            return 1;
-        cpu_pause();
-    }
-    return 0;
-}
-
-static inline void unlock(atomic_uint *l) { atomic_store_explicit(l, 0, memory_order_release); }
 
 static inline unsigned class_of(size_t usable)
 {
@@ -475,6 +482,8 @@ void ps5wl_census_map(const void *addr, size_t len, const uintptr_t pcs[PS5WL_CE
     atomic_fetch_add_explicit(&s->alloc_bytes, len, RELAXED);
 }
 
+#endif /* PS5WL_ALLOC_CENSUS */
+
 /* ---- modules ---- */
 
 static void module_add(const char *name, uintptr_t base, uintptr_t end, const unsigned char *build_id, unsigned build_id_len)
@@ -632,17 +641,6 @@ unsigned ps5wl_census_modules_from_loader(void)
     return walk.added;
 }
 
-static int module_resolve(uintptr_t pc, char *out, size_t n)
-{
-    const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
-    for (unsigned i = 0; i < mc; ++i)
-        if (pc >= modules[i].base && pc < modules[i].end) {
-            snprintf(out, n, "%s+0x%llx", modules[i].name, (unsigned long long)(pc - modules[i].base));
-            return 1;
-        }
-    return 0;
-}
-
 int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset)
 {
     const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
@@ -655,7 +653,17 @@ int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset)
     return 0;
 }
 
+#if PS5WL_ALLOC_CENSUS
 /* ---- report ---- */
+
+static int module_resolve(uintptr_t pc, char *out, size_t n)
+{
+    const char *name;
+    uintptr_t offset;
+    if (!ps5wl_census_pc_module(pc, &name, &offset)) return 0;
+    snprintf(out, n, "%s+0x%llx", name, (unsigned long long)offset);
+    return 1;
+}
 
 struct pick {
     uint32_t site;
@@ -962,3 +970,4 @@ void ps5wl_census_reset(void)
     atomic_store(&xfree_n, 0);
     atomic_store(&xfree_bytes, 0);
 }
+#endif /* PS5WL_ALLOC_CENSUS */
