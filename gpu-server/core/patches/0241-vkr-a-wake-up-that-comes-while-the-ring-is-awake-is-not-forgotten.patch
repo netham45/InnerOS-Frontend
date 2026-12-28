@@ -10,46 +10,125 @@ sender has already seen it idle.  That sender's notification then comes to a rin
 dropped it, and slept an idle timeout after the command, which is before the driver may notify it again.  A command sent in between was never seen.  On the main ring the next
 frame's commands helped; a thread that makes pipelines has a ring of its own and sends nothing else until the answer is there.
 
-A notification now keeps the ring awake for an idle timeout from when it came.  The driver read its clock before that, so its next command either finds the ring awake or
-brings a notification.  Upstream's renderer has the same gap.
+The ring sleeps when it always did.  After a notification that came later than its last work it looks at the tail once more, an idle timeout after that notification, with its
+idle bit set all the while.  The driver read its clock before that, so a command after the look brings a notification.  Upstream's renderer has the same gap.
 
 Test: tests/venus-ring-head.c (late_notification).
 ---
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -547,6 +547,22 @@
+@@ -6,6 +6,7 @@
+ #include "vkr_ring.h"
+ 
+ #include <stdio.h>
++#include <pthread.h>
+ #include <sys/resource.h>
+ #include <time.h>
+ 
+@@ -101,6 +102,21 @@
+    ring->dispatch.decoder = (struct vn_cs_decoder *)&ring->decoder;
+ }
+ 
++/* Its timed waits count by CLOCK_MONOTONIC: a change of the wall clock must not make a ring oversleep. */
++static int
++vkr_ring_cond_init(cnd_t *cond)
++{
++   pthread_condattr_t attr;
++   int ret = pthread_condattr_init(&attr);
++   if (ret)
++      return ret;
++   ret = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++   if (!ret)
++      ret = pthread_cond_init(cond, &attr);
++   pthread_condattr_destroy(&attr);
++   return ret;
++}
++
+ struct vkr_ring *
+ vkr_ring_create(const struct vkr_ring_layout *layout,
+                 struct vkr_context *ctx,
+@@ -140,7 +156,7 @@
+    if (mtx_init(&ring->mutex, mtx_plain) != thrd_success)
+       goto err_mtx_init;
+ 
+-   if (cnd_init(&ring->cond) != thrd_success)
++   if (vkr_ring_cond_init(&ring->cond))
+       goto err_cond_init;
+ 
+    return ring;
+@@ -547,6 +563,40 @@
        vkr_ring_flush_head(ring, ctx, streams);
  }
  
-+/* A notification that came while the ring was awake keeps it awake for an idle timeout from when it came.  The driver sees the ring idle and notifies it, but not again for that
-+ * long (Mesa's vn_ring_submit_internal; it reads its clock before the notification leaves).  The ring may have found that command by itself, just before it slept: then the
-+ * notification comes later, and a ring that slept again by the command's time would not hear of the next one, and a guest thread that waits for its answer waited for good. */
-+static bool
-+vkr_ring_notified(struct vkr_ring *ring, uint64_t *last_submit)
++/* Until when the ring must look for commands by itself, in ticks; 0: it need not.  A notification that came after its last work found it awake: the driver sees the ring idle
++ * and notifies it, but not again for an idle timeout (Mesa's vn_ring_submit_internal; it reads its clock before the notification leaves).  The ring may have found that command
++ * by itself, just before it slept, and would not hear of the next one. */
++static uint64_t
++vkr_ring_late_notify(struct vkr_ring *ring, uint64_t last_submit, uint64_t idle_ticks)
 +{
 +   if (!ring->pending_notify)
-+      return false;
++      return 0;
 +   mtx_lock(&ring->mutex);
 +   ring->pending_notify = false;
-+   if ((int64_t)(ring->notify_tick - *last_submit) > 0)
-+      *last_submit = ring->notify_tick;
++   const uint64_t notified = ring->notify_tick;
 +   mtx_unlock(&ring->mutex);
++   return (int64_t)(notified - last_submit) > 0 ? notified + idle_ticks : 0;
++}
++
++/* Sleeps until then, or until a notification, with the ring's idle bit set.  False: nothing came, and whatever comes from now on brings a notification of its own.
++ * The caller holds the ring's mutex. */
++static bool
++vkr_ring_sleep_until(struct vkr_ring *ring, uint64_t until, uint64_t idle_ticks, uint64_t idle_ns)
++{
++   while (ring->started && !ring->pending_notify) {
++      const int64_t left = (int64_t)(until - venus_tick());
++      if (left <= 0)
++         return ring->buffer.cur != vkr_ring_load_tail(ring);
++      struct timespec ts;
++      clock_gettime(CLOCK_MONOTONIC, &ts);
++      const uint64_t ns = ts.tv_nsec + (uint64_t)((double)left / idle_ticks * idle_ns) + 1;
++      ts.tv_sec += ns / 1000000000;
++      ts.tv_nsec = ns % 1000000000;
++      cnd_timedwait(&ring->cond, &ring->mutex, &ts);
++   }
 +   return true;
 +}
 +
  static int
  vkr_ring_thread(void *arg)
  {
-@@ -610,7 +626,8 @@
+@@ -587,7 +637,8 @@
+ #endif
+    /* The loop keeps its time in venus_tick() units: no clock syscall per pass.
+     * The guest-supplied idle timeout is capped so the conversion cannot overflow. */
+-   const uint64_t idle_ticks = venus_ns_to_ticks(MIN2(ring->idle_timeout, UINT64_C(3600) * 1000000000));
++   const uint64_t idle_ns = MIN2(ring->idle_timeout, UINT64_C(3600) * 1000000000);
++   const uint64_t idle_ticks = venus_ns_to_ticks(idle_ns);
+    const uint64_t flush_ticks = venus_ns_to_ticks(VENUS_INTERVAL_NS);
+    uint64_t last_submit = venus_tick();
+    struct vkr_ring_poll poll;
+@@ -607,10 +658,11 @@
+       }
+       const uint64_t loop_now = venus_tick();
+       bool wait = false;
++      uint64_t late = 0;
        if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
           vkr_ring_finish_updates(ring, &metrics);
           vkr_ring_flush_head(ring, ctx, streams);
 -         ring->pending_notify = false;
-+         if (vkr_ring_notified(ring, &last_submit) && (int64_t)(loop_now - last_submit) < (int64_t)idle_ticks)
-+            continue;
++         late = vkr_ring_late_notify(ring, last_submit, idle_ticks);
           vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           wait = ring->buffer.cur == vkr_ring_load_tail(ring);
           if (!wait)
+@@ -621,7 +673,7 @@
+          TRACE_SCOPE("ring idle");
+ 
+          mtx_lock(&ring->mutex);
+-         if (ring->started && !ring->pending_notify)
++         if (ring->started && !ring->pending_notify && !(late && vkr_ring_sleep_until(ring, late, idle_ticks, idle_ns)))
+             cnd_wait(&ring->cond, &ring->mutex);
+          if (ring->pending_notify) {
+             notify_tick = ring->notify_tick;
 --- a/src/venus/vkr_ring.h
 +++ b/src/venus/vkr_ring.h
 @@ -94,7 +94,7 @@

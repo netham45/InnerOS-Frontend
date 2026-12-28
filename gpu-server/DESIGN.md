@@ -1189,9 +1189,9 @@ on. A blob with a ticket that fails all the same (the server is out of heap) is 
 ### A sleeping ring and its wake-up
 
 A ring thread sleeps after the driver's idle timeout (Mesa: 1 ms) and sets the ring's idle bit. Mesa notifies a ring it sees idle, at most once an idle timeout
-by its own clock. A notification that comes while the ring is awake therefore keeps it awake for an idle timeout from then on (patch 0241): the ring may have
-found that command by itself, and slept again before the driver may notify it once more. Each guest thread that makes pipelines has a ring of its own and
-sends nothing else until its answer is there, so one command missed was a thread that waited for good. Test: `tests/venus-ring-head.c`.
+by its own clock. A ring that had a notification while it was awake sleeps as always, but looks at the tail once more an idle timeout after that notification
+(patch 0241): it may have found that command by itself, and slept again before the driver may notify it once more. Each guest thread that makes pipelines has a
+ring of its own and sends nothing else until its answer is there, so one command missed was a thread that waited for good. Test: `tests/venus-ring-head.c`.
 
 ### The program a Vulkan context is for
 
