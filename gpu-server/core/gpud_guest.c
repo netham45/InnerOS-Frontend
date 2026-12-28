@@ -627,8 +627,8 @@ bool gpud_guest_changing(void)
 #define ARENA_DRY_NS (UINT64_C(2) * 1000000000u)                  /* after a wait in vain the next request fails at once for so long: a driver tries a refused one up to nine times */
 #define HEAP_WAIT_MS 10000u                                      /* malloc's: the guest tries a refused chunk again within 2 s */
 #define HEAP_FEEDER_MS 10u
-#define HEAP_HOLDER_MS 500u                                      /* for a block no reserve can hold, on the thread that holds the renderer's lock */
-#define HEAP_RESERVE_BLOCK (UINT64_C(32) << 20)                  /* the largest a reserve can hold (common/bigheap's PS5WL_BIGHEAP_MAX_BLOCK) */
+#define HEAP_HOLDER_MS 500u                                      /* for a block too large for the reserve, on the thread that holds the renderer's lock */
+#define HEAP_RESERVE_BLOCK (UINT64_C(16) << 20)                  /* the largest it may take of the reserve, which is 32 MiB at best */
 
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t arena_wanted_cond = PTHREAD_COND_INITIALIZER;

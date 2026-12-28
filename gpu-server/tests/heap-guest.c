@@ -264,9 +264,13 @@ static int starved(void)
     renderer_held = true;
     no_wait_block(starve_large ? 3 * MIB : 3 * MIB / 2);
     CHECK(ps5wl_gpud_heap_urgent());
-    struct timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(!malloc(40 * MIB) && since(&t0) < 1.5);      /* more than the reserve can ever hold: the others don't wait 10 s for the lock */
+    /* a 4K picture and a larger one, too much for the reserve: the others don't wait 10 s for the lock */
+    const size_t pictures[] = {3840 * 2160 * 4, 40 * MIB};
+    for (unsigned i = 0; i < 2; i++) {
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(!malloc(pictures[i]) && since(&t0) < 1.5);
+    }
     renderer_held = false;
     CHECK(!ps5wl_gpud_heap_urgent());     /* its next blocks are ordinary ones */
     CHECK(!atomic_load(&eaten));
