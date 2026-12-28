@@ -30,6 +30,14 @@ static bool takes_size(uint32_t width, uint32_t height) {
 	return false;
 }
 
+bool ps5_scanout_first_pixels(struct ps5_scanout_image *image, uint32_t width, uint32_t height) {
+	if (width > image->width || height > image->height || (width + 127) / 128 != (image->width + 127) / 128)
+		return false;
+	image->width = width;
+	image->height = height;
+	return true;
+}
+
 enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height) {
 	if (image->linear)
 		return PS5_PATH_LINEAR;

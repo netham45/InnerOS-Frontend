@@ -69,6 +69,9 @@ struct ps5_scanout_image {
 static inline size_t ps5_vo_image_bytes(uint32_t width, uint32_t height) {
 	return (size_t)((width + 127) / 128) * ((height + 127) / 128) * 65536;
 }
+/* Makes `image` its own first width x height pixels, for a picture that reaches over the display's edge. False: VideoOut would find other pixels there (it counts
+ * its rows of tiles by the width), or the image is smaller than that. */
+bool ps5_scanout_first_pixels(struct ps5_scanout_image *image, uint32_t width, uint32_t height);
 /* PS5_PATH_DIRECT when VideoOut can display the image over the whole screen in a mode of this size. */
 enum ps5_scanout_path ps5_scanout_qualify(const struct ps5_scanout_image *image, uint32_t width, uint32_t height);
 

@@ -157,6 +157,7 @@ struct ps5_zc_image {
     struct wlr_texture *texture;
     struct wl_list link;
     uint64_t handle;
+    int width, height;        /* what of the buffer the guest shows, from its first pixel on: the rest is over its display's edge */
     uint32_t pending_seq;
     uint32_t min_commit_seq;
     bool pending, failed;
@@ -261,6 +262,17 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     struct ps5_zc_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) { *error = ENOMEM; return NULL; }
     buffer->handle = handle;
+    /* The buffer is the whole image; the caller shows its first width x height pixels. */
+    if (desc[DESC_WIDTH] < width || desc[DESC_HEIGHT] < height ||
+            desc[DESC_WIDTH] > INT_MAX || desc[DESC_HEIGHT] > INT_MAX) {
+        ps5log("zero-copy descriptor refused handle=%llu: %ux%u of a %ux%u image", (unsigned long long)handle, width, height,
+            desc[DESC_WIDTH], desc[DESC_HEIGHT]);
+        *error = EINVAL;
+        free(buffer);
+        return NULL;
+    }
+    width = desc[DESC_WIDTH];
+    height = desc[DESC_HEIGHT];
     /* The wire descriptor is an untrusted claim until gpud matches every word
      * against a live export and pins it with an independent reference. */
     PCOMP_START(pf_acquire);
@@ -520,8 +532,8 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     if (image->failed || !image->buffer) return;
     PCOMP_AT(COMP_ZC_RECV, pf_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     if (image->pending || !owner->output || width <= 0 || height <= 0 ||
-            x < 0 || y < 0 || x > image->buffer->width - width ||
-            y > image->buffer->height - height) {
+            x < 0 || y < 0 || x > image->width - width ||
+            y > image->height - height) {
         PDISP_ZC_PRESENT_FAILED();
         image_fail(image, image->pending ? EBUSY : EINVAL);
         return;
@@ -551,7 +563,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
         int ow, oh, fx, fy, fw, fh;
         wlr_output_effective_resolution(owner->output, &ow, &oh);
         if (ow > 0 && oh > 0) {
-            ps5_zc_fit(image->buffer->width, image->buffer->height, ow, oh, &fx, &fy, &fw, &fh);
+            ps5_zc_fit(image->width, image->height, ow, oh, &fx, &fy, &fw, &fh);
             wlr_scene_node_set_position(&image->node->node, fx, fy);
             wlr_scene_buffer_set_dest_size(image->node, fw, fh);
         }
@@ -647,6 +659,8 @@ static void image_complete_import(struct ps5_zc_image *image, struct wlr_buffer 
                     zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
     image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
     if (!image->node) { image_fail(image, ENOMEM); return; }
+    if (image->width != buffer->width || image->height != buffer->height)
+        wlr_scene_buffer_set_source_box(image->node, &(struct wlr_fbox){ .width = image->width, .height = image->height });
     wlr_scene_node_set_enabled(&image->node->node, false);
     ZT(owner, ZT_CREATE, image->handle, 0, 0);
     ps5log("zero-copy image imported handle=%llu %ux%u extent=%zu",
@@ -698,6 +712,8 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     if (!image->resource) { free(image); wl_client_post_no_memory(client); return; }
     image->owner = owner;
     image->handle = (uint64_t)handle_lo | ((uint64_t)handle_hi << 32);
+    image->width = (int)width;
+    image->height = (int)height;
     wl_list_insert(&owner->images, &image->link);
     wl_resource_set_implementation(image->resource, &image_impl, image, image_destroy_resource);
 
