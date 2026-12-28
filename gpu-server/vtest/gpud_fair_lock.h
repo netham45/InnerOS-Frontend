@@ -8,6 +8,7 @@
 #define PS5WL_GPUD_FAIR_LOCK_H
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -21,11 +22,11 @@ struct gpud_fair_waiter {
 };
 
 struct gpud_fair_lock {
-    pthread_mutex_t m;          /* guards everything below; never held across a critical section */
+    pthread_mutex_t m;          /* guards everything below; never held across a critical section, nor around an allocation (malloc asks gpud_fair_mine) */
     bool held;
     struct gpud_fair_waiter *head, *tail;   /* the queue, oldest first */
     unsigned waiting;
-    pthread_t owner;            /* the holder and since when (CLOCK_MONOTONIC ms), for the watchdog: gpud_fair_owner() */
+    _Atomic(pthread_t) owner;   /* the holder, 0 between two of them, and since when (CLOCK_MONOTONIC ms): gpud_fair_owner(), gpud_fair_mine() */
     uint64_t owner_since_ms;
 };
 #define GPUD_FAIR_LOCK_INIT { PTHREAD_MUTEX_INITIALIZER, false, NULL, NULL, 0, 0, 0 }
@@ -50,7 +51,7 @@ static inline struct gpud_fair_waiter *gpud_fair_my_waiter(void)
 static inline void gpud_fair_take_locked(struct gpud_fair_lock *l)
 {
     l->held = true;
-    l->owner = pthread_self();
+    atomic_store_explicit(&l->owner, pthread_self(), memory_order_relaxed);
     l->owner_since_ms = gpud_fair_now_ms();
 }
 
@@ -78,16 +79,17 @@ static inline void gpud_fair_dequeue_locked(struct gpud_fair_lock *l, struct gpu
 static inline void gpud_fair_lock(struct gpud_fair_lock *l)
 {
     pthread_mutex_lock(&l->m);
-    if (!l->held) {
-        gpud_fair_take_locked(l);
+    if (l->held) {
         pthread_mutex_unlock(&l->m);
-        return;
+        struct gpud_fair_waiter *w = gpud_fair_my_waiter();     /* a thread's first allocates: its thread-local storage */
+        pthread_mutex_lock(&l->m);
+        if (l->held) {
+            gpud_fair_enqueue_locked(l, w);
+            while (!w->granted)
+                pthread_cond_wait(&w->c, &l->m);
+        }
     }
-    struct gpud_fair_waiter *w = gpud_fair_my_waiter();
-    gpud_fair_enqueue_locked(l, w);
-    while (!w->granted)
-        pthread_cond_wait(&w->c, &l->m);
-    gpud_fair_take_locked(l);       /* `held` was left set by the hand-over */
+    gpud_fair_take_locked(l);       /* `held` was left set by a hand-over */
     pthread_mutex_unlock(&l->m);
 }
 
@@ -108,14 +110,21 @@ static inline int gpud_fair_trylock(struct gpud_fair_lock *l)
 static inline bool gpud_fair_owner(struct gpud_fair_lock *l, pthread_t *owner, uint64_t *since_ms, unsigned *waiting)
 {
     pthread_mutex_lock(&l->m);
-    const bool held = l->held;
+    const pthread_t holder = atomic_load_explicit(&l->owner, memory_order_relaxed);
+    const bool held = l->held && holder;
     if (held) {
-        *owner = l->owner;
+        *owner = holder;
         *since_ms = l->owner_since_ms;
         *waiting = l->waiting;
     }
     pthread_mutex_unlock(&l->m);
     return held;
+}
+
+/* Whether this thread holds the lock.  Takes no lock: only a thread itself writes its own name there. */
+static inline bool gpud_fair_mine(struct gpud_fair_lock *l)
+{
+    return pthread_equal(atomic_load_explicit(&l->owner, memory_order_relaxed), pthread_self());
 }
 
 /* How many threads are queued (host test). */
@@ -140,7 +149,14 @@ static inline int gpud_fair_timedlock(struct gpud_fair_lock *l, unsigned timeout
         pthread_mutex_unlock(&l->m);
         return 0;
     }
-    struct gpud_fair_waiter *w = gpud_fair_my_waiter();
+    pthread_mutex_unlock(&l->m);
+    struct gpud_fair_waiter *w = gpud_fair_my_waiter();     /* as in gpud_fair_lock */
+    pthread_mutex_lock(&l->m);
+    if (!l->held) {
+        gpud_fair_take_locked(l);
+        pthread_mutex_unlock(&l->m);
+        return 0;
+    }
     gpud_fair_enqueue_locked(l, w);
     while (!w->granted) {
         clock_gettime(CLOCK_MONOTONIC, &mono);
@@ -166,6 +182,7 @@ static inline void gpud_fair_unlock(struct gpud_fair_lock *l)
 {
     pthread_mutex_lock(&l->m);
     struct gpud_fair_waiter *w = l->head;
+    atomic_store_explicit(&l->owner, (pthread_t)0, memory_order_relaxed);
     if (w) {
         gpud_fair_dequeue_locked(l, w);
         w->granted = true;              /* `held` stays set: the first waiter owns the lock from here */

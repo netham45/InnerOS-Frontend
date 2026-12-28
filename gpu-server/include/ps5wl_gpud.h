@@ -36,9 +36,9 @@ int ps5wl_gpud_reserve_stacks(void);
  * keeps out of those while others have room, so its chunks go back when it ends.  place and give_back allocate nothing, log nothing and touch no
  * thread-local storage: they run inside malloc and free, as wait and urgent do.
  * wait: until there is room for `bytes` (true), or for 10 s from the first call of a request on (*until 0).
- * urgent: there is no room for a unit, and this is the thread that takes in the guest's chunks or one it may have to wait for (the holder of the
- * renderer's lock): memory kept back for the system may serve it.  wait lets such a thread try again for 10 ms first; the one that takes in the chunks
- * never waits for them. */
+ * urgent: wait found no room for this thread's request, and it is the one that takes in the guest's chunks or one that thread may have to wait for (the
+ * holder of the renderer's lock): memory kept back for the system may serve it.  wait lets such a thread try again for 10 ms first; the one that takes in
+ * the chunks never waits for them. */
 int ps5wl_gpud_heap_range(uint64_t bytes, void **base);
 void *ps5wl_gpud_heap_place(size_t bytes, bool own);
 void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own);

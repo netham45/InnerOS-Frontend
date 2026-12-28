@@ -433,6 +433,17 @@ static void test_arena(void)
     ps5wl_arena_free(b, 300 * MIB);
     (void)take_back(SPARE_ALL, given);
     renderer_stays = false;
+    /* with no chunk coming, a driver's thread waits once: it tries a refused upload up to nine times */
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == ENOMEM);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    assert(t1.tv_sec - t0.tv_sec + (t1.tv_nsec - t0.tv_nsec) / 1e9 > 1.5);
+    for (unsigned i = 0; i < 8; i++) assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == ENOMEM);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(t0.tv_sec - t1.tv_sec + (t0.tv_nsec - t1.tv_nsec) / 1e9 < 0.5);
+    assert(give_wanted(given, 384) > 0);
+    (void)take_back(SPARE_ALL, given);
     /* a driver's thread without the lock waits, bounded, for the chunks it asked for (a 4K picture's upload was refused with 4 GiB free in Linux) */
     pthread_t giver;
     assert(!pthread_create(&giver, NULL, give_later, given));

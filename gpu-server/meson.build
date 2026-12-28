@@ -216,6 +216,7 @@ if not meson.is_cross_build()
       override_options: ['b_ndebug=false'], include_directories: [inc, bigheap_inc], dependencies: threads)
     test('heap-guest', heap_guest, timeout: 150)
     test('heap-guest-starved', heap_guest, args: ['starved'])
+    test('heap-guest-starved-large', heap_guest, args: ['starved-large'])
   endif
   # The guest-page wire on a real gpud-host (pool chunks, Venus blobs, GUEST_BLOB proofs, CONTEXT_CLOSING, GUEST_PAGES_RELEASE).
   test('vtest-guest-pages', find_program('python3'), args: [files('tests/vtest-guest-pages.py'), gpud_host], timeout: 300)
@@ -358,6 +359,9 @@ if not meson.is_cross_build()
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], override_options: ['b_ndebug=false'],
+      include_directories: [inc, include_directories('vtest')], dependencies: threads))
+    # A thread's first use of thread-local storage allocates on the console, and malloc asks whose the renderer's lock is.
+    test('fair-lock-alloc', executable('fair-lock-alloc-test', 'tests/fair-lock-alloc.c', override_options: ['b_ndebug=false'],
       include_directories: [inc, include_directories('vtest')], dependencies: threads))
     test('query-retry', executable('query-retry-test', 'tests/query-retry.c',
       override_options: ['b_ndebug=false'], include_directories: [inc, include_directories('vtest')]))

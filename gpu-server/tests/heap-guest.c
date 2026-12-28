@@ -7,7 +7,8 @@
  *  - a game's device memory (small blocks, eight threads) lies in guest pages and comes back to the guest within a second of its end, while blocks of the
  *    process that were made in between stay
  *  - at the end of a session the chunks with only such blocks in them are taken back, and the blocks keep their bytes
- * `starved`: no chunk comes and malloc waits, but not on the thread that brings the chunks nor on the one that holds the renderer's lock */
+ * `starved`: no chunk comes and malloc waits, but not on the thread that brings the chunks nor on the one that holds the renderer's lock; `starved-large`:
+ * nor for a request larger than the one unit that is free */
 #define _GNU_SOURCE
 #include "gpud_guest.h"
 #include "ps5wl_bigheap.h"
@@ -111,19 +112,20 @@ static double since(const struct timespec *t0)
 }
 static void nap(void) { nanosleep(&(struct timespec){0, 20 * 1000 * 1000}, NULL); }
 
-/* A block for a thread that must not wait for chunks: too large for what the last one left of its unit. */
-static void no_wait_block(void)
+/* A block for a thread that must not wait for chunks. */
+static void no_wait_block(size_t bytes)
 {
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    void *p = malloc(3 * MIB / 2);
+    void *p = malloc(bytes);
     CHECK(p && since(&t0) < 1.0);
-    memset(p, 1, 3 * MIB / 2);
+    memset(p, 1, bytes);
 }
 
 /* ---- the guest's pool driver ---- */
 static bool given[CHUNKS];
 static atomic_bool pool_stop, starving, pool_turn;
+static bool starve_large;       /* the requests need two units side by side, and one alone is free */
 
 static void *pool_main(void *unused)
 {
@@ -134,7 +136,7 @@ static void *pool_main(void *unused)
         if (atomic_load(&starving)) {
             nap();
             if (!atomic_load(&pool_turn)) continue;
-            no_wait_block();
+            if (!starve_large) no_wait_block(3 * MIB / 2);     /* too large for what the last one left of its unit */
             atomic_store(&starving, false);
         }
         for (uint32_t i = 0; i < CHUNKS && have < wanted && !atomic_load(&starving); i++) {
@@ -243,21 +245,24 @@ static atomic_bool eaten;
 static void *eat_main(void *unused)
 {
     (void)unused;
-    while (!atomic_load(&waits)) CHECK(malloc(MIB));
+    while (!atomic_load(&waits)) CHECK(malloc(starve_large ? 3 * MIB : MIB));
     atomic_store(&eaten, true);
     return NULL;
 }
 static int starved(void)
 {
+    void *row[3];
+    for (unsigned i = 0; i < 3; i++) CHECK(ps5wl_arena_alloc(2 * MIB, 2 * MIB, &row[i]) == 0);
     atomic_store(&starving, true);
     atomic_store(&waits, 0);
     pthread_t eater;
     CHECK(!pthread_create(&eater, NULL, eat_main, NULL));
     while (!atomic_load(&waits)) nap();
+    if (starve_large) ps5wl_arena_free(row[1], 2 * MIB);
     nap();
     CHECK(!atomic_load(&eaten));
     renderer_held = true;
-    no_wait_block();
+    no_wait_block(starve_large ? 3 * MIB : 3 * MIB / 2);
     renderer_held = false;
     CHECK(!atomic_load(&eaten));
     atomic_store(&pool_turn, true);
@@ -296,7 +301,8 @@ int main(int argc, char **argv)
     pthread_t pool;
     CHECK(!pthread_create(&pool, NULL, pool_main, NULL));
     while (gpud_guest_mapped_bytes() < 256 * MIB) nap();
-    if (argc > 1 && !strcmp(argv[1], "starved")) return starved();
+    starve_large = argc > 1 && !strcmp(argv[1], "starved-large");
+    if (starve_large || (argc > 1 && !strcmp(argv[1], "starved"))) return starved();
 
     /* flexible memory is full: the process's own blocks go on in guest pages */
     struct block big;

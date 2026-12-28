@@ -624,6 +624,7 @@ bool gpud_guest_changing(void)
 #define ARENA_RAISE 8u                                           /* the wanted number rises by so many at least while there are empty chunks, */
 #define ARENA_LOWER 16u                                          /* and falls by so many: a block at a chunk's edge asks for nothing */
 #define ARENA_WAIT_MS 2000u                                      /* a growth wait on the asking client's own thread */
+#define ARENA_DRY_NS (UINT64_C(2) * 1000000000u)                  /* after a wait in vain the next request fails at once for so long: a driver tries a refused one up to nine times */
 #define HEAP_WAIT_MS 10000u                                      /* malloc's: the guest tries a refused chunk again within 2 s */
 #define HEAP_FEEDER_MS 10u
 
@@ -649,6 +650,7 @@ static uint32_t chunk_used[ARENA_CHUNKS];   /* granules allocated in each chunk 
 static uint32_t chunk_heap[ARENA_CHUNKS];   /* of those, the process heap's */
 static uint32_t chunk_own[ARENA_CHUNKS];    /* of those, the process's own blocks, which may stay when the guest's programs are gone */
 static uint64_t arena_used;                  /* granules allocated */
+static uint64_t arena_dry_at;                /* when a wait ended in vain and no chunk came since (CLOCK_REALTIME ns), or 0 */
 static uint32_t heap_waiters;                /* threads in ps5wl_gpud_heap_wait */
 static _Atomic(pthread_t) chunk_thread;      /* the one that takes in the guest's chunks */
 static bool heap_kept;                       /* gpud_guest_heap_keep */
@@ -793,6 +795,7 @@ int gpud_guest_pool_give(uint32_t id, const struct gpud_guest_run *runs, uint32_
         copy = NULL;
         arena_present++;
         if (arena_top <= index) arena_top = index + 1;
+        arena_dry_at = 0;
         pthread_cond_broadcast(&arena_grown_cond);
     } else if (rc == EIO) {
         arena_stuck = true;    /* the chunk's pages stay counted and claimed */
@@ -1013,13 +1016,20 @@ static bool heap_feeds(void)
 extern bool ps5wl_gpud_renderer_held(void) __attribute__((weak));
 static bool heap_holds_up(void) { return ps5wl_gpud_renderer_held && ps5wl_gpud_renderer_held(); }
 
+/* The last such thread whose request the arena had no room for, and the granules it needs. */
+static _Atomic(pthread_t) heap_pressed;
+static uint64_t heap_pressed_need;           /* under arena_lock */
+
 bool ps5wl_gpud_heap_urgent(void)
 {
-    if (!heap_feeds() && !heap_holds_up()) return false;
+    const pthread_t self = pthread_self();
+    if (!pthread_equal(atomic_load(&heap_pressed), self)) return false;
     pthread_mutex_lock(&arena_lock);
-    const bool room = !heap_kept && arena_fit(HEAP_UNIT / ARENA_GRANULE, HEAP_UNIT / ARENA_GRANULE, true) != UINT64_MAX;
+    const bool urgent = pthread_equal(atomic_load(&heap_pressed), self) &&
+        (heap_kept || arena_fit(heap_pressed_need, HEAP_UNIT / ARENA_GRANULE, true) == UINT64_MAX);
+    if (!urgent && pthread_equal(atomic_load(&heap_pressed), self)) atomic_store(&heap_pressed, (pthread_t)0);
     pthread_mutex_unlock(&arena_lock);
-    return !room;
+    return urgent;
 }
 
 bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
@@ -1030,9 +1040,15 @@ bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
     const uint64_t now = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
     if (!*until) *until = now + (feeds ? HEAP_FEEDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
     if (now >= *until) return false;
-    if (feeds || (*until - now > (HEAP_WAIT_MS - HEAP_FEEDER_MS) * UINT64_C(1000000) && heap_holds_up())) return true;
     const struct timespec end = {(time_t)(*until / 1000000000u), (long)(*until % 1000000000u)};
     const uint64_t step = HEAP_UNIT / ARENA_GRANULE, need = (bytes ? (bytes + HEAP_UNIT - 1) / HEAP_UNIT : 1) * step;
+    if (feeds || (*until - now > (HEAP_WAIT_MS - HEAP_FEEDER_MS) * UINT64_C(1000000) && heap_holds_up())) {
+        pthread_mutex_lock(&arena_lock);
+        heap_pressed_need = need;
+        atomic_store(&heap_pressed, pthread_self());
+        pthread_mutex_unlock(&arena_lock);
+        return true;
+    }
     bool room = false;
     int rc = 0;
     pthread_mutex_lock(&arena_lock);
@@ -1076,7 +1092,10 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
     if (align > ARENA_ALIGN) return EINVAL;
     const uint64_t need = (size + ARENA_GRANULE - 1) / ARENA_GRANULE, step = align / ARENA_GRANULE;
     const struct timespec until = deadline_in(ARENA_WAIT_MS);
+    const uint64_t end = (uint64_t)until.tv_sec * 1000000000u + (uint64_t)until.tv_nsec, start = end - ARENA_WAIT_MS * UINT64_C(1000000);
+    const bool client = arena_wait_scope;     /* thread-local: the first use may allocate, which takes arena_lock */
     pthread_mutex_lock(&arena_lock);
+    const bool dry = !client && arena_dry_at && start >= arena_dry_at && start - arena_dry_at < ARENA_DRY_NS;
     uint64_t found = arena_fit(need, step, false);
     int rc = 0;
     void *renderer = NULL;
@@ -1084,7 +1103,7 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
         arena_ask(need, step);
         /* The thread waits for them, bounded.  An OpenGL client's request that runs under the renderer's lock waits with that lock let go; where it
          * cannot be, the others would wait along, and it fails at once. */
-        if (!arena_wait_scope && !renderer && heap_holds_up()) {
+        if (!client && !renderer && heap_holds_up()) {
             if (!ps5wl_gpud_renderer_wait_begin || !ps5wl_gpud_renderer_wait_end) break;
             pthread_mutex_unlock(&arena_lock);
             renderer = ps5wl_gpud_renderer_wait_begin();
@@ -1092,9 +1111,11 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
             found = arena_fit(need, step, false);
             if (found != UINT64_MAX || !renderer) break;
         }
+        if (dry && !renderer) break;
         rc = pthread_cond_timedwait(&arena_grown_cond, &arena_lock, &until);
         found = arena_fit(need, step, false);
     }
+    if (found == UINT64_MAX && rc && !client && !renderer) arena_dry_at = end;
     if (found != UINT64_MAX) {
         arena_mark(found, need, true);
         arena_asked();

@@ -3821,13 +3821,10 @@ __attribute__((visibility("default"))) void ps5wl_gpud_renderer_wait_end(void *t
 {
     if (token) gpud_renderer_wait_end(renderer_wait_vrend_end);
 }
-/* Called inside malloc when memory is short (core/gpud_guest.c). */
+/* Called inside malloc when memory is short, and with the arena's lock held (core/gpud_guest.c): takes no lock. */
 bool ps5wl_gpud_renderer_held(void)
 {
-    pthread_t owner;
-    uint64_t since;
-    unsigned waiting;
-    return gpud_fair_owner(&virgl_lock, &owner, &since, &waiting) && pthread_equal(owner, pthread_self());
+    return gpud_fair_mine(&virgl_lock);
 }
 #ifndef PS5WL_PS5
 /* Host tests only (tests/vrend-wait/layer.c): whether the calling thread holds virgl_lock right now (bit 0), and whether it is serving a guest GL request (bit 1). */
