@@ -848,7 +848,9 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   id; the server puts it as low as it can, or into the row a request waits for).  It wants the chunks with allocations plus what it may keep
   empty: 192 MiB, or less once the guest says so (POOL_TAKE of any empty chunk carries the number, `spare`); such a TAKE gives the highest empty
   one, until only that many are left.  A chunk is as large as the guest's own blocks, so one allocation keeps 2 MiB from the guest, not 64.  A
-  request no free run fits asks for its size at once and waits for it, bounded, only on a client's own thread.
+  request no free run fits asks for its size at once and waits for it, bounded, only on a client's own thread.  gpud's own malloc goes on there when
+  flexible memory is full, anywhere in the arena, and waits up to 10 s for the next chunk on every thread but the one that takes chunks in: a NULL
+  ends the process (Steam's rebuild of a game's shaders, with the drivers' memory over the arena's first 2 GiB, did that).
 - **Release.**  munmap does not wait for the GPU, so a mapping goes only after every GPU queue that used it passed its free: RADV reports each
   host-pointer BO it creates and its retirement (`ps5wl_host_pointer_imported` / `_retired`), and each holds the mapping in between; a lost
   queue never retires, so its pages are never proved free.  The core proves a Venus blob by id on any connection (RESOURCE_RETIRE kind 6

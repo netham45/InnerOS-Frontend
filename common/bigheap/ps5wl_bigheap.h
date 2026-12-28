@@ -3,10 +3,10 @@
  *  - ps5wl_bigheap_flexible: blocks of 64 KiB and more and the small-object heap's spans (ps5wl_slab.c), from the title's flexible memory
  *    (compositor/src/runtime.h);
  *  - ps5wl_bigheap_guest: what flexible memory cannot hold, in pages the guest gave the GPU server (gpu-server/core/gpud_guest.c, the arena).  There is no fixed
- *    block behind it: Linux has what is not in use here;
+ *    block behind it: Linux has what is not in use here.  The drivers' own memory lies in the same addresses, so the heap may use any of them;
  *  - ps5wl_bigheap_device: the host memory of Venus devices, in such pages too, in the same address range but never in a unit of the other: a game's units are
  *    all free when it ends.
- * The router (ps5wl_heap_route.c) asks the first two in that order; when both refuse, the request fails.  The aim is the Linux picture, where a Vulkan client's SPIR-V
+ * The router (ps5wl_heap_route.c) asks the first two in that order; when both refuse, it waits for the guest's next pages (ps5wl_heap_route_wait).  The aim is the Linux picture, where a Vulkan client's SPIR-V
  * copies, pipeline caches and command buffers are ordinary memory of a process of its own: here the same objects of up to ~15 concurrent Venus contexts live
  * in the one host process.
  *
@@ -30,7 +30,8 @@
 #define PS5WL_BIGHEAP_UNIT ((size_t)(2u << 20))            /* memory is committed and returned in units of this size; the largest alignment served */
 #define PS5WL_BIGHEAP_MIN ((size_t)(64u << 10))             /* the router's threshold: smaller blocks are the slab's */
 #define PS5WL_BIGHEAP_MAX_BLOCK ((size_t)(32u << 20))       /* larger blocks are refused */
-#define PS5WL_BIGHEAP_MAX_RANGE ((uint64_t)2 << 30)         /* bound of a heap's address range (and of the static run tables) */
+#define PS5WL_BIGHEAP_MAX_RANGE ((uint64_t)2 << 30)         /* bound of the flexible heap's address range (and of its static run tables) */
+#define PS5WL_BIGHEAP_GUEST_RANGE ((uint64_t)8 << 30)       /* the same for the two heaps in guest pages: the whole arena */
 
 struct ps5wl_bigheap_backend {
 	/* Reserve len bytes of address space (a multiple of the unit, unit aligned) with no memory behind it; 0 on success. */
@@ -60,7 +61,7 @@ extern struct ps5wl_bigheap *const ps5wl_bigheap_flexible;
 extern struct ps5wl_bigheap *const ps5wl_bigheap_guest;
 extern struct ps5wl_bigheap *const ps5wl_bigheap_device;
 
-/* Enable a heap: reserves an address range of range_bytes (whole units, at most PS5WL_BIGHEAP_MAX_RANGE), commits nothing; at most budget_bytes are committed at
+/* Enable a heap: reserves an address range of range_bytes (whole units, at most the heap's bound above), commits nothing; at most budget_bytes are committed at
  * once.  Idempotent: the first successful call wins.  Returns false (the heap stays off) for a missing backend, a range under one unit or a refused reservation. */
 bool ps5wl_bigheap_init(struct ps5wl_bigheap *heap, const struct ps5wl_bigheap_backend *backend, uint64_t range_bytes, uint64_t budget_bytes);
 bool ps5wl_bigheap_enabled(const struct ps5wl_bigheap *heap);

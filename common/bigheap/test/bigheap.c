@@ -194,6 +194,7 @@ static void sc_backend_refusal(void)
 /* The router's embedder hook: the scenarios enable what they need before the first call. */
 static unsigned route_starts;
 void ps5wl_heap_route_start(void) { route_starts++; }
+bool ps5wl_heap_route_wait(size_t size, uint64_t *until) { (void)size; (void)until; return false; }
 
 /* The slab's spans from the page heaps, as the compositor wires them (compositor/src/backend/ps5/alloc_site.c). */
 static void *span_alloc(size_t bytes)

@@ -30,14 +30,18 @@ int ps5wl_thread_join(pthread_t thread, void **result);
 int ps5wl_thread_adopt(pthread_t thread);
 /* Makes every pooled stack slot now (160 x 512 KiB of direct memory); call right after the RAM donation.  0 or -ENOMEM. */
 int ps5wl_gpud_reserve_stacks(void);
-/* The process heap's part of the arena (common/bigheap, compositor/src/backend/ps5/alloc_site.c): `bytes` of address space at the arena's start, whole 2 MiB
- * units of guest pages in it, and units back.  0 or a positive errno; NULL at once when no pool chunk has room (the guest is asked for more).
+/* The process heap in the arena (common/bigheap, compositor/src/backend/ps5/alloc_site.c): the arena's addresses (`bytes`: all of them, or EINVAL), whole 2 MiB
+ * units of guest pages anywhere in it, and units back.  0 or a positive errno; NULL at once when no pool chunk has room (the guest is asked for more).
  * own: for the process's own blocks, which may stay for the whole session: they share as few chunks as they fit in, and what a guest program causes
  * keeps out of those while others have room, so its chunks go back when it ends.  place and give_back allocate nothing, log nothing and touch no
- * thread-local storage: they run inside malloc and free. */
+ * thread-local storage: they run inside malloc and free, as wait and feeds do.
+ * wait: until there is room for `bytes` (true), or for 10 s from the first call of a request on (*until 0).
+ * feeds: this is the thread that takes in the guest's chunks, or one that thread waits for.  It does not wait for them: wait lets it try again for 10 ms. */
 int ps5wl_gpud_heap_range(uint64_t bytes, void **base);
 void *ps5wl_gpud_heap_place(size_t bytes, bool own);
 void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own);
+bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until);
+bool ps5wl_gpud_heap_feeds(void);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */
 void ps5wl_gpud_log_venus_backing(void);

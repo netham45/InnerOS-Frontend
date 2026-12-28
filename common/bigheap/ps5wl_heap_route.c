@@ -231,11 +231,21 @@ static struct ps5wl_bigheap *page_owner(const void *ptr)
 		ps5wl_bigheap_owns(ps5wl_bigheap_device, ptr) ? ps5wl_bigheap_device : NULL;
 }
 
+/* Most callers, the shader compiler first, do not survive a NULL: while more memory can come, the request waits for it. */
+static bool more_comes(size_t size, uint64_t *until)
+{
+	return size <= PS5WL_BIGHEAP_MAX_BLOCK && ps5wl_heap_route_wait(size, until);
+}
+
 static void *block_alloc(size_t size)
 {
-	void *ptr = ps5wl_slab_alloc(size);
-	if (!ptr)
-		ptr = page_alloc(size ? size : 1, 0);
+	uint64_t until = 0;
+	void *ptr;
+	do {
+		ptr = ps5wl_slab_alloc(size);
+		if (!ptr)
+			ptr = page_alloc(size ? size : 1, 0);
+	} while (!ptr && more_comes(size, &until));
 	if (!ptr)
 		errno = ENOMEM;
 	return ptr;
@@ -271,9 +281,13 @@ static void *aligned_block(size_t alignment, size_t size)
 		errno = pow2(alignment) ? ENOMEM : EINVAL;
 		return NULL;
 	}
-	void *ptr = alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
-	if (!ptr)
-		ptr = page_alloc(size ? size : 1, alignment);
+	uint64_t until = 0;
+	void *ptr;
+	do {
+		ptr = alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
+		if (!ptr)
+			ptr = page_alloc(size ? size : 1, alignment);
+	} while (!ptr && more_comes(size, &until));
 	if (!ptr)
 		errno = ENOMEM;
 	return ptr;
@@ -380,8 +394,8 @@ void ps5wl_device_heap_idle(void)
 		ps5wl_bigheap_flush(ps5wl_bigheap_device);
 }
 
-/* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c): the same heaps as malloc.  ps5wl_cxx_new returns NULL when both page heaps
- * are full; ps5wl_free_owned frees a block of ours and returns false for any other pointer (the caller then asks the SDK's operator delete, which is what a
+/* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c): the same heaps as malloc.  ps5wl_cxx_new returns NULL when malloc
+ * does; ps5wl_free_owned frees a block of ours and returns false for any other pointer (the caller then asks the SDK's operator delete, which is what a
  * block of the SDK's operator new needs). */
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 {

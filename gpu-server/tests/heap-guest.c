@@ -2,6 +2,8 @@
  * and a thread that gives and takes pool chunks as the guest's driver does.  malloc and free of this program and of gpud_guest.c are the router's
  * (-Wl,--wrap), as on the console, so a lock held around an allocation that needs the arena hangs here.
  *  - with flexible memory full, the heap goes on in guest pages, also for the arena's own bookkeeping
+ *  - twelve shader compiles get their memory while the drivers hold more than the arena's first 2 GiB, faster than the guest brings chunks (Steam's rebuild
+ *    of Borderlands 4's shaders ended the compositor there: malloc returned NULL)
  *  - a game's device memory (small blocks, eight threads) lies in guest pages and comes back to the guest within a second of its end, while blocks of the
  *    process that were made in between stay
  *  - at the end of a session the chunks with only such blocks in them are taken back, and the blocks keep their bytes */
@@ -28,8 +30,9 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
 #define MIB (UINT64_C(1) << 20)
-#define CHUNKS 768u
-#define FLEXIBLE (16 * MIB)
+#define CHUNKS 2048u
+#define FLEXIBLE (24 * MIB)
+#define FLEXIBLE_FLOOR (8 * MIB)
 
 /* ---- the heaps, wired as compositor/src/backend/ps5/alloc_site.c does ---- */
 static int fl_reserve(size_t len, void **base)
@@ -39,14 +42,18 @@ static int fl_reserve(size_t len, void **base)
     *base = (void *)(((uintptr_t)raw + PS5WL_BIGHEAP_UNIT - 1) & ~(uintptr_t)(PS5WL_BIGHEAP_UNIT - 1));
     return 0;
 }
+static atomic_size_t fl_used;
 static int fl_commit(void *at, size_t len, uint64_t *cookie)
 {
     *cookie = 0;
+    if (atomic_load(&fl_used) + len > FLEXIBLE - FLEXIBLE_FLOOR / (ps5wl_gpud_heap_feeds() ? 2 : 1)) return -1;
+    atomic_fetch_add(&fl_used, len);
     return mprotect(at, len, PROT_READ | PROT_WRITE);
 }
 static int fl_decommit(void *at, size_t len, uint64_t cookie)
 {
     (void)cookie;
+    atomic_fetch_sub(&fl_used, len);
     return mmap(at, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == at ? 0 : -1;
 }
 static const struct ps5wl_bigheap_backend flexible = {.reserve = fl_reserve, .commit = fl_commit, .decommit = fl_decommit};
@@ -66,6 +73,8 @@ void ps5wl_heap_route_start(void)
     (void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &flexible, FLEXIBLE, FLEXIBLE);
     (void)ps5wl_slab_init(640 * MIB, &spans);
 }
+
+bool ps5wl_heap_route_wait(size_t size, uint64_t *until) { return ps5wl_bigheap_enabled(ps5wl_bigheap_guest) && ps5wl_gpud_heap_wait(size, until); }
 
 static int gu_reserve(size_t len, void **base) { return ps5wl_gpud_heap_range(len, base); }
 static void *gu_place(size_t len) { return ps5wl_gpud_heap_place(len, true); }
@@ -92,6 +101,7 @@ static void *pool_main(void *unused)
 {
     (void)unused;
     uint32_t wanted = gpud_guest_pool_wanted(), have = 0;
+    void *book = NULL;      /* the thread needs memory of its own while the others wait for the chunks it brings */
     while (!atomic_load(&pool_stop)) {
         for (uint32_t i = 0; i < CHUNKS && have < wanted; i++) {
             if (given[i]) continue;
@@ -99,7 +109,10 @@ static void *pool_main(void *unused)
             for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * GPUD_GUEST_CHUNK / 4, GPUD_GUEST_CHUNK / 4};
             CHECK(gpud_guest_pool_give(i, runs, 4) == 0);
             given[i] = true;
-            have++;
+            if (++have % 8 == 0) {
+                free(book);
+                CHECK((book = malloc(MIB)));
+            }
         }
         for (uint32_t id; id = GPUD_GUEST_CHUNK_ANY, have > wanted && gpud_guest_pool_take(&id, 96) == 0;) {
             CHECK(given[id]);
@@ -109,6 +122,7 @@ static void *pool_main(void *unused)
         bool settled;
         wanted = gpud_guest_pool_wait_wanted(wanted, 50, &settled);
     }
+    free(book);
     return NULL;
 }
 
@@ -160,6 +174,37 @@ static void *game_main(void *arg)
     return NULL;
 }
 
+/* Steam rebuilds a game's shaders */
+#define COMPILES 12u
+#define COMPILE_BLOCKS 320u
+#define DRIVER_BLOCKS 44u     /* of 64 MiB */
+static void *compile_main(void *arg)
+{
+    struct block *b = arg;
+    for (unsigned i = 0; i < COMPILE_BLOCKS; i++) {
+        const size_t n = i % 2 ? 128 << 10 : 40000;
+        block_fill(&b[i], malloc(n), n, (unsigned char)(i + 1));
+    }
+    for (unsigned i = 0; i < COMPILE_BLOCKS; i++) {
+        block_check(&b[i]);
+        free(b[i].p);
+    }
+    return NULL;
+}
+static void rebuild_shaders(void)
+{
+    static struct block blocks[COMPILES][COMPILE_BLOCKS];
+    void *driver[DRIVER_BLOCKS];
+    gpud_guest_arena_wait_scope(true);
+    for (unsigned i = 0; i < DRIVER_BLOCKS; i++) CHECK(ps5wl_arena_alloc(64 * MIB, 0, &driver[i]) == 0);
+    gpud_guest_arena_wait_scope(false);
+    pthread_t th[COMPILES];
+    for (unsigned i = 0; i < COMPILES; i++) CHECK(!pthread_create(&th[i], NULL, compile_main, blocks[i]));
+    for (unsigned i = 0; i < COMPILES; i++) pthread_join(th[i], NULL);
+    for (unsigned i = 0; i < DRIVER_BLOCKS; i++) ps5wl_arena_free(driver[i], 64 * MIB);
+    ps5wl_bigheap_flush(ps5wl_bigheap_guest);
+}
+
 static double since(const struct timespec *t0)
 {
     struct timespec t;
@@ -191,9 +236,9 @@ int main(void)
     free(fill[--nfill].p);   /* room for the first chunk's bookkeeping, as there is at boot */
     ps5wl_bigheap_flush(ps5wl_bigheap_flexible);
 
-    CHECK(ps5wl_bigheap_init(ps5wl_bigheap_guest, &guest, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE));
-    CHECK(ps5wl_bigheap_init(ps5wl_bigheap_device, &device, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE));
-    CHECK(ps5wl_slab_device_init(1024 * MIB, &dev_spans));
+    CHECK(ps5wl_bigheap_init(ps5wl_bigheap_guest, &guest, PS5WL_BIGHEAP_GUEST_RANGE, PS5WL_BIGHEAP_GUEST_RANGE));
+    CHECK(ps5wl_bigheap_init(ps5wl_bigheap_device, &device, PS5WL_BIGHEAP_GUEST_RANGE, PS5WL_BIGHEAP_GUEST_RANGE));
+    CHECK(ps5wl_slab_device_init(2048 * MIB, &dev_spans));
     pthread_t pool;
     CHECK(!pthread_create(&pool, NULL, pool_main, NULL));
     while (gpud_guest_mapped_bytes() < 256 * MIB) nap();
@@ -210,6 +255,7 @@ int main(void)
         in_guest += ps5wl_bigheap_owns(ps5wl_bigheap_guest, small[i].p);
     }
     CHECK(in_guest > 500);
+    rebuild_shaders();
     while (gpud_guest_mapped_bytes() != (uint64_t)gpud_guest_pool_wanted() * GPUD_GUEST_CHUNK) nap();
     const uint64_t before = gpud_guest_mapped_bytes();
 
@@ -225,6 +271,7 @@ int main(void)
     struct ps5wl_slab_stats ds;
     ps5wl_slab_device_stats(&ds);
     const uint64_t during = gpud_guest_mapped_bytes(), held_by_game = ds.span_live * PS5WL_SLAB_SPAN;
+    if (during <= before) fprintf(stderr, "pool %llu MiB before the game, %llu during\n", (unsigned long long)(before >> 20), (unsigned long long)(during >> 20));
     CHECK(held_by_game > 100 * MIB && during > before);
     uint64_t outside = 0;   /* device blocks that had no room in guest pages */
     for (unsigned i = 0; i < THREADS; i++)

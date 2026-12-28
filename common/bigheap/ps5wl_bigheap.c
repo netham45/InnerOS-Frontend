@@ -5,8 +5,6 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#define MAX_PAGES ((unsigned)(PS5WL_BIGHEAP_MAX_RANGE / PS5WL_BIGHEAP_PAGE))
-#define MAX_UNITS ((unsigned)(PS5WL_BIGHEAP_MAX_RANGE / PS5WL_BIGHEAP_UNIT))
 #define UNIT_PAGES ((unsigned)(PS5WL_BIGHEAP_UNIT / PS5WL_BIGHEAP_PAGE))
 /* The kind of a run, in the top bits of its head entry.  A free run has none. */
 #define USED 0x80000000u
@@ -24,7 +22,6 @@
 #define QUAR_ENTRIES 32u
 #define QUAR_PAGES 1024u            /* 16 MiB */
 #define STAMP_STRIDE 4u             /* a stamp word at the first page of every 4th page (64 KiB) of a freed block */
-#define MAX_STAMPS (MAX_PAGES / STAMP_STRIDE)
 #define STAMP_MAGIC UINT64_C(0xF4EEDEADC0DEF00D)
 
 struct quar { unsigned page, len; };
@@ -45,14 +42,29 @@ struct ps5wl_bigheap {
 	_Atomic uint64_t st_units_peak, st_mapped, st_live, st_live_peak, st_alloc, st_free, st_map, st_unmap, st_map_failed, st_unmap_failed;
 	_Atomic uint64_t st_fb_cap, st_fb_map, st_fb_busy, st_fb_full;
 	_Atomic uint64_t st_poison_hits, st_poison_addr, st_poison_val, st_poison_site, st_double_free, st_quar_pages;
-	uint32_t hd[MAX_PAGES], ft[MAX_PAGES];
-	uint64_t cookie[MAX_UNITS];          /* backend cookie of each committed unit */
-	atomic_bool placed[MAX_UNITS];       /* a place backend's range is shared: the units that are this heap's */
-	uint64_t stamped[MAX_STAMPS / 64];   /* stamp words written into freed memory and not yet checked */
-	uintptr_t site[MAX_STAMPS];          /* who freed the block that holds each stamp */
+	/* the tables, for max_range bytes */
+	const uint64_t max_range;
+	uint32_t *const hd, *const ft;
+	uint64_t *const cookie;              /* backend cookie of each committed unit */
+	atomic_bool *const placed;           /* a place backend's range is shared: the units that are this heap's */
+	uint64_t *const stamped;             /* stamp words written into freed memory and not yet checked */
+	uintptr_t *const site;               /* who freed the block that holds each stamp */
 };
 
-static struct ps5wl_bigheap heaps[3] = { { .lock = ATOMIC_FLAG_INIT }, { .lock = ATOMIC_FLAG_INIT }, { .lock = ATOMIC_FLAG_INIT } };
+#define TABLES(name, range) \
+	static uint32_t name##_hd[(range) / PS5WL_BIGHEAP_PAGE], name##_ft[(range) / PS5WL_BIGHEAP_PAGE]; \
+	static uint64_t name##_cookie[(range) / PS5WL_BIGHEAP_UNIT]; \
+	static atomic_bool name##_placed[(range) / PS5WL_BIGHEAP_UNIT]; \
+	static uint64_t name##_stamped[(range) / PS5WL_BIGHEAP_PAGE / STAMP_STRIDE / 64]; \
+	static uintptr_t name##_site[(range) / PS5WL_BIGHEAP_PAGE / STAMP_STRIDE]
+#define HEAP(name, range) { .lock = ATOMIC_FLAG_INIT, .max_range = (range), .hd = name##_hd, .ft = name##_ft, .cookie = name##_cookie, .placed = name##_placed, \
+	.stamped = name##_stamped, .site = name##_site }
+TABLES(flexible, PS5WL_BIGHEAP_MAX_RANGE);
+TABLES(guest, PS5WL_BIGHEAP_GUEST_RANGE);
+TABLES(device, PS5WL_BIGHEAP_GUEST_RANGE);
+static struct ps5wl_bigheap heaps[3] = {
+	HEAP(flexible, PS5WL_BIGHEAP_MAX_RANGE), HEAP(guest, PS5WL_BIGHEAP_GUEST_RANGE), HEAP(device, PS5WL_BIGHEAP_GUEST_RANGE),
+};
 struct ps5wl_bigheap *const ps5wl_bigheap_flexible = &heaps[0];
 struct ps5wl_bigheap *const ps5wl_bigheap_guest = &heaps[1];
 struct ps5wl_bigheap *const ps5wl_bigheap_device = &heaps[2];
@@ -111,7 +123,7 @@ bool ps5wl_bigheap_init(struct ps5wl_bigheap *h, const struct ps5wl_bigheap_back
 {
 	if (!be || !be->reserve || !be->commit == !be->place || !be->decommit)
 		return false;
-	range_bytes = whole_units(range_bytes, PS5WL_BIGHEAP_MAX_RANGE);
+	range_bytes = whole_units(range_bytes, h->max_range);
 	budget_bytes = whole_units(budget_bytes, range_bytes);
 	if (!range_bytes)
 		return false;

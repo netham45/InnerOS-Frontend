@@ -45,9 +45,9 @@ int __real_munmap(void *address, size_t size);
  * Flexible memory is the title's PS5WL_HOST_FLEXIBLE_MIB (runtime.h; param.json kernel.flexibleMemorySize).  The heap takes what it needs of it and leaves
  * PS5WL_HOST_FLEXIBLE_FLOOR_MIB to the system, which maps loaded modules, libc's own heap, default thread stacks and shared memory there.  Beyond that a block
  * lies in pages Linux gave the GPU server, once there is a guest (ps5wl_host_heap_guest_begin); the host memory of Venus devices lies there from the first
- * block on, as a game's own memory does on a PC. */
-#define SLAB_CAP_MIB 640u          /* the highest seen was 513 */
-#define DEVICE_SLAB_CAP_MIB 1024u
+ * block on, as a game's own memory does on a PC.  When Linux has yet to bring the next pages, malloc waits for them. */
+#define SLAB_CAP_MIB 2048u         /* the two share the slab's registry, 4 GiB of spans */
+#define DEVICE_SLAB_CAP_MIB 2048u
 
 extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
 
@@ -65,7 +65,9 @@ static const struct ps5wl_slab_spans slab_spans = { slab_span_alloc, slab_span_f
 
 static int flexible_commit(void *at, size_t len, uint64_t *cookie) {
 	size_t available = 0;
-	if (sceKernelAvailableFlexibleMemorySize(&available) != 0 || available < len + ((size_t)PS5WL_HOST_FLEXIBLE_FLOOR_MIB << 20))
+	/* the thread that takes in Linux's pages cannot wait for them: the little it needs may come from half of the system's part */
+	const size_t floor = ((size_t)PS5WL_HOST_FLEXIBLE_FLOOR_MIB << 20) / (ps5wl_gpud_heap_feeds() ? 2 : 1);
+	if (sceKernelAvailableFlexibleMemorySize(&available) != 0 || available < len + floor)
 		return -1;
 	return ps5wl_bigheap_ps5_flexible_backend.commit(at, len, cookie);
 }
@@ -76,6 +78,10 @@ void ps5wl_heap_route_start(void) {
 	flexible.commit = flexible_commit;
 	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &flexible, (uint64_t)PS5WL_HOST_FLEXIBLE_MIB << 20, (uint64_t)PS5WL_HOST_FLEXIBLE_MIB << 20);
 	(void)ps5wl_slab_init((uint64_t)SLAB_CAP_MIB << 20, &slab_spans);
+}
+
+bool ps5wl_heap_route_wait(size_t size, uint64_t *until) {
+	return ps5wl_bigheap_enabled(ps5wl_bigheap_guest) && ps5wl_gpud_heap_wait(size, until);
 }
 
 static int guest_reserve(size_t len, void **base) { return ps5wl_gpud_heap_range(len, base); }
@@ -100,9 +106,9 @@ static const struct ps5wl_slab_spans device_spans = { device_span_alloc, device_
 
 int ps5wl_host_heap_guest_begin(void) {
 	if ((!ps5wl_bigheap_enabled(ps5wl_bigheap_guest) &&
-			!ps5wl_bigheap_init(ps5wl_bigheap_guest, &guest_backend, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE)) ||
+			!ps5wl_bigheap_init(ps5wl_bigheap_guest, &guest_backend, PS5WL_BIGHEAP_GUEST_RANGE, PS5WL_BIGHEAP_GUEST_RANGE)) ||
 			(!ps5wl_bigheap_enabled(ps5wl_bigheap_device) &&
-			!ps5wl_bigheap_init(ps5wl_bigheap_device, &device_backend, PS5WL_BIGHEAP_MAX_RANGE, PS5WL_BIGHEAP_MAX_RANGE)))
+			!ps5wl_bigheap_init(ps5wl_bigheap_device, &device_backend, PS5WL_BIGHEAP_GUEST_RANGE, PS5WL_BIGHEAP_GUEST_RANGE)))
 		return -ENOMEM;
 	(void)ps5wl_slab_device_init((uint64_t)DEVICE_SLAB_CAP_MIB << 20, &device_spans);
 	return 0;

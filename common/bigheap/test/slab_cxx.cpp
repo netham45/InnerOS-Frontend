@@ -52,6 +52,7 @@ extern "C" void ps5wl_heap_route_start(void)
 {
 	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &pages, 256ull << 20, 256ull << 20);
 }
+extern "C" bool ps5wl_heap_route_wait(size_t, uint64_t *) { return false; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
 

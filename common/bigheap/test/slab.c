@@ -72,6 +72,7 @@ void ps5wl_heap_route_start(void)
 {
 	(void)ps5wl_bigheap_init(ps5wl_bigheap_flexible, &pages, 256 * ((size_t)1 << 20), 256 * ((size_t)1 << 20));
 }
+bool ps5wl_heap_route_wait(size_t size, uint64_t *until) { (void)size; (void)until; return false; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); _exit(1); } } while (0)
 #define MIB ((size_t)1 << 20)
