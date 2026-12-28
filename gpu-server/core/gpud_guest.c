@@ -1024,6 +1024,7 @@ bool ps5wl_gpud_heap_urgent(void)
 {
     const pthread_t self = pthread_self();
     if (!pthread_equal(atomic_load(&heap_pressed), self)) return false;
+    if (!heap_feeds() && !heap_holds_up()) return false;     /* it was, for an earlier request */
     pthread_mutex_lock(&arena_lock);
     const bool urgent = pthread_equal(atomic_load(&heap_pressed), self) &&
         (heap_kept || arena_fit(heap_pressed_need, HEAP_UNIT / ARENA_GRANULE, true) == UINT64_MAX);

@@ -263,7 +263,9 @@ static int starved(void)
     CHECK(!atomic_load(&eaten));
     renderer_held = true;
     no_wait_block(starve_large ? 3 * MIB : 3 * MIB / 2);
+    CHECK(ps5wl_gpud_heap_urgent());
     renderer_held = false;
+    CHECK(!ps5wl_gpud_heap_urgent());     /* its next blocks are ordinary ones */
     CHECK(!atomic_load(&eaten));
     atomic_store(&pool_turn, true);
     pthread_join(eater, NULL);
