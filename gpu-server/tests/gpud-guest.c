@@ -1,6 +1,6 @@
 /* Guest pages for the GPU (core/gpud_guest.c) on the host backend: a file stands for the guest's physical memory (GPUD_GUEST_MEM), so a
  * mapping is checked to be the guest's own pages (no copy), the run wire chunk by chunk, the alignment of mappings, refused overlapping
- * hand-overs, memory behind every address near a mapping, the GPU-import holds (RADV's retired call), other pages behind parts of maps in use, and the arena over pool chunks: give and take of any index, holes, the wanted
+ * hand-overs, memory behind every address near a mapping, the GPU-import holds (RADV's retired call), and the arena over pool chunks: give and take of any index, holes, the wanted
  * count, busy chunks, a request larger than any free run, and the bounded wait of a client's own thread. */
 #define _GNU_SOURCE
 #include "gpud_guest.h"
@@ -307,80 +307,6 @@ static void test_gpu_imports(void)
 /* pool chunk `id`: 2 MiB of guest memory from 512 MiB + id * 2 MiB, given as 4 runs in reverse order */
 #define CHUNK GPUD_GUEST_CHUNK
 #define SPARE_ALL 96u   /* what the arena keeps empty when the guest has memory: 192 MiB */
-/* The driver's side of a move: it calls back while its GPU stands still, or says that it did not come to rest. */
-static int still, still_calls;
-static uint8_t *still_va;
-static int gpu_still(const struct ps5wl_moved *moved, uint32_t count, uint64_t timeout_ns, int (*move)(void *data, int back), void *data)
-{
-    still_calls++;
-    assert(count && timeout_ns);
-    if (still == EAGAIN) return EAGAIN;
-    int rc = move(data, 0);
-    if (!rc && still == ENOMEM) rc = move(data, 1) ? EIO : ENOMEM;   /* an address of its own could not follow */
-    for (uint32_t i = 0; i < count; i++) assert((const uint8_t *)moved[i].va >= still_va && moved[i].bytes);
-    return rc;
-}
-
-/* Two games' maps, one of them the end of a run of 8 MiB and scattered 4 KiB frames, the other a whole 2 MiB block: their pages in the first 32 MiB, which a screen image needs,
- * move.  What was in them is at the same addresses, the old pages are the guest's, the new ones are not. */
-static void test_move(void)
-{
-    const uint64_t place = 512 * MIB, other = 600 * MIB;
-    const struct gpud_guest_run first[] = {{place + 26 * MIB, 8 * MIB}, {other, 2 * MIB}, {place + 4 * MIB + 4096, 4096}, {place + 4 * MIB, 4096}}, second = {place, 2 * MIB};
-    struct gpud_guest_map *a, *b;
-    const uint64_t before = gpud_guest_mapped_bytes();
-    assert(!gpud_guest_map_create(first, 4, true, &a) && !gpud_guest_map_create(&second, 1, true, &b));
-    uint32_t *const va = gpud_guest_map_va(a), *const vb = gpud_guest_map_va(b);
-    const uint32_t words = (uint32_t)(gpud_guest_map_bytes(a) / 4);
-    for (uint32_t i = 0; i < words; i += 256) va[i] = i ^ 0xabcdef;
-    for (uint32_t i = 0; i < 2 * MIB / 4; i += 256) vb[i] = i ^ 0x123456;
-    still_va = (uint8_t *)(va < vb ? va : vb);
-    gpud_guest_set_memory_move(gpu_still);
-    /* out of [place, place + 32 MiB): 6 MiB of a's first run, its two frames, b; to where runs end elsewhere */
-    const struct gpud_guest_run move[] = {
-        {place + 26 * MIB, 6 * MIB}, {place + 4 * MIB, 2 * 4096}, {place, 2 * MIB},
-        {620 * MIB, 4096}, {630 * MIB, 3 * MIB}, {640 * MIB, 5 * MIB + 4096},
-    };
-    struct gpud_guest_run wrong[6];
-    memcpy(wrong, move, sizeof(wrong));
-    wrong[2].addr = place + 8 * MIB;                                  /* a page nobody has: nothing moves */
-    assert(gpud_guest_move(wrong, 6) == EAGAIN && !still_calls);
-    memcpy(wrong, move, sizeof(wrong));
-    wrong[4].addr = other - 2 * MIB;                                  /* a page the GPU has already */
-    assert(gpud_guest_move(wrong, 6) == EINVAL && gpud_guest_move(move, 5) == EINVAL && !still_calls);
-    for (still = EAGAIN; still; still = still == EAGAIN ? ENOMEM : 0) {
-        assert(gpud_guest_move(move, 6) == still);
-        assert(guest_word(place + 26 * MIB) == (0 ^ 0xabcdef));
-        va[1] = 77 + (uint32_t)still;
-        assert(guest_word(place + 26 * MIB + 4) == 77 + (uint32_t)still);
-    }
-    assert(gpud_guest_move(move, 6) == 0 && still_calls == 3);
-    for (uint32_t i = 0; i < words; i += 256) assert(va[i] == (i ^ 0xabcdef));
-    for (uint32_t i = 0; i < 2 * MIB / 4; i += 256) assert(vb[i] == (i ^ 0x123456));
-    va[2] = 0x1111;
-    va[6 * MIB / 4] = 0x2222;                                         /* the rest of the run stays where it was */
-    va[10 * MIB / 4] = 0x3333;                                        /* the frames */
-    vb[0] = 0x4444;
-    assert(guest_word(620 * MIB + 8) == 0x1111 && guest_word(place + 32 * MIB) == 0x2222);
-    assert(guest_word(640 * MIB + 3 * MIB) == 0x3333 || guest_word(640 * MIB + 3 * MIB - 4096) == 0x3333);
-    assert(guest_word(place) != 0x4444 && gpud_guest_mapped_bytes() == before + gpud_guest_map_bytes(a) + gpud_guest_map_bytes(b));
-    /* the place is the guest's again, whole; the new pages are the GPU's */
-    const struct gpud_guest_run image = {place, 32 * MIB}, taken = {630 * MIB + MIB, 4096};
-    struct gpud_guest_map *screen, *none;
-    assert(gpud_guest_map_create(&taken, 1, true, &none) == EINVAL);
-    assert(gpud_guest_map_create(&image, 1, true, &screen) == 0);
-    memset(gpud_guest_map_va(screen), 0xee, 32 * MIB);
-    for (uint32_t i = 256; i < 6 * MIB / 4; i += 256) assert(va[i] == (i ^ 0xabcdef));
-    /* and once more, with the maps cut as they are now; then everything goes */
-    const struct gpud_guest_run again[] = {{630 * MIB, 3 * MIB}, {660 * MIB, 3 * MIB}};
-    gpud_guest_set_memory_move(NULL);
-    assert(gpud_guest_move(again, 2) == 0 && still_calls == 3);
-    for (uint32_t i = 256; i < 6 * MIB / 4; i += 256) assert(va[i] == (i ^ 0xabcdef));
-    assert(!gpud_guest_map_drop(screen) && !gpud_guest_map_drop(a) && !gpud_guest_map_drop(b) && gpud_guest_mapped_bytes() == before);
-    assert(!gpud_guest_map_create(first, 4, true, &a) && !gpud_guest_map_create(again, 2, true, &b));   /* no page stayed claimed */
-    assert(!gpud_guest_map_drop(a) && !gpud_guest_map_drop(b));
-}
-
 static int give(uint32_t id)
 {
     struct gpud_guest_run runs[4];
@@ -596,7 +522,6 @@ int main(void)
     test_claims();
     test_promise();
     test_gpu_imports();
-    test_move();
     test_arena();
     test_host_memory();
     test_handover();

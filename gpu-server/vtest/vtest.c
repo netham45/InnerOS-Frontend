@@ -2129,7 +2129,6 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_POOL_SUBSCRIBE 0x126u
 #define VCMD_GUEST_PAGES_RELEASE 0x127u
 #define VCMD_CONTEXT_CLOSING 0x128u
-#define VCMD_GUEST_PAGES_MOVE 0x12Bu
 /* Tickets, offered by [1, BLOB_TICKETS]: RESOURCE_CREATE_BLOB_PAGES with a seventh leading word, a ticket or 0, whose last answer is [errno, resource
  * id, n, first, units]: n new tickets, first .. first + n - 1, and units * 64 KiB more of blobs that tickets may pay for.  A ticket is the resource id
  * of one blob to come on this connection.  Room for it is promised (gpud_guest_promise), so the guest's program goes on without the answer. */
@@ -8160,15 +8159,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         /* The guest's GPU driver does not start without its first chunks, and the core tells it only "out of memory". */
         if (r[0]) ps5log("gpud pool chunk refused index=%u errno=%u", n ? p[0] : 0, r[0]);
 #endif
-        return reply(c, cmd, r, 1);
-    case VCMD_GUEST_PAGES_MOVE:   /* [0, runs...]: gpud_guest_move */
-        r[0] = guest_runs_chunk(c, cmd, p, n, 1);
-        if (r[0] == EINPROGRESS) {
-            r[0] = 0;
-        } else if (!r[0]) {
-            r[0] = (uint32_t)gpud_guest_move(c->runs_rx.runs, c->runs_rx.total);
-            gpud_guest_runs_reset(&c->runs_rx);
-        }
         return reply(c, cmd, r, 1);
     case VCMD_POOL_TAKE:
         if (n != 2) return false;

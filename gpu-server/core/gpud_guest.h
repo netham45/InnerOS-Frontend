@@ -8,7 +8,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "ps5wl_gpu_guest.h"
 
 #define GPUD_GUEST_PAGE (UINT64_C(16) << 10)        /* the PS5 mapping unit */
 /* Every run address and length is a multiple of this: on the PS5 its mapping unit; on the test bed the host's page, as the runs are the
@@ -58,12 +57,6 @@ int gpud_guest_map_create_promised(const struct gpud_guest_run *runs, uint32_t n
 #ifndef PS5WL_PS5
 extern uint64_t gpud_guest_test_room;   /* tests: the bytes of addresses the page tables have room for */
 #endif
-/* Other pages behind parts of claimed maps, while the programs they belong to run: the guest needs the old ones for a screen image, which has to be one piece.  The first half
- * of the runs' bytes are mapped now, the second half are the new pages.  All of it moves or nothing: 0; EAGAIN: the GPU did not come to rest in time, or a page of the first
- * half is in no map (yet, or any more); EINVAL, ENOMEM; EIO: the maps may have either half, neither may be used again. */
-int gpud_guest_move(const struct gpud_guest_run *runs, uint32_t nruns);
-/* The driver's ps5wl_radv_memory_move, NULL: there is none, and nothing but this process's threads uses the maps. */
-void gpud_guest_set_memory_move(ps5wl_memory_move_fn *fn);
 void *gpud_guest_map_va(const struct gpud_guest_map *map);
 uint64_t gpud_guest_map_bytes(const struct gpud_guest_map *map);
 /* Another holder's view of `parent` (an import into another context): same pages and VA; its last drop releases one hold of the parent

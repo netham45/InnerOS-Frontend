@@ -979,8 +979,6 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).
   Memory for descriptor heaps is the exception (0223): shaders reach a heap through a 32-bit pointer, so while the server says so (`ps5wl_radv_import_window32`)
   the pages are mapped again in the 32-bit window, and that is the GPU address. Test: `tests/radv-heap-window.sh`.
-  The server can put other pages behind an imported address while the program runs (0224, `ps5wl_radv_memory_move`): the GPU stands still as for a sparse bind, and the
-  window addresses and sparse bindings of those pages follow. Same test.
   `ps5wl_radv_memory_direct` reports such memory when it is one physical extent (a screen buffer the guest gave one piece), so its image can be scanned out.
   A screen buffer in several pieces is exported by the address of the server's mapping instead, and the compositor composites it (0205).
 - **Sparse binds (0140)** map the direct memory behind a buffer that has none of its own, one map per physically continuous run, and the aperture records

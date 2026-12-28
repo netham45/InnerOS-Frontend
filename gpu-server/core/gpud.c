@@ -1223,7 +1223,6 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     if (radv_set_sink) radv_set_sink(radv_pf ? ps5pf_rec : NULL);
 #endif
     reap_retired = ps5wl_vulkan_symbol("ps5wl_radv_reap_retired");
-    gpud_guest_set_memory_move(ps5wl_vulkan_symbol("ps5wl_radv_memory_move"));
     if (!render_server_start()) {
         while (render_server_stop(1000)) {
             gpud_note("venus start failed: render worker still alive; retaining owner and retrying cleanup");
