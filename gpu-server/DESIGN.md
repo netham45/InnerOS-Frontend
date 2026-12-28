@@ -849,7 +849,7 @@ guest Linux pages that gpud maps (`core/gpud_guest.c`, wire in the memory contra
   empty: 192 MiB, or less once the guest says so (POOL_TAKE of any empty chunk carries the number, `spare`); such a TAKE gives the highest empty
   one, until only that many are left.  A chunk is as large as the guest's own blocks, so one allocation keeps 2 MiB from the guest, not 64.  A
   request no free run fits asks for its size at once and waits for it, bounded; a thread that holds the renderer's lock and may not let it go fails at
-  once, and so does a driver's thread for 2 s after such a wait in vain, unless a chunk comes: it tries again several times.  gpud's own malloc goes on there when flexible memory is full, anywhere in the arena, and waits up to 10 s for the next chunk on every
+  once, and so does a driver's thread for 2 s after such a wait in vain, unless a chunk comes: it tries again several times.  gpud's own malloc goes on there when flexible memory is full, anywhere in the arena, and waits for the next chunk, until none came for 10 s, on every
   thread but the one that takes chunks in: a NULL ends the process (Steam's rebuild of a game's shaders, with the drivers' memory over the arena's first
   2 GiB, did that).  That thread and the holder of the renderer's lock, which it may stand behind, take half of the system's 64 MiB of flexible memory
   first when the arena has no room.

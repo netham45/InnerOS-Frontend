@@ -35,8 +35,8 @@ int ps5wl_gpud_reserve_stacks(void);
  * own: for the process's own blocks, which may stay for the whole session: they share as few chunks as they fit in, and what a guest program causes
  * keeps out of those while others have room, so its chunks go back when it ends.  place and give_back allocate nothing, log nothing and touch no
  * thread-local storage: they run inside malloc and free, as wait and urgent do.
- * wait: until there is room for `bytes` (true), or for 10 s from the first call of a request on (*until 0); 0.5 s for more than 16 MiB on the thread that
- * holds the renderer's lock, which gets no reserve for it.
+ * wait: until there is room for `bytes` (true), or until the guest brought nothing for 10 s, counted from the first call of a request at the earliest
+ * (*until 0); 0.5 s for more than 16 MiB on the thread that holds the renderer's lock, which gets no reserve for it.
  * urgent: wait found no room for this thread's request, and it is the one that takes in the guest's chunks or one that thread may have to wait for (the
  * holder of the renderer's lock): memory kept back for the system may serve it.  wait lets such a thread try again for 10 ms first; the one that takes in
  * the chunks never waits for them. */

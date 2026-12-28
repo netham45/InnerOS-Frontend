@@ -217,6 +217,7 @@ if not meson.is_cross_build()
     test('heap-guest', heap_guest, timeout: 150)
     test('heap-guest-starved', heap_guest, args: ['starved'])
     test('heap-guest-starved-large', heap_guest, args: ['starved-large'])
+    test('heap-guest-starved-slow', heap_guest, args: ['starved-slow'], timeout: 60)
   endif
   # The guest-page wire on a real gpud-host (pool chunks, Venus blobs, GUEST_BLOB proofs, CONTEXT_CLOSING, GUEST_PAGES_RELEASE).
   test('vtest-guest-pages', find_program('python3'), args: [files('tests/vtest-guest-pages.py'), gpud_host], timeout: 300)

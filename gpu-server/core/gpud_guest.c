@@ -625,7 +625,7 @@ bool gpud_guest_changing(void)
 #define ARENA_LOWER 16u                                          /* and falls by so many: a block at a chunk's edge asks for nothing */
 #define ARENA_WAIT_MS 2000u                                      /* a growth wait on the asking client's own thread */
 #define ARENA_DRY_NS (UINT64_C(2) * 1000000000u)                  /* after a wait in vain the next request fails at once for so long: a driver tries a refused one up to nine times */
-#define HEAP_WAIT_MS 10000u                                      /* malloc's: the guest tries a refused chunk again within 2 s */
+#define HEAP_WAIT_MS 10000u                                      /* malloc's, from the request on and from the last chunk on: the guest tries a refused chunk again within 2 s */
 #define HEAP_FEEDER_MS 10u
 #define HEAP_HOLDER_MS 500u                                      /* for a block too large for the reserve, on the thread that holds the renderer's lock */
 #define HEAP_RESERVE_BLOCK (UINT64_C(16) << 20)                  /* the largest it may take of the reserve, which is 32 MiB at best */
@@ -652,6 +652,7 @@ static uint32_t chunk_used[ARENA_CHUNKS];   /* granules allocated in each chunk 
 static uint32_t chunk_heap[ARENA_CHUNKS];   /* of those, the process heap's */
 static uint32_t chunk_own[ARENA_CHUNKS];    /* of those, the process's own blocks, which may stay when the guest's programs are gone */
 static uint64_t arena_used;                  /* granules allocated */
+static uint64_t arena_given_at;              /* when the last chunk came (CLOCK_REALTIME ns), or 0 */
 static uint64_t arena_dry_at;                /* when a wait ended in vain and no chunk came since (CLOCK_REALTIME ns), or 0 */
 static uint32_t heap_waiters;                /* threads in ps5wl_gpud_heap_wait */
 static _Atomic(pthread_t) chunk_thread;      /* the one that takes in the guest's chunks */
@@ -714,6 +715,13 @@ uint32_t gpud_guest_pool_wanted(void)
     const uint32_t wanted = arena_wanted;
     pthread_mutex_unlock(&arena_lock);
     return wanted;
+}
+
+static uint64_t realtime_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
 static struct timespec deadline_in(unsigned ms)
@@ -797,6 +805,7 @@ int gpud_guest_pool_give(uint32_t id, const struct gpud_guest_run *runs, uint32_
         copy = NULL;
         arena_present++;
         if (arena_top <= index) arena_top = index + 1;
+        arena_given_at = realtime_ns();
         arena_dry_at = 0;
         pthread_cond_broadcast(&arena_grown_cond);
     } else if (rc == EIO) {
@@ -1037,16 +1046,12 @@ bool ps5wl_gpud_heap_urgent(void)
 
 bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
 {
-    const bool feeds = heap_feeds();
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    const uint64_t now = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-    if (!*until)
-        *until = now + (feeds ? HEAP_FEEDER_MS : bytes > HEAP_RESERVE_BLOCK && heap_holds_up() ? HEAP_HOLDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
-    if (now >= *until) return false;
-    const struct timespec end = {(time_t)(*until / 1000000000u), (long)(*until % 1000000000u)};
+    const bool feeds = heap_feeds(), picture = !feeds && bytes > HEAP_RESERVE_BLOCK && heap_holds_up();
+    uint64_t now = realtime_ns();
+    if (!*until) *until = now + (feeds ? HEAP_FEEDER_MS : picture ? HEAP_HOLDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
+    if (now >= *until && (feeds || picture)) return false;
     const uint64_t step = HEAP_UNIT / ARENA_GRANULE, need = (bytes ? (bytes + HEAP_UNIT - 1) / HEAP_UNIT : 1) * step;
-    if (feeds || (*until - now > (HEAP_WAIT_MS - HEAP_FEEDER_MS) * UINT64_C(1000000) && heap_holds_up())) {
+    if (feeds || (now < *until && *until - now > (HEAP_WAIT_MS - HEAP_FEEDER_MS) * UINT64_C(1000000) && heap_holds_up())) {
         pthread_mutex_lock(&arena_lock);
         heap_pressed_need = need;
         atomic_store(&heap_pressed, pthread_self());
@@ -1054,12 +1059,16 @@ bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
         return true;
     }
     bool room = false;
-    int rc = 0;
     pthread_mutex_lock(&arena_lock);
     heap_waiters++;
-    while (!heap_kept && !(room = arena_fit(need, step, true) != UINT64_MAX) && !rc) {
+    while (!heap_kept && !(room = arena_fit(need, step, true) != UINT64_MAX)) {
+        /* others may have been faster with what came, but it comes: only a guest that brings nothing any more has nothing left */
+        const uint64_t last = arena_given_at + HEAP_WAIT_MS * UINT64_C(1000000), give_up = picture || last < *until ? *until : last;
+        if (now >= give_up) break;
         arena_ask(need, step);
-        rc = pthread_cond_timedwait(&arena_grown_cond, &arena_lock, &end);
+        const struct timespec end = {(time_t)(give_up / 1000000000u), (long)(give_up % 1000000000u)};
+        (void)pthread_cond_timedwait(&arena_grown_cond, &arena_lock, &end);
+        now = realtime_ns();
     }
     if (!--heap_waiters) {
         arena_asked();

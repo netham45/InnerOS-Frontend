@@ -8,7 +8,7 @@
  *    process that were made in between stay
  *  - at the end of a session the chunks with only such blocks in them are taken back, and the blocks keep their bytes
  * `starved`: no chunk comes and malloc waits, but not on the thread that brings the chunks nor on the one that holds the renderer's lock; `starved-large`:
- * nor for a request larger than the one unit that is free */
+ * nor for a request larger than the one unit that is free; `starved-slow`: chunks come for longer than malloc waits, others take every one, and it goes on */
 #define _GNU_SOURCE
 #include "gpud_guest.h"
 #include "ps5wl_bigheap.h"
@@ -126,6 +126,15 @@ static void no_wait_block(size_t bytes)
 static bool given[CHUNKS];
 static atomic_bool pool_stop, starving, pool_turn;
 static bool starve_large;       /* the requests need two units side by side, and one alone is free */
+static bool starve_slow;        /* and chunks come one by one, each taken at once */
+
+static void give_chunk(uint32_t i)
+{
+    struct gpud_guest_run runs[4];
+    for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * GPUD_GUEST_CHUNK / 4, GPUD_GUEST_CHUNK / 4};
+    CHECK(gpud_guest_pool_give(i, runs, 4) == 0);
+    given[i] = true;
+}
 
 static void *pool_main(void *unused)
 {
@@ -136,15 +145,20 @@ static void *pool_main(void *unused)
         if (atomic_load(&starving)) {
             nap();
             if (!atomic_load(&pool_turn)) continue;
+            for (uint32_t i = 0, slow = starve_slow ? 26 : 0; slow; i++) {
+                if (given[i]) continue;
+                void *taken;
+                give_chunk(i);
+                CHECK(ps5wl_arena_alloc(GPUD_GUEST_CHUNK, GPUD_GUEST_CHUNK, &taken) == 0);
+                have++, slow--;
+                usleep(500 * 1000);
+            }
             if (!starve_large) no_wait_block(3 * MIB / 2);     /* too large for what the last one left of its unit */
             atomic_store(&starving, false);
         }
         for (uint32_t i = 0; i < CHUNKS && have < wanted && !atomic_load(&starving); i++) {
             if (given[i]) continue;
-            struct gpud_guest_run runs[4];
-            for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * GPUD_GUEST_CHUNK / 4, GPUD_GUEST_CHUNK / 4};
-            CHECK(gpud_guest_pool_give(i, runs, 4) == 0);
-            given[i] = true;
+            give_chunk(i);
             if (++have % 8 == 0) {
                 free(book);
                 CHECK((book = malloc(MIB)));
@@ -258,9 +272,10 @@ static int starved(void)
     pthread_t eater;
     CHECK(!pthread_create(&eater, NULL, eat_main, NULL));
     while (!atomic_load(&waits)) nap();
-    if (starve_large) ps5wl_arena_free(row[1], 2 * MIB);
+    if (starve_large && !starve_slow) ps5wl_arena_free(row[1], 2 * MIB);
     nap();
     CHECK(!atomic_load(&eaten));
+    if (starve_slow) goto feed;
     renderer_held = true;
     no_wait_block(starve_large ? 3 * MIB : 3 * MIB / 2);
     CHECK(ps5wl_gpud_heap_urgent());
@@ -274,6 +289,7 @@ static int starved(void)
     renderer_held = false;
     CHECK(!ps5wl_gpud_heap_urgent());     /* its next blocks are ordinary ones */
     CHECK(!atomic_load(&eaten));
+feed:
     atomic_store(&pool_turn, true);
     pthread_join(eater, NULL);
     puts("heap-guest starved ok");
@@ -310,7 +326,8 @@ int main(int argc, char **argv)
     pthread_t pool;
     CHECK(!pthread_create(&pool, NULL, pool_main, NULL));
     while (gpud_guest_mapped_bytes() < 256 * MIB) nap();
-    starve_large = argc > 1 && !strcmp(argv[1], "starved-large");
+    starve_slow = argc > 1 && !strcmp(argv[1], "starved-slow");
+    starve_large = starve_slow || (argc > 1 && !strcmp(argv[1], "starved-large"));
     if (starve_large || (argc > 1 && !strcmp(argv[1], "starved"))) return starved();
 
     /* flexible memory is full: the process's own blocks go on in guest pages */

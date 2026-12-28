@@ -361,7 +361,7 @@ The ops that talk to the core are a table (`src/session.h`):
   The process heap (`common/bigheap`) never uses the SDK allocator, whose pages are wired from the
   console's small VM domain 0: blocks of up to 64 KiB come from the slab (spans of at most 2 GiB in
   all), everything else from explicitly mapped flexible memory. When that is full, except 64 MiB for the
-  system, the heap goes on in pages the guest gave the GPU server, and an allocation waits up to 10 s for
+  system, the heap goes on in pages the guest gave the GPU server, and an allocation waits, until none came for 10 s, for
   the guest to give more; the host memory of Venus devices
   always lies there and goes back to Linux when the device ends. `-Dsession=true` needs `-Dalloc_census=true`, the
   build that routes the heap.
