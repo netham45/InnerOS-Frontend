@@ -6,7 +6,8 @@
  *    of Borderlands 4's shaders ended the compositor there: malloc returned NULL)
  *  - a game's device memory (small blocks, eight threads) lies in guest pages and comes back to the guest within a second of its end, while blocks of the
  *    process that were made in between stay
- *  - at the end of a session the chunks with only such blocks in them are taken back, and the blocks keep their bytes */
+ *  - at the end of a session the chunks with only such blocks in them are taken back, and the blocks keep their bytes
+ * `starved`: no chunk comes and malloc waits, but not on the thread that brings the chunks nor on the one that holds the renderer's lock */
 #define _GNU_SOURCE
 #include "gpud_guest.h"
 #include "ps5wl_bigheap.h"
@@ -46,7 +47,8 @@ static atomic_size_t fl_used;
 static int fl_commit(void *at, size_t len, uint64_t *cookie)
 {
     *cookie = 0;
-    if (atomic_load(&fl_used) + len > FLEXIBLE - FLEXIBLE_FLOOR / (ps5wl_gpud_heap_feeds() ? 2 : 1)) return -1;
+    const size_t used = atomic_load(&fl_used) + len;
+    if (used > FLEXIBLE - FLEXIBLE_FLOOR / 2 || (used > FLEXIBLE - FLEXIBLE_FLOOR && !ps5wl_gpud_heap_urgent())) return -1;
     atomic_fetch_add(&fl_used, len);
     return mprotect(at, len, PROT_READ | PROT_WRITE);
 }
@@ -74,7 +76,15 @@ void ps5wl_heap_route_start(void)
     (void)ps5wl_slab_init(640 * MIB, &spans);
 }
 
-bool ps5wl_heap_route_wait(size_t size, uint64_t *until) { return ps5wl_bigheap_enabled(ps5wl_bigheap_guest) && ps5wl_gpud_heap_wait(size, until); }
+static atomic_uint waits;
+bool ps5wl_heap_route_wait(size_t size, uint64_t *until)
+{
+    atomic_fetch_add(&waits, 1);
+    return ps5wl_bigheap_enabled(ps5wl_bigheap_guest) && ps5wl_gpud_heap_wait(size, until);
+}
+static _Thread_local bool renderer_held;
+bool ps5wl_gpud_renderer_held(void);
+bool ps5wl_gpud_renderer_held(void) { return renderer_held; }
 
 static int gu_reserve(size_t len, void **base) { return ps5wl_gpud_heap_range(len, base); }
 static void *gu_place(size_t len) { return ps5wl_gpud_heap_place(len, true); }
@@ -93,9 +103,27 @@ void *__wrap_realloc(void *p, size_t n) { return ps5wl_realloc(p, n); }
 void __wrap_free(void *p) { ps5wl_free(p); }
 size_t __wrap_malloc_usable_size(void *p) { return ps5wl_malloc_usable_size(p); }
 
+static double since(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)(t.tv_sec - t0->tv_sec) + (double)(t.tv_nsec - t0->tv_nsec) / 1e9;
+}
+static void nap(void) { nanosleep(&(struct timespec){0, 20 * 1000 * 1000}, NULL); }
+
+/* A block for a thread that must not wait for chunks: too large for what the last one left of its unit. */
+static void no_wait_block(void)
+{
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    void *p = malloc(3 * MIB / 2);
+    CHECK(p && since(&t0) < 1.0);
+    memset(p, 1, 3 * MIB / 2);
+}
+
 /* ---- the guest's pool driver ---- */
 static bool given[CHUNKS];
-static atomic_bool pool_stop;
+static atomic_bool pool_stop, starving, pool_turn;
 
 static void *pool_main(void *unused)
 {
@@ -103,7 +131,13 @@ static void *pool_main(void *unused)
     uint32_t wanted = gpud_guest_pool_wanted(), have = 0;
     void *book = NULL;      /* the thread needs memory of its own while the others wait for the chunks it brings */
     while (!atomic_load(&pool_stop)) {
-        for (uint32_t i = 0; i < CHUNKS && have < wanted; i++) {
+        if (atomic_load(&starving)) {
+            nap();
+            if (!atomic_load(&pool_turn)) continue;
+            no_wait_block();
+            atomic_store(&starving, false);
+        }
+        for (uint32_t i = 0; i < CHUNKS && have < wanted && !atomic_load(&starving); i++) {
             if (given[i]) continue;
             struct gpud_guest_run runs[4];
             for (uint32_t r = 0; r < 4; r++) runs[r] = (struct gpud_guest_run){i * GPUD_GUEST_CHUNK + (3 - r) * GPUD_GUEST_CHUNK / 4, GPUD_GUEST_CHUNK / 4};
@@ -205,15 +239,35 @@ static void rebuild_shaders(void)
     ps5wl_bigheap_flush(ps5wl_bigheap_guest);
 }
 
-static double since(const struct timespec *t0)
+static atomic_bool eaten;
+static void *eat_main(void *unused)
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)(t.tv_sec - t0->tv_sec) + (double)(t.tv_nsec - t0->tv_nsec) / 1e9;
+    (void)unused;
+    while (!atomic_load(&waits)) CHECK(malloc(MIB));
+    atomic_store(&eaten, true);
+    return NULL;
 }
-static void nap(void) { nanosleep(&(struct timespec){0, 20 * 1000 * 1000}, NULL); }
+static int starved(void)
+{
+    atomic_store(&starving, true);
+    atomic_store(&waits, 0);
+    pthread_t eater;
+    CHECK(!pthread_create(&eater, NULL, eat_main, NULL));
+    while (!atomic_load(&waits)) nap();
+    nap();
+    CHECK(!atomic_load(&eaten));
+    renderer_held = true;
+    no_wait_block();
+    renderer_held = false;
+    CHECK(!atomic_load(&eaten));
+    atomic_store(&pool_turn, true);
+    pthread_join(eater, NULL);
+    puts("heap-guest starved ok");
+    fflush(stdout);
+    _exit(0);
+}
 
-int main(void)
+int main(int argc, char **argv)
 {
     alarm(120);   /* a lock held around an allocation hangs */
     char path[] = "heap-guest-memXXXXXX";
@@ -242,6 +296,7 @@ int main(void)
     pthread_t pool;
     CHECK(!pthread_create(&pool, NULL, pool_main, NULL));
     while (gpud_guest_mapped_bytes() < 256 * MIB) nap();
+    if (argc > 1 && !strcmp(argv[1], "starved")) return starved();
 
     /* flexible memory is full: the process's own blocks go on in guest pages */
     struct block big;

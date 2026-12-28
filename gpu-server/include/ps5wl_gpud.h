@@ -34,14 +34,16 @@ int ps5wl_gpud_reserve_stacks(void);
  * units of guest pages anywhere in it, and units back.  0 or a positive errno; NULL at once when no pool chunk has room (the guest is asked for more).
  * own: for the process's own blocks, which may stay for the whole session: they share as few chunks as they fit in, and what a guest program causes
  * keeps out of those while others have room, so its chunks go back when it ends.  place and give_back allocate nothing, log nothing and touch no
- * thread-local storage: they run inside malloc and free, as wait and feeds do.
+ * thread-local storage: they run inside malloc and free, as wait and urgent do.
  * wait: until there is room for `bytes` (true), or for 10 s from the first call of a request on (*until 0).
- * feeds: this is the thread that takes in the guest's chunks, or one that thread waits for.  It does not wait for them: wait lets it try again for 10 ms. */
+ * urgent: there is no room for a unit, and this is the thread that takes in the guest's chunks or one it may have to wait for (the holder of the
+ * renderer's lock): memory kept back for the system may serve it.  wait lets such a thread try again for 10 ms first; the one that takes in the chunks
+ * never waits for them. */
 int ps5wl_gpud_heap_range(uint64_t bytes, void **base);
 void *ps5wl_gpud_heap_place(size_t bytes, bool own);
 void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own);
 bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until);
-bool ps5wl_gpud_heap_feeds(void);
+bool ps5wl_gpud_heap_urgent(void);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */
 void ps5wl_gpud_log_venus_backing(void);

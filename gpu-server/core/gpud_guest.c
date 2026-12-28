@@ -165,7 +165,7 @@ struct claim { uint64_t addr, end; };
 static pthread_mutex_t claims_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct claim *claims;
 static size_t claims_n, claims_cap;
-static _Atomic(pthread_t) claims_grower;     /* allocates with claims_lock held, which the next chunk needs (ps5wl_gpud_heap_feeds) */
+static _Atomic(pthread_t) claims_grower;     /* allocates with claims_lock held, which the next chunk needs (heap_feeds) */
 
 /* The first claim whose end lies above addr. Called with claims_lock held. */
 static size_t claim_find(uint64_t addr)
@@ -1001,21 +1001,36 @@ void ps5wl_gpud_heap_give_back(void *at, size_t bytes, bool own)
     pthread_mutex_unlock(&arena_lock);
 }
 
-bool ps5wl_gpud_heap_feeds(void)
+/* This is the thread that takes in the guest's chunks, or one it waits for that does nothing but this allocation. */
+static bool heap_feeds(void)
 {
     const pthread_t self = pthread_self();
     return pthread_equal(atomic_load(&chunk_thread), self) || pthread_equal(atomic_load(&claims_grower), self);
 }
 
+/* vtest.c: this thread holds the renderer's lock.  The guest's requests for a shape's size need it and come on the connection the chunks come on, so a chunk
+ * may lie behind this thread. */
+extern bool ps5wl_gpud_renderer_held(void) __attribute__((weak));
+static bool heap_holds_up(void) { return ps5wl_gpud_renderer_held && ps5wl_gpud_renderer_held(); }
+
+bool ps5wl_gpud_heap_urgent(void)
+{
+    if (!heap_feeds() && !heap_holds_up()) return false;
+    pthread_mutex_lock(&arena_lock);
+    const bool room = !heap_kept && arena_fit(HEAP_UNIT / ARENA_GRANULE, HEAP_UNIT / ARENA_GRANULE, true) != UINT64_MAX;
+    pthread_mutex_unlock(&arena_lock);
+    return !room;
+}
+
 bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
 {
-    const bool feeds = ps5wl_gpud_heap_feeds();
+    const bool feeds = heap_feeds();
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     const uint64_t now = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
     if (!*until) *until = now + (feeds ? HEAP_FEEDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
     if (now >= *until) return false;
-    if (feeds) return true;
+    if (feeds || (*until - now > (HEAP_WAIT_MS - HEAP_FEEDER_MS) * UINT64_C(1000000) && heap_holds_up())) return true;
     const struct timespec end = {(time_t)(*until / 1000000000u), (long)(*until % 1000000000u)};
     const uint64_t step = HEAP_UNIT / ARENA_GRANULE, need = (bytes ? (bytes + HEAP_UNIT - 1) / HEAP_UNIT : 1) * step;
     bool room = false;
@@ -1067,9 +1082,9 @@ EXPORT int ps5wl_arena_alloc(uint64_t size, uint64_t align, void **va)
     void *renderer = NULL;
     while (found == UINT64_MAX && !rc) {
         arena_ask(need, step);
-        /* A client's own thread waits for them (gpud_guest_arena_wait_scope), bounded.  An OpenGL client's request runs under the renderer's lock: it
-         * waits too, with that lock let go; where it cannot be, the others would wait along, and it fails at once. */
-        if (!arena_wait_scope && !renderer) {
+        /* The thread waits for them, bounded.  An OpenGL client's request that runs under the renderer's lock waits with that lock let go; where it
+         * cannot be, the others would wait along, and it fails at once. */
+        if (!arena_wait_scope && !renderer && heap_holds_up()) {
             if (!ps5wl_gpud_renderer_wait_begin || !ps5wl_gpud_renderer_wait_end) break;
             pthread_mutex_unlock(&arena_lock);
             renderer = ps5wl_gpud_renderer_wait_begin();

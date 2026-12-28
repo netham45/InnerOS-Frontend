@@ -67,6 +67,7 @@ bool ps5wl_bigheap_init(struct ps5wl_bigheap *heap, const struct ps5wl_bigheap_b
 bool ps5wl_bigheap_enabled(const struct ps5wl_bigheap *heap);
 
 void *ps5wl_bigheap_alloc(struct ps5wl_bigheap *heap, size_t size, size_t alignment);   /* whole pages; alignment 0 or a power of two up to a unit */
+void ps5wl_bigheap_retry(struct ps5wl_bigheap *heap);   /* the next request asks the backend for memory, however lately it refused */
 bool ps5wl_bigheap_owns(const struct ps5wl_bigheap *heap, const void *ptr);
 size_t ps5wl_bigheap_usable(const struct ps5wl_bigheap *heap, const void *ptr);   /* 0 for a pointer that is not a block start of ours */
 bool ps5wl_bigheap_free(struct ps5wl_bigheap *heap, void *ptr);   /* false: not ours, nothing done; the free site recorded is the caller's return address */

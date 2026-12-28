@@ -231,24 +231,37 @@ static struct ps5wl_bigheap *page_owner(const void *ptr)
 		ps5wl_bigheap_owns(ps5wl_bigheap_device, ptr) ? ps5wl_bigheap_device : NULL;
 }
 
-/* Most callers, the shader compiler first, do not survive a NULL: while more memory can come, the request waits for it. */
-static bool more_comes(size_t size, uint64_t *until)
+static inline void *try_alloc(size_t size)
 {
-	return size <= PS5WL_BIGHEAP_MAX_BLOCK && ps5wl_heap_route_wait(size, until);
+	void *ptr = ps5wl_slab_alloc(size);
+	return ptr ? ptr : page_alloc(size ? size : 1, 0);
+}
+
+static inline void *try_aligned(size_t alignment, size_t size)
+{
+	void *ptr = alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
+	return ptr ? ptr : page_alloc(size ? size : 1, alignment);
+}
+
+/* Nothing has room (alignment 0: malloc's).  Most callers, the shader compiler first, do not survive a NULL: while more memory can come, the request waits for
+ * it.  Apart from the paths above, which it would make slower. */
+static __attribute__((noinline, cold)) void *wait_alloc(size_t alignment, size_t size)
+{
+	uint64_t until = 0;
+	void *ptr = NULL;
+	while (!ptr && size <= PS5WL_BIGHEAP_MAX_BLOCK && ps5wl_heap_route_wait(size, &until)) {
+		ps5wl_bigheap_retry(ps5wl_bigheap_flexible);
+		ptr = alignment ? try_aligned(alignment, size) : try_alloc(size);
+	}
+	if (!ptr)
+		errno = ENOMEM;
+	return ptr;
 }
 
 static void *block_alloc(size_t size)
 {
-	uint64_t until = 0;
-	void *ptr;
-	do {
-		ptr = ps5wl_slab_alloc(size);
-		if (!ptr)
-			ptr = page_alloc(size ? size : 1, 0);
-	} while (!ptr && more_comes(size, &until));
-	if (!ptr)
-		errno = ENOMEM;
-	return ptr;
+	void *ptr = try_alloc(size);
+	return __builtin_expect(ptr != NULL, 1) ? ptr : wait_alloc(0, size);
 }
 
 /* A block of ours freed; false for a pointer that is not ours. */
@@ -281,16 +294,8 @@ static void *aligned_block(size_t alignment, size_t size)
 		errno = pow2(alignment) ? ENOMEM : EINVAL;
 		return NULL;
 	}
-	uint64_t until = 0;
-	void *ptr;
-	do {
-		ptr = alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
-		if (!ptr)
-			ptr = page_alloc(size ? size : 1, alignment);
-	} while (!ptr && more_comes(size, &until));
-	if (!ptr)
-		errno = ENOMEM;
-	return ptr;
+	void *ptr = try_aligned(alignment, size);
+	return ptr ? ptr : wait_alloc(alignment, size);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)

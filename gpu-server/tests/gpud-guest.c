@@ -353,8 +353,10 @@ static void *give_later(void *arg)
 }
 
 /* the renderer's lock, as vtest.c lets it go for a wait */
-static bool renderer_held;
+static bool renderer_held, renderer_stays;     /* stays: held, and may not be let go here */
 static unsigned renderer_waits;
+bool ps5wl_gpud_renderer_held(void);
+bool ps5wl_gpud_renderer_held(void) { return renderer_held || renderer_stays; }
 void *ps5wl_gpud_renderer_wait_begin(void);
 void ps5wl_gpud_renderer_wait_end(void *token);
 void *ps5wl_gpud_renderer_wait_begin(void)
@@ -377,7 +379,8 @@ static void test_arena(void)
     bool settled;
     const uint64_t others = gpud_guest_mapped_bytes();               /* the lost-queue mapping of test_gpu_imports */
     assert(gpud_guest_pool_wanted() == 128);
-    assert(ps5wl_arena_alloc(64 << 10, 0, &va) == ENOMEM);           /* no chunk yet: fails at once on a shared thread */
+    renderer_stays = true;
+    assert(ps5wl_arena_alloc(64 << 10, 0, &va) == ENOMEM);           /* no chunk yet: fails at once while others wait for this thread's lock */
     assert(gpud_guest_pool_wanted() == 128);
     assert(take(0) == EINVAL);
     /* any ids: the arena puts the chunks one after another */
@@ -422,15 +425,22 @@ static void test_arena(void)
     assert(take_back(SPARE_ALL, given) == 0);
     assert(give_wanted(given, 384) >= 80);
 
-    /* a request larger than any free run asks for the chunks it needs beside those that are there, at once, and fails on a shared thread */
+    /* a request larger than any free run asks for the chunks it needs beside those that are there, at once, and fails under that lock */
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == ENOMEM);
     const unsigned more = give_wanted(given, 384);
     assert(more > 0 && more <= 150);
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);
     ps5wl_arena_free(b, 300 * MIB);
     (void)take_back(SPARE_ALL, given);
-    /* on a client's own thread it waits, bounded, for the chunks it asked for */
+    renderer_stays = false;
+    /* a driver's thread without the lock waits, bounded, for the chunks it asked for (a 4K picture's upload was refused with 4 GiB free in Linux) */
     pthread_t giver;
+    assert(!pthread_create(&giver, NULL, give_later, given));
+    assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0 && !renderer_waits);
+    pthread_join(giver, NULL);
+    ps5wl_arena_free(b, 300 * MIB);
+    (void)take_back(SPARE_ALL, given);
+    /* and so does a client's own */
     assert(!pthread_create(&giver, NULL, give_later, given));
     gpud_guest_arena_wait_scope(true);
     assert(ps5wl_arena_alloc(300 * MIB, 0, &b) == 0);

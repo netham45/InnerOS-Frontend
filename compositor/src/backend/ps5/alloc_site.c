@@ -46,7 +46,7 @@ int __real_munmap(void *address, size_t size);
  * PS5WL_HOST_FLEXIBLE_FLOOR_MIB to the system, which maps loaded modules, libc's own heap, default thread stacks and shared memory there.  Beyond that a block
  * lies in pages Linux gave the GPU server, once there is a guest (ps5wl_host_heap_guest_begin); the host memory of Venus devices lies there from the first
  * block on, as a game's own memory does on a PC.  When Linux has yet to bring the next pages, malloc waits for them. */
-#define SLAB_CAP_MIB 2048u         /* the two share the slab's registry, 4 GiB of spans */
+#define SLAB_CAP_MIB 2048u         /* together the two hold what the slab's registry does, 2 GiB of spans */
 #define DEVICE_SLAB_CAP_MIB 2048u
 
 extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
@@ -65,9 +65,11 @@ static const struct ps5wl_slab_spans slab_spans = { slab_span_alloc, slab_span_f
 
 static int flexible_commit(void *at, size_t len, uint64_t *cookie) {
 	size_t available = 0;
-	/* the thread that takes in Linux's pages cannot wait for them: the little it needs may come from half of the system's part */
-	const size_t floor = ((size_t)PS5WL_HOST_FLEXIBLE_FLOOR_MIB << 20) / (ps5wl_gpud_heap_feeds() ? 2 : 1);
-	if (sceKernelAvailableFlexibleMemorySize(&available) != 0 || available < len + floor)
+	const size_t floor = (size_t)PS5WL_HOST_FLEXIBLE_FLOOR_MIB << 20;
+	if (sceKernelAvailableFlexibleMemorySize(&available) != 0 || available < len + floor / 2)
+		return -1;
+	/* what a thread needs that Linux's next pages wait for may come from half of the system's part */
+	if (available < len + floor && !ps5wl_gpud_heap_urgent())
 		return -1;
 	return ps5wl_bigheap_ps5_flexible_backend.commit(at, len, cookie);
 }
