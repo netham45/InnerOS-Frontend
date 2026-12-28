@@ -1,0 +1,69 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0242] vkr: a context knows its program when it is made
+
+The program a context is for (0237) was set by the connection's thread as soon as the context had been asked for.  Its worker makes it a moment later, and the first one
+of a session initializes the renderer before that.  The call then read a list of contexts that wasn't there yet, and the compositor ended with a segmentation fault while
+Linux started; for any later context it could find none, and the game's memory budget left out the game's other contexts.  The program now comes with the request, and the
+worker sets it.
+
+Seen once, beside a busy machine: testbed run 20261228T135708-k-load-b-1.
+---
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -209,7 +209,7 @@ render_context_dispatch_init(struct render_context *ctx,
+    if (shmem_ptr == MAP_FAILED)
+       return false;
+ 
+-   if (!render_state_create_context(ctx, req->flags, ctx->name_len, ctx->name)) {
++   if (!render_state_create_context(ctx, req->flags, ctx->name_len, ctx->name, req->program)) {
+       munmap(shmem_ptr, req->shmem_size);
+       return false;
+    }
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -128,6 +128,7 @@ struct render_context_op_init_request {
+    struct render_context_op_header header;
+    uint32_t flags; /* VIRGL_RENDERER_CONTEXT_FLAG_*/
+    size_t shmem_size;
++   uint64_t program; /* the guest process it is for (vkr_context_set_program), or 0 */
+    /* followed by 1 shmem fd and optionally 1 eventfd */
+ };
+ 
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -185,10 +185,12 @@ bool
+ render_state_create_context(struct render_context *ctx,
+                             uint32_t flags,
+                             uint32_t name_len,
+-                            const char *name)
++                            const char *name,
++                            uint64_t program)
+ {
+    if (!vkr_renderer_create_context(ctx->ctx_id, flags, name_len, name))
+       return false;
++   vkr_renderer_set_program(ctx->ctx_id, program);
+ 
+    render_state_add_context(ctx);
+ 
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -18,7 +18,8 @@ bool
+ render_state_create_context(struct render_context *ctx,
+                             uint32_t flags,
+                             uint32_t name_len,
+-                            const char *name);
++                            const char *name,
++                            uint64_t program);
+ 
+ void
+ render_state_destroy_context(uint32_t ctx_id);
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -268,7 +268,6 @@ vkr_renderer_create_context(uint32_t ctx_id,
+ void
+ vkr_renderer_set_program(uint32_t ctx_id, uint64_t program)
+ {
+-   /* under the lock: the connection's thread calls it, and only its worker may end the context */
+    VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
+    struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
+    if (ctx)

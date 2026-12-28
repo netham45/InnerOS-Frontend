@@ -8062,8 +8062,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #endif
         if (p[0] != 4 || !venus_offered()) return false;
-        c->ctx = gpud_core_context_create(c->name, retire, venus_context_lost, c);
-        if (c->ctx && n == 3) vkr_renderer_set_program(c->ctx, p[1] | (uint64_t)p[2] << 32);
+        c->ctx = gpud_core_context_create(c->name, n == 3 ? p[1] | (uint64_t)p[2] << 32 : 0, retire, venus_context_lost, c);
         {
             GPUD_PF_START(at);
             GPUD_PF_MARK(GPUD_VTEST_CONTEXT, at, gpud_pf_request(), gpud_pf_vctx(c), p[0]);

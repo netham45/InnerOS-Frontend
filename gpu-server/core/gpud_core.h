@@ -9,7 +9,8 @@
 typedef void (*gpud_retire_fn)(void *, uint32_t ring, uint64_t fence);
 typedef void (*gpud_context_lost_fn)(void *);
 size_t gpud_core_capset(void *data);
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn retire,
+/* program: the guest process the context is for, or 0 (vkr_context_set_program). The context itself is made later, by its worker. */
+uint32_t gpud_core_context_create(const char *name, uint64_t program, gpud_retire_fn retire,
                                   gpud_context_lost_fn lost, void *opaque);
 void gpud_core_context_destroy(uint32_t ctx);
 /* FN1: venus fence/blob ledger for the watchdog (gpud_core_fe_stats never blocks; busy = locks it skipped). oldest_fence_ns is 0 with no

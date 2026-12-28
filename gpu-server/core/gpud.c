@@ -640,7 +640,7 @@ static int render_server_stop(unsigned shared_ms)
     return 0;
 }
 
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
+uint32_t gpud_core_context_create(const char *name, uint64_t program, gpud_retire_fn fn,
                                   gpud_context_lost_fn lost, void *opaque)
 {
     struct context *c = calloc(1, sizeof(*c));
@@ -704,7 +704,7 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
     wake[0] = stop[0] = stop[1] = -1;
     const struct render_context_op_init_request init = {
         .header.op = RENDER_CONTEXT_OP_INIT, .flags = 4,
-        .shmem_size = timeline_bytes,
+        .shmem_size = timeline_bytes, .program = program,
     };
     const int init_fds[2] = { shm, wake[1] };
     if (!CONTEXT_SEND(c, init, init_fds, 2)) goto fail;
