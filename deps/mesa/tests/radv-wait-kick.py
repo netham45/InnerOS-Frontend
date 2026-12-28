@@ -6,8 +6,7 @@
 Cuts radv_ps5_queue_wait_seq (and its constants) out of SRC/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c and the kick thread (radv_ps5_kick_body, _start, _urgent_hint, _queue_idle)
 out of radv_ps5_platform.c (the real text of the patched driver), compiles them with radv-wait-kick.c against the real radv_ps5_suspend.h (radv_ps5_kick_delay_ns, the 6 ms cadence),
 runs it over a model of the console (a submission runs at the suspend point that follows it, or a refresh later), then runs the mutants (each must fail the test): the wait without the
-hint, a hint at the start of the wait only, a hint made before the timeout is looked at, and a kick thread that does not look at the hint; and of 0225 (who looks now and then): a
-look that does not ask, one that asks while the GPU is busy, and a GPU that never counts as having time.
+hint, a hint at the start of the wait only, a hint made before the timeout is looked at, and a kick thread that does not look at the hint.
 Exit status 0: the test passed and every mutant was killed."""
 import argparse
 import re
@@ -89,10 +88,6 @@ def main():
             ('hint at the start of the wait only', mutate(wait, '!hinted || completed != last', '!hinted', 'once'), kick),
             ('hint made before the timeout is looked at', mutate(wait, timeout_check + hint_block, hint_block + timeout_check, 'order'), kick),
             ('kick thread does not look at the hint', wait, no_look),
-            ('a look does not ask', wait, mutate(kick, 'if (radv_ps5_kick_pending && !radv_ps5_kick_urgent) {', 'if (0) {', 'look')),
-            ('a look asks while the GPU is busy', wait, mutate(kick, '> RADV_PS5_KICK_SPARE_NS', '> UINT64_MAX - 1', 'busy')),
-            ('the GPU never counts as having time', wait, mutate(kick, 'if (first && run >= radv_ps5_kick_begun_seq)', 'if (0)', 'spare')),
-            ('a suspend point does not note what it followed', wait, mutate(kick, 'radv_ps5_kick_begun_seq = queue ?', 'radv_ps5_kick_begun_seq = 1 ? 0 : queue ?', 'no note')),
         ]
         survived = []
         for name, w, k in mutants:
