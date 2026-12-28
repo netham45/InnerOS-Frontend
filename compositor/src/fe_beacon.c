@@ -104,6 +104,13 @@ static void fe_vm_by_container(char *out, size_t capacity) {
  * had the pages or how far the pagedaemon got.  Pages here are the console's (16 KiB each).  Runs on the watchdog thread, which must never wait: kernel
  * counters only, no allocator call (the allocator totals are in host-memory's malloc_stats_fast line; rss_kb above is the 1 Hz heap proxy). */
 static void fe_emit_vm_line(uint64_t seq) {
+	/* Read once: it never changes.  Not hw.physmem, the same number in bytes: Sony's kernel refuses it (not on its approved list, kernel_1060 0x57e3be)
+	 * and prints an error for every read. */
+	static int64_t physmem;
+	if (physmem == 0) {
+		const int64_t pages = fe_sysctl_number("hw.availpages");
+		physmem = pages < 0 ? -1 : pages * getpagesize();
+	}
 	char by_vm[FE_VM_CONTAINERS * 24];
 	fe_vm_by_container(by_vm, sizeof(by_vm));
 	ps5log("fe: beacon-vm seq=%" PRIu64 " pages=%" PRId64 " free=%" PRId64 " wire=%" PRId64 " act=%" PRId64
@@ -116,7 +123,7 @@ static void fe_emit_vm_line(uint64_t seq) {
 		fe_sysctl_number("vm.stats.vm.v_free_min"), fe_sysctl_number("vm.stats.vm.v_free_reserved"),
 		fe_sysctl_number("vm.stats.vm.v_free_target"), fe_sysctl_number("vm.stats.vm.v_pdwakeups"),
 		fe_sysctl_number("vm.stats.vm.v_pdpages"), fe_sysctl_number("vfs.bufspace"), fe_sysctl_number("vfs.numdirtybuffers"),
-		fe_sysctl_number("hw.physmem"), by_vm);
+		physmem, by_vm);
 }
 
 /* A per-process sysctl of the kernel's appmgr node (kern.app.<name>.<pid>): the number for this process, -1 when the console lacks it. */
