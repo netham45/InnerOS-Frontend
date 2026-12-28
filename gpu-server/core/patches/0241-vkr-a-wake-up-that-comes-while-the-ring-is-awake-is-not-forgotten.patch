@@ -1,0 +1,63 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0241] vkr: a wake-up that comes while the ring is awake is not forgotten
+
+A game's thread could wait for good for the answer to one command, and the game with it: Shadow of the Tomb Raider's native version stayed on its first loading screen,
+its picture still at 60 frames a second.
+
+The ring thread sleeps after an idle timeout (Mesa: 1 ms) and says so in the ring's status.  Mesa's driver looks at the status after each command and then notifies the
+ring, but at most once an idle timeout by its own clock.  The ring looks for commands once more after it has said that it sleeps, so it can find one by itself whose
+sender has already seen it idle.  That sender's notification then comes to a ring that is awake, later still when the sender loses its CPU before it reads the clock.  The ring
+dropped it, and slept an idle timeout after the command, which is before the driver may notify it again.  A command sent in between was never seen.  On the main ring the next
+frame's commands helped; a thread that makes pipelines has a ring of its own and sends nothing else until the answer is there.
+
+A notification now keeps the ring awake for an idle timeout from when it came.  The driver read its clock before that, so its next command either finds the ring awake or
+brings a notification.  Upstream's renderer has the same gap.
+
+Test: tests/venus-ring-head.c (late_notification).
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -547,6 +547,22 @@
+       vkr_ring_flush_head(ring, ctx, streams);
+ }
+ 
++/* A notification that came while the ring was awake keeps it awake for an idle timeout from when it came.  The driver sees the ring idle and notifies it, but not again for that
++ * long (Mesa's vn_ring_submit_internal; it reads its clock before the notification leaves).  The ring may have found that command by itself, just before it slept: then the
++ * notification comes later, and a ring that slept again by the command's time would not hear of the next one, and a guest thread that waits for its answer waited for good. */
++static bool
++vkr_ring_notified(struct vkr_ring *ring, uint64_t *last_submit)
++{
++   if (!ring->pending_notify)
++      return false;
++   mtx_lock(&ring->mutex);
++   ring->pending_notify = false;
++   if ((int64_t)(ring->notify_tick - *last_submit) > 0)
++      *last_submit = ring->notify_tick;
++   mtx_unlock(&ring->mutex);
++   return true;
++}
++
+ static int
+ vkr_ring_thread(void *arg)
+ {
+@@ -610,7 +626,8 @@
+       if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
+          vkr_ring_finish_updates(ring, &metrics);
+          vkr_ring_flush_head(ring, ctx, streams);
+-         ring->pending_notify = false;
++         if (vkr_ring_notified(ring, &last_submit) && (int64_t)(loop_now - last_submit) < (int64_t)idle_ticks)
++            continue;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+          if (!wait)
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -94,7 +94,7 @@
+    void *cmd;
+ 
+    mtx_t mutex;
+-   /* Protected by mutex; only paired with this ring's idle-wake path. */
++   /* Protected by mutex: when the last notification came (pending_notify). */
+    uint64_t notify_tick;
+ #if PS5WL_PF
+    uint64_t pf_notify_ns;

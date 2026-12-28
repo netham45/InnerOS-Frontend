@@ -1190,6 +1190,13 @@ The server only gives a ticket for what it can keep: the address space and the p
 filled up again whenever a blob was made. When there is no room left it gets none, and the guest sends the next blob without one, waits, and passes the refusal
 on. A blob with a ticket that fails all the same (the server is out of heap) is answered with its errno; the core then ends the context.
 
+### A sleeping ring and its wake-up
+
+A ring thread sleeps after the driver's idle timeout (Mesa: 1 ms) and sets the ring's idle bit. Mesa notifies a ring it sees idle, at most once an idle timeout
+by its own clock. A notification that comes while the ring is awake therefore keeps it awake for an idle timeout from then on (patch 0241): the ring may have
+found that command by itself, and slept again before the driver may notify it once more. Each guest thread that makes pipelines has a ring of its own and
+sends nothing else until its answer is there, so one command missed was a thread that waited for good. Test: `tests/venus-ring-head.c`.
+
 ### The program a Vulkan context is for
 
 `GET_PARAM(0x10AB)` = `[1, 1]`: a Venus `CONTEXT_INIT` may be `[4, program lo, hi]`, the guest process (its tgid) the context is for; 0 or the one-word form

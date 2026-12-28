@@ -3,6 +3,7 @@
  *  - the head reaches the tail once the ring idles (within a few milliseconds), and after the ring stops;
  *  - a command with a reply shows its head at once, while a long command later in the same batch is still running;
  *  - the guest never stalls for good: a producer much faster than a slow consumer fills the ring (128 KiB and 16 KiB) and finishes, so the head keeps coming at a stride;
+ *  - a ring that sleeps is woken as the driver wakes it: at most one notification an idle timeout, also when that one came while the ring was awake (vkr 0241);
  *  - the point of it: a watcher counts the head values the guest could have seen; lazy publication shows a fraction of the switched-off count.
  * Every scenario runs with the switch off too (venus_ring_opts) and must pass the safety and progress checks there as well; only the count differs. */
 #define _GNU_SOURCE
@@ -89,6 +90,7 @@ struct rig {
     struct vkr_descriptor_pool pool;
 };
 
+static uint64_t idle_timeout_ns = UINT64_C(1) << 40; /* never */
 static struct rig *rig_start(uint32_t ring_bytes, unsigned streams, unsigned opts)
 {
     char profile[32];
@@ -136,7 +138,7 @@ static struct rig *rig_start(uint32_t ring_bytes, unsigned streams, unsigned opt
         .resource = memory, .head = { 0, 4 }, .tail = { 64, 68 }, .status = { 128, 132 },
         .buffer = { CTRL, CTRL + ring_bytes }, .extra = { CTRL + ring_bytes, CTRL + ring_bytes + EXTRA },
     };
-    r->ring = vkr_ring_create(&rl, c, UINT64_C(1) << 40);
+    r->ring = vkr_ring_create(&rl, c, idle_timeout_ns);
     assert(r->ring);
     r->ring->id = 7;
     list_add(&r->ring->head, &c->rings);
@@ -288,6 +290,37 @@ static void stop_in_command(unsigned streams, unsigned opts)
     assert(!atomic_load(&violations));
 }
 
+/* 5. a program sends a command just as its ring goes to sleep.  The ring finds the command by itself, and the driver, which saw the ring idle, has read its clock and notifies the
+ * ring a little later: `late` of an idle timeout after the command.  The driver sends no other notification for one idle timeout (vn_ring_submit_internal).  The program's next
+ * command comes within it, `next` after the notification: it must run.  (Shadow of the Tomb Raider's first loading screen stayed for good, 2026-12-27.) */
+static void late_notification(unsigned streams, double late, double next)
+{
+    const double timeout_ms = 100;
+    idle_timeout_ns = (uint64_t)(timeout_ms * 1e6);
+    struct rig *r = rig_start(16 * 1024, streams, 0);
+    atomic_uint *const status = (atomic_uint *)(r->mem + 128);
+    put_reset(r);
+    wait_head(r, r->cur, 2000, "late notification: the first command");
+    spin_ns(late * timeout_ms * 1e6);
+    double notified = now_ms();
+    vkr_ring_notify(r->ring);
+    spin_ns(next * timeout_ms * 1e6);
+    put_reset(r);
+    if ((atomic_load(status) & VK_RING_STATUS_IDLE_BIT_MESA) && now_ms() - notified >= timeout_ms)
+        vkr_ring_notify(r->ring);
+    wait_head(r, r->cur, 2000, "late notification: the command after it");
+    /* nothing more: the ring sleeps, and one notification wakes it */
+    for (const double t0 = now_ms(); !(atomic_load(status) & VK_RING_STATUS_IDLE_BIT_MESA);)
+        assert(now_ms() - t0 < 20 * timeout_ms && "the ring never slept");
+    put_reset(r);
+    vkr_ring_notify(r->ring);
+    wait_head(r, r->cur, 2000, "late notification: a sleeping ring");
+    assert(atomic_load(&resets) == 3 && !atomic_load(&violations));
+    printf("  notify  streams=%u: %.0f %% of an idle timeout late, the next command %.0f %% after it\n", streams, late * 100, next * 100);
+    rig_stop(r, true);
+    idle_timeout_ns = UINT64_C(1) << 40;
+}
+
 int main(void)
 {
     calibrate();
@@ -299,6 +332,8 @@ int main(void)
         assert(on * 4 < off); /* the point of it */
         reply_is_immediate(streams, 0);
         reply_is_immediate(streams, VENUS_RING_NO_LAZY_HEAD);
+        late_notification(streams, .2, .9);
+        late_notification(streams, .8, .5);
         stop_in_command(streams, 0);
         stop_in_command(streams, VENUS_RING_NO_LAZY_HEAD);
         flood(streams, 0, 128 * 1024, 30000);
