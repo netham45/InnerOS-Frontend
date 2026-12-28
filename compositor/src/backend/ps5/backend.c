@@ -293,16 +293,14 @@ static void guest_reap(struct ps5_backend *b) {
 }
 /* Whether the display can show this guest image itself in this commit; asks for its VideoOut registration on first sight. */
 static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct wlr_output_state *s,
- struct ps5_scanout_image *image) {
- const struct wlr_fbox *src = &s->buffer_src_box;
- if (!wlr_fbox_empty(src) &&
-     (src->x != 0 || src->y != 0 || !ps5_scanout_first_pixels(image, (uint32_t)src->width, (uint32_t)src->height)))
-  return PS5_PATH_OVERLAY;
+ const struct ps5_scanout_image *image) {
  const enum ps5_scanout_path path = ps5_scanout_qualify(image, b->mode.width, b->mode.height);
  if (path != PS5_PATH_DIRECT) return path;
- /* Over the whole screen, or it is composited. */
+ /* The whole image over the whole screen, or it is composited. */
  const struct wlr_box *dst = &s->buffer_dst_box;
- if (!wlr_box_empty(dst) && (dst->x || dst->y || dst->width != b->mode.width || dst->height != b->mode.height))
+ const struct wlr_fbox *src = &s->buffer_src_box;
+ if ((!wlr_box_empty(dst) && (dst->x || dst->y || dst->width != b->mode.width || dst->height != b->mode.height)) ||
+     (!wlr_fbox_empty(src) && (src->x != 0 || src->y != 0 || src->width != image->width || src->height != image->height)))
   return PS5_PATH_OVERLAY;
  if (b->render_unproven) return PS5_PATH_UNPROVEN;
  int i = ps5_direct_find(&b->direct, s->buffer);

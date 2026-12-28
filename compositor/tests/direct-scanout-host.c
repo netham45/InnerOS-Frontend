@@ -99,14 +99,6 @@ static void test_qualify(void) {
 	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE);
 	image.width = 1920; image.height = 1200;
 	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE);
-	/* a picture that reaches over the display's edge: VideoOut finds its first pixels where they would be in an image of that size, or it isn't given to it */
-	image = whole; image.height = 2161;
-	assert(qualify(image, 3840, 2160) == PS5_PATH_SIZE);
-	assert(ps5_scanout_first_pixels(&image, 3840, 2160) && qualify(image, 3840, 2160) == PS5_PATH_DIRECT);
-	image = whole; image.width = 3841;                                      /* 31 tiles a row, not 30 */
-	assert(!ps5_scanout_first_pixels(&image, 3840, 2160) && image.width == 3841);
-	image = whole;
-	assert(!ps5_scanout_first_pixels(&image, 3840, 2161) && !ps5_scanout_first_pixels(&image, 3968, 2160));
 	assert(ps5_vo_pixel_format(PS5_VO_RGBA8) == 0x8000000022000000ULL);
 	assert(ps5_vo_pixel_format(PS5_VO_BGRA8) == 0x8000000000000000ULL);
 }

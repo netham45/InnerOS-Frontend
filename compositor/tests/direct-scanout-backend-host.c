@@ -342,7 +342,7 @@ struct ps5_capture *ps5_capture_listen_snapshot(unsigned w, unsigned h, size_t n
 }
 void ps5_capture_destroy(struct ps5_capture *c) { (void)c; }
 int ps5_capture_fd(const struct ps5_capture *c) { (void)c; return -1; }
-bool ps5_capture_serve(struct ps5_capture *c) { (void)c; return true; }
+void ps5_capture_serve(struct ps5_capture *c) { (void)c; }
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *usage) { (void)usage; return -1; }
 /* No import service: zc_scanout.c runs each import on the loop thread. */
 struct ps5_import_svc *ps5_import_svc_create(void (*thread_init)(void)) { (void)thread_init; return NULL; }
@@ -518,8 +518,8 @@ static void ev_failed(void *data, struct ps5_zc_image *o, uint32_t reason) { (vo
 static const struct ps5_zc_image_listener image_listener = { ev_done, ev_failed };
 static void sync_client(void) { CHECK(wl_display_roundtrip(client) >= 0); }
 
-/* A guest scanout image: a tiled RADV image in direct memory, or (linear) a dumb one. The guest shows its first W x H pixels. */
-static struct cimage *create_image_of(bool linear, unsigned height) {
+/* A guest scanout image: a tiled RADV image in direct memory, or (linear) a dumb one. */
+static struct cimage *create_image(bool linear) {
 	const uint64_t handle = 0x10000ull * (table_n + 1);
 	CHECK(table_n < MAX_HANDLES);
 	void *memory = NULL;
@@ -531,7 +531,7 @@ static struct cimage *create_image_of(bool linear, unsigned height) {
 	desc[PS5_ZC_PHYS + 1] = (uint32_t)((uint64_t)(uintptr_t)memory >> 32);
 	desc[PS5_ZC_EXTENT] = (uint32_t)EXTENT;
 	desc[PS5_ZC_ALIGNMENT] = linear ? 0x4000 : 0x10000;
-	desc[PS5_ZC_WIDTH] = W; desc[PS5_ZC_HEIGHT] = height;
+	desc[PS5_ZC_WIDTH] = W; desc[PS5_ZC_HEIGHT] = H;
 	desc[PS5_ZC_DEPTH] = desc[PS5_ZC_MIPS] = desc[PS5_ZC_LAYERS] = desc[PS5_ZC_SAMPLES] = 1;
 	desc[PS5_ZC_FORMAT] = VK_FORMAT_R8G8B8A8_UNORM;
 	desc[PS5_ZC_USAGE] = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -556,7 +556,6 @@ static struct cimage *create_image_of(bool linear, unsigned height) {
 	CHECK(!c->failed);
 	return c;
 }
-static struct cimage *create_image(bool linear) { return create_image_of(linear, H); }
 static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
 
 /* Wait for a condition, the display untouched. */
@@ -617,7 +616,6 @@ static uint32_t screen_pixel(void) {
 	CHECK(p && displayed_slot() < (int)PS5_VO_FIRST_SLOT);
 	return p[0] & 0xffffff;
 }
-static uint32_t screen_colour(unsigned y) { return y & 1 ? 0x404040 : 0x00ff00; }      /* rows in turn, in colours that are the same in RGBA and BGRA */
 static void paint(struct cimage *c, uint32_t color) {
 	uint32_t *p = c->memory;
 	for (size_t i = 0; i < W * H; i++) p[i] = color;
@@ -866,25 +864,6 @@ int main(void) {
 	CHECK(strstr(line, " linear=") && strstr(line, " direct=") && !registered(dumb->memory));
 	CHECK(show(a, 202));
 	printf("PASS a linear image is composited\n%s\n", line);
-
-	/* A fullscreen window that is a line higher than the display, as KWin makes them at some scales: the line over the edge isn't shown, and the rest is neither scaled
-	 * nor moved. Scanned out like any other image. */
-	{
-		struct cimage *tall = create_image_of(false, H + 1), *drawn = create_image_of(true, H + 1);
-		(void)show(tall, 210);
-		RUN_UNTIL(registered(tall->memory));
-		CHECK(show(tall, 211) && displayed_address() == tall->memory);
-		uint32_t *rows = drawn->memory;
-		for (unsigned y = 0; y <= H; y++)
-			for (unsigned x = 0; x < W; x++) rows[y * W + x] = y == H ? 0xffffff : screen_colour(y);
-		CHECK(!show(drawn, 212));
-		const uint32_t *composite = displayed_address();         /* as lavapipe writes it: row after row */
-		if (display_height == H)
-			for (unsigned y = 0; y < H; y++)
-				for (unsigned x = 0; x < W; x++) CHECK((composite[y * W + x] & 0xffffff) == screen_colour(y));
-		CHECK(show(a, 213));
-		printf("PASS a picture one line higher than the display loses that line and nothing else\n");
-	}
 
 	/* 7. A slow composite: the guest is answered while it runs and draws its next frame into the other buffer (a two-buffer guest: linear images, so composited);
 	 * the frame on screen is the one it presented, and it is not answered again before that render has completed. */

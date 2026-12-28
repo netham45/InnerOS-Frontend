@@ -1511,11 +1511,11 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     const uint64_t last = first + (uint64_t)(view_h - 1) * stride + (uint64_t)view_w * 4;
     struct stat st;
     const bool guest = backing.guest != NULL;   /* guest pages: already mapped by gpud, held for us */
-    /* The image is in the display's tiled layout and stride and offset are what the guest was told (vkr_linear_tiled): it is exported whole,
-     * and the compositor shows it from its first pixel on (virtio_gpu_plane_atomic_check). */
+    /* The image is in the display's tiled layout and stride and offset are what the guest was told (vkr_linear_tiled): only all of it can
+     * be shown. The guest kernel takes no part of a blob on the display (virtio_gpu_plane_atomic_check). */
     struct gpud_guest_image image_note;
     const bool tiled = guest && gpud_guest_map_image(backing.guest, &image_note);
-    if (tiled && (image_note.width != width || image_note.height != height || offset || x || y)) {
+    if (tiled && (image_note.width != width || image_note.height != height || offset || view_w != width || view_h != height)) {
         ps5log("gpud blob scanout id=%u refused: %ux%u+%u+%u of %ux%u asked of a tiled %ux%u image", id, view_w, view_h, x, y, width, height,
                image_note.width, image_note.height);
         gpud_guest_map_drop(backing.guest);
@@ -1532,7 +1532,7 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     for (struct ps5wl_scanout_export *it = scanout_live; it; it = it->next) {
         if (it->owner == c && it->blob && it->resource_id == id &&
             it->resource_serial == backing.serial && it->core_ref &&
-            it->desc[5] == (tiled ? width : view_w) && it->desc[6] == (tiled ? height : view_h) &&
+            it->desc[5] == view_w && it->desc[6] == view_h &&
             (tiled || (it->desc[18] == stride && it->desc[19] == first)) &&
             it->desc[11] == VK_FORMAT_B8G8R8A8_UNORM) {
             out[0] = 0; out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
@@ -1603,7 +1603,7 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
             d[0] = (uint32_t)image_note.physical; d[1] = (uint32_t)(image_note.physical >> 32);
             d[2] = (uint32_t)image_note.extent; d[3] = (uint32_t)(image_note.extent >> 32);
         }
-        d[4] = 65536; d[5] = width; d[6] = height;
+        d[4] = 65536;
         d[12] = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         d[13] = VK_IMAGE_CREATE_ALIAS_BIT;
         d[14] = VK_IMAGE_TILING_OPTIMAL;
