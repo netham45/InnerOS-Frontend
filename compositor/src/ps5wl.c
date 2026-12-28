@@ -54,6 +54,7 @@
 #include "backend/ps5/keyboard_state.h"
 #include "keyroute.h"
 #include "quitprompt.h"
+#include "manager_page.h"
 #include "build_identity.h"
 #include "guest_pointer.h"
 #include "guest_cursor_follow.h"
@@ -611,15 +612,14 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	}
 	wlr_log(WLR_INFO, "quit prompt shown");
 	keyboard_release_all(server);
-	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL,
-		server->session != NULL && ps5wl_st_state(server->session) == PS5WL_SESSION_POWERING_OFF);
+	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL);
 	reset_cursor_mode(server);
 	wlr_seat_pointer_clear_focus(server->seat);
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	server_publish_input_route(server);
 }
 
-/* Every way out of the prompt (confirm, force, cancel, pad confirm) goes through here, so the pointer always returns to the guest
+/* Every way out of the prompt (confirm, force, manager, cancel, pad confirm) goes through here, so the pointer always returns to the guest
  * or to the surface under the cursor, whatever the session does next (a refused or ignored power button leaves the guest running). */
 static void server_hide_quit_prompt(struct tinywl_server *server) {
 	ps5wl_quit_prompt_hide(server->quit_prompt);
@@ -804,6 +804,10 @@ static void keyboard_handle_key(
 				wlr_log(WLR_INFO, "quit prompt force off");
 				server_quit(server, true);
 				server_hide_quit_prompt(server);
+			} else if (answer == PS5WL_PROMPT_MANAGER && server->session != NULL) {
+				/* Without a manager to open there is nothing to show: the menu stays. */
+				if (ps5wl_manager_page_open())
+					server_hide_quit_prompt(server);
 			} else if (answer == PS5WL_PROMPT_CANCEL) {
 				wlr_log(WLR_INFO, "quit prompt cancelled");
 				server_hide_quit_prompt(server);

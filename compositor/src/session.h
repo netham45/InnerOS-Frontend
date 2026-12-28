@@ -99,6 +99,8 @@ void ps5wl_session_watch(struct ps5wl_session *session);
 /*
  * Ask the session to end. From RUNNING: send the power button, then wait
  * indefinitely for guest poweroff (or an explicit force=true request to HALT).
+ * Asked again while it waits, it sends the power button again: the guest may
+ * have been told to go on at its own shutdown dialog.
  * From IDLE, completion is deferred to the next loop turn. Calls after
  * teardown has started are ignored.
  */

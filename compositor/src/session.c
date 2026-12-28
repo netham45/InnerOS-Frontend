@@ -405,11 +405,6 @@ void ps5wl_session_quit(struct ps5wl_session *s, bool force) {
 		}
 		return;
 	case PS5WL_SESSION_POWERING_OFF:
-		if (force) {
-			wlr_log(WLR_INFO, "session: forced quit");
-			begin_stop(s, "forced", true);
-		}
-		return;
 	case PS5WL_SESSION_RUNNING:
 		break;
 	}

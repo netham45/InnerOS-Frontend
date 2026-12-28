@@ -5,7 +5,7 @@ The upstream MIT license and attribution are preserved in `LICENSE`. The source
 retains tinywl's scene graph, xdg-shell, seat, input and move/resize handling.
 Super+Tab cycles compositor windows; Alt+F1/Alt+Tab cycle too, except
 while the Linux guest's display surface has focus (they then belong to the guest).
-Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share ask to quit
+Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share open the Quit prompt
 (see "Guest session and Quit" below).
 
 All builds enter the Ubuntu 26.04 LTS rootless build container through `env/run`.
@@ -90,7 +90,8 @@ tap-to-click and two-finger scrolling. Sticks, Cross and triggers are **not**
 mouse actions. In a standalone compositor without a guest, only the
 touchpad's movement/physical press provide a pointer fallback.
 Ctrl+Alt+Backspace or Options+Create (Share) asks to quit; with the
-prompt open Cross confirms and Circle cancels. The physical keyboard's raw
+prompt open Cross shuts down, Square forces off, Triangle opens the InnerOS
+manager and Circle cancels. The physical keyboard's raw
 USB HID usages and modifier bits are logged on transitions to diagnose VT
 SysRq key translations without remapping the stock guest keymap.
 
@@ -252,12 +253,17 @@ frames with none refused, clean exit), *recover-keep* (the lost renderer detache
 
 The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so Alt+Escape,
 Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share open a modal Quit prompt. For a guest,
-Enter, `y` or Cross selects **Shut down** (send the virtual power button once and let the guest's
-own desktop policy decide); `f` or Square selects **Force off** (HALT now). Escape, `n`, BackSpace
-or Circle cancels the prompt. All other keys are swallowed. When the guest is still running after
-Shut down, reopen the same prompt with any Quit shortcut: **Force off remains available**, while
-Enter/Cross cannot send another power key or force HALT. The guest's desktop dialog is not bypassed:
-cancel the compositor prompt to choose its power-off action in the guest, keep waiting, or explicitly select Force off.
+Enter, `y` or Cross selects **Shut down** (press the virtual power button and let the guest's
+own desktop policy decide); `f` or Square selects **Force off** (HALT now); `m` or Triangle opens the
+**InnerOS manager**. Escape, `n`, BackSpace or Circle cancels the prompt. All other keys are swallowed.
+The prompt is the same while the guest shuts down: Shut down then presses the power button again and never forces HALT.
+The guest's desktop dialog is not bypassed: cancel the compositor prompt to choose its power-off action in the guest,
+keep waiting, or explicitly select Force off.
+
+For the InnerOS manager the compositor sends `POST /api/open` to the launcher's manager on the loopback interface
+(`src/manager_page.h`), which puts the page of its dashboard tile on the screen. The guest goes on in the background, as after
+the PS button. When no manager takes the request the prompt stays.
+
 While the prompt is up it owns the pointer (no client keeps pointer focus, a pointer lock/confine or a move/resize;
 the guest's held mouse buttons are released). Shut down, Force off and Cancel all hand the pointer back through one
 path: to the guest while it is still alive (RUNNING or waiting after the power button, so its shutdown dialog stays
@@ -265,7 +271,7 @@ clickable) or else to the surface under the cursor.
 
 There is no automatic 60-second shutdown timeout. When the guest stops itself, the compositor
 HALTs the stopped core, returns donated RAM, DETACHes and exits; a guest that remains at a dialog
-can remain there indefinitely. SIGINT/SIGTERM request Shut down without a prompt, even if repeated;
+can remain there indefinitely. SIGINT/SIGTERM request Shut down without a prompt, each time they are sent;
 SIGUSR1 explicitly forces HALT. Force off still preserves the core's HALT safety/retry rules and
 never releases live donated RAM. Without a guest the prompt asks about exiting the compositor.
 

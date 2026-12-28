@@ -107,18 +107,18 @@ int main(void) {
 	CHECK(ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF, "powering off");
 	/* The guest still owns pointer/keyboard/pad while it shuts down (its own dialog, or an ignored power button). */
 	CHECK(ps5wl_session_guest_alive(ps5wl_session_state(s)), "powering off: guest still gets input");
-	ps5wl_session_quit(s, false);   /* a second unforced request changes nothing */
-	CHECK(!f.done_called, "not done before the guest stops");
+	ps5wl_session_quit(s, false);   /* a second unforced request is another press of the button, nothing more */
+	CHECK(!f.done_called && ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF, "not done before the guest stops");
 	run_until_done(loop, &f, 3000);
 	CHECK(f.done_called && f.done_count == 1 && f.done_clean, "done once, clean");
-	CHECK(strcmp(f.calls, "attach,donate,boot,power,halt,ramret,detach,") == 0, "orderly teardown order");
+	CHECK(strcmp(f.calls, "attach,donate,boot,power,power,halt,ramret,detach,") == 0, "orderly teardown order");
 	CHECK(f.polls >= 3 && f.polls <= 4, "polled until stopped");
 	CHECK(f.halt_timeout == 1234, "halt bound passed");
 	CHECK(ps5wl_session_state(s) == PS5WL_SESSION_DONE, "state done");
 	ps5wl_session_quit(s, true);    /* ignored after DONE */
 	CHECK(f.done_count == 1, "no second done");
 	ps5wl_session_destroy(s);
-	CHECK(strcmp(f.calls, "attach,donate,boot,power,halt,ramret,detach,") == 0, "destroy after done runs nothing");
+	CHECK(strcmp(f.calls, "attach,donate,boot,power,power,halt,ramret,detach,") == 0, "destroy after done runs nothing");
 
 	/* The guest can stay at an OS shutdown dialog indefinitely: Quit does not force it off. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1;

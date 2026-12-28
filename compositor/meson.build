@@ -12,7 +12,7 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/session_thread.c', 'src/thread_hb.c', 'src/runtime.c', 'src/quitprompt.c']
+sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/session_thread.c', 'src/thread_hb.c', 'src/runtime.c', 'src/quitprompt.c', 'src/manager_page.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 pulse = dependency('ps5wl-pulse', static: true)
 kernel_copy_link_args = []
@@ -436,6 +436,13 @@ if not meson.is_cross_build()
     command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   keys_client = executable('keys-client', ['tests/keys-client.c', vk_header, vk_code],
     dependencies: [dependency('wayland-client', version: '>=1.24.0'), xkbcommon])
+  sc_xml = meson.project_source_root() / '../build/host/sources/wlroots-0.20.2/protocol/wlr-screencopy-unstable-v1.xml'
+  executable('screen-capture', ['tests/vulkan-host-capture.c',
+    custom_target('sc-client-header', input: sc_xml, output: 'wlr-screencopy-unstable-v1-client-protocol.h',
+      command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@']),
+    custom_target('sc-code', input: sc_xml, output: 'wlr-screencopy-unstable-v1-protocol.c',
+      command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])],
+    dependencies: dependency('wayland-client', version: '>=1.24.0'))
   wp_dir = meson.project_source_root() / '../build/host/sources/wayland-protocols-1.47'
   wlr_dir = meson.project_source_root() / '../build/host/sources/wlroots-0.20.2/protocol'
   gs_xmls = [wp_dir / 'stable/xdg-shell/xdg-shell.xml', wp_dir / 'stable/presentation-time/presentation-time.xml',

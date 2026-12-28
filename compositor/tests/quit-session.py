@@ -2,13 +2,14 @@
 """End-to-end Quit path of a headless compositor with a fake guest session (host tier).
 
 Keys are typed through a virtual keyboard (keys-client); the "guest" is a set of shell commands that write a trace file
-(src/session_cmd.c). Covers the quit prompt, signals, and guest self-poweroff.
+(src/session_cmd.c), the "manager" a socket. Covers the quit prompt, signals, and guest self-poweroff.
 """
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -18,7 +19,7 @@ BUILD = ROOT / 'build/host'
 if os.environ.get('PS5WL_BUILD_ENV') != '1':
     raise SystemExit('Run compositor/tests/quit-session.sh through env/run')
 
-EVDEV_ESC, EVDEV_ENTER, EVDEV_BACKSPACE, EVDEV_F = 1, 28, 14, 33
+EVDEV_ESC, EVDEV_ENTER, EVDEV_BACKSPACE, EVDEV_F, EVDEV_M = 1, 28, 14, 33, 50
 ALT, CTRL = 8, 4
 
 failures = []
@@ -75,6 +76,11 @@ class Compositor:
 
     def keys(self, *steps):
         subprocess.run([str(BUILD / 'compositor/keys-client'), *steps], env=self.env, check=True, timeout=20)
+
+    def screen(self):
+        picture = Path(self.dir) / 'screen.ppm'
+        subprocess.run([str(BUILD / 'compositor/screen-capture'), str(picture)], env=self.env, check=True, timeout=20)
+        return picture.read_bytes()
 
     def logtext(self):
         self.log.seek(0)
@@ -164,26 +170,34 @@ try:
 finally:
     c.stop()
 
-# 5. No timer and no repeated-SIGTERM escalation: a new prompt still offers Force off.
+# 5. No timer and no repeated-SIGTERM escalation: during a shutdown the prompt is the same one, and all of its choices work.
 c = Compositor('qs-force', session=True, never_stops=True)
 try:
+    desktop = c.screen()
+    c.keys(*alt_esc())
+    prompt = c.screen()
+    check(prompt != desktop, 'force: the prompt is on the screen')
+    c.keys('tap:%d' % EVDEV_ESC, 'sleep:100')
+    check(c.screen() == desktop, 'force: and gone after Escape')
     c.proc.send_signal(signal.SIGTERM)
     check(wait_for(lambda: 'power' in c.trace_lines()), 'force: SIGTERM sends the power button')
     c.proc.send_signal(signal.SIGTERM)
-    check(c.wait_exit(1.0) is None and c.trace_lines() == ['attach', 'boot', 'power'],
-          'force: repeated SIGTERM cannot force off')
+    check(c.wait_exit(1.0) is None and c.trace_lines() == ['attach', 'boot', 'power', 'power'],
+          'force: a repeated SIGTERM presses the power button again and cannot force off')
     c.keys(*alt_esc())
     check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'force: prompt reopens during shutdown')
+    check(c.screen() == prompt, 'force: the prompt is the same during shutdown')
     c.keys('tap:%d' % EVDEV_ENTER, 'sleep:100')
-    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot', 'power'],
-          'force: Enter cannot force off or send another power key while pending')
+    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot', 'power', 'power', 'power'],
+          'force: Shut down presses the power button again and cannot force off')
     c.keys(*alt_esc())
+    check(c.screen() == prompt, 'force: the prompt is the same after Shut down')
     c.keys('tap:%d' % EVDEV_ESC, 'sleep:100')
     check(c.wait_exit(0.5) is None, 'force: cancel leaves the guest running')
     c.keys(*alt_esc())
     c.keys('tap:%d' % EVDEV_F, 'sleep:100')
     check(c.wait_exit(10) == 0, 'force: f explicitly ends the guest')
-    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'force: HALT then DETACH (%s)' % c.trace_lines())
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'power', 'power', 'halt:3000', 'detach'], 'force: HALT then DETACH (%s)' % c.trace_lines())
     check(json.loads(c.result.read_text())['last_session']['reason'] == 'forced',
           'force: result records explicit Force off')
 finally:
@@ -198,6 +212,43 @@ try:
     check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'direct Force off: no power key')
 finally:
     c.stop()
+
+# M asks the manager for its page, before and during a shutdown, and leaves the guest alone.
+manager = socket.create_server(('127.0.0.1', 0))
+manager.settimeout(5)
+c = Compositor('qs-manager', session=True, never_stops=True, extra_env={'PS5WL_TEST_MANAGER_PORT': str(manager.getsockname()[1])})
+
+
+def asked():
+    """The one request the manager got, whole."""
+    with manager.accept()[0] as conn, conn.makefile('rb') as f:
+        conn.settimeout(5)
+        return f.read()
+
+
+try:
+    desktop = c.screen()
+    expected = b'POST /api/open HTTP/1.1\r\nHost: 127.0.0.1:9640\r\nX-InnerOS: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+    c.keys('mods:%d' % (CTRL | ALT), 'sleep:50', 'tap:%d' % EVDEV_BACKSPACE, 'sleep:50', 'mods:0', 'sleep:100')
+    check(c.screen() != desktop, 'manager: the prompt is on the screen')
+    c.keys('tap:%d' % EVDEV_M, 'sleep:100')
+    check(asked() == expected, 'manager: m asks the manager for its page')
+    check(c.screen() == desktop, 'manager: the prompt is gone')
+    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot'], 'manager: the guest goes on (%s)' % c.trace_lines())
+    c.proc.send_signal(signal.SIGTERM)
+    check(wait_for(lambda: 'power' in c.trace_lines()), 'manager: the guest is asked to shut down')
+    c.keys(*alt_esc())
+    c.keys('tap:%d' % EVDEV_M, 'sleep:100')
+    check(asked() == expected, 'manager: and again during a shutdown')
+    manager.close()
+    c.keys(*alt_esc())
+    prompt = c.screen()
+    c.keys('tap:%d' % EVDEV_M, 'sleep:100')
+    check(c.screen() == prompt != desktop, 'manager: without a manager the prompt stays')
+    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot', 'power'], 'manager: the guest was not touched (%s)' % c.trace_lines())
+finally:
+    c.stop()
+    manager.close()
 
 # 6. No session configured: a plain compositor; the prompt asks about exiting and Enter ends it.
 c = Compositor('qs-plain', session=False)

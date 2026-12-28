@@ -214,7 +214,7 @@ static void on_axis(struct wl_listener *l, void *d) {
 }
 static struct wl_listener l_motion = {.notify = on_motion}, l_button = {.notify = on_button}, l_axis = {.notify = on_axis};
 static struct wl_listener pad_l_motion = {.notify = on_motion}, pad_l_button = {.notify = on_button}, pad_l_axis = {.notify = on_axis};
-static unsigned modal_cross, modal_circle, modal_square;
+static unsigned modal_cross, modal_circle, modal_square, modal_triangle;
 static void on_pad_key(struct wl_listener *l, void *data) {
 	(void)l;
 	struct wlr_keyboard_key_event *ev = data;
@@ -222,6 +222,7 @@ static void on_pad_key(struct wl_listener *l, void *data) {
 	if (ev->keycode == 28) modal_cross++;
 	if (ev->keycode == 1) modal_circle++;
 	if (ev->keycode == 33) modal_square++;
+	if (ev->keycode == 50) modal_triangle++;
 }
 static struct wl_listener l_pad_key = {.notify = on_pad_key};
 static void on_new_input(struct wl_listener *l, void *d) {
@@ -572,7 +573,7 @@ int main(void) {
 	assert(quit_requests == 1);
 	puts("pad: Options+Share requests quit exactly once");
 
-	/* Square maps to F only while the Quit overlay owns the pad. */
+	/* Square maps to F and Triangle to M only while the Quit overlay owns the pad. */
 	modal_flag = true;
 	reset_script();
 	pad.buttons = 0;
@@ -587,10 +588,14 @@ int main(void) {
 	st = add_step(); st->pad_present = true; st->pad = pad;
 	pad.buttons = 0x8000;
 	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0x1000;
+	st = add_step(); st->pad_present = true; st->pad = pad;
 	add_step();
 	run_script();
-	assert(modal_cross == 1 && modal_circle == 1 && modal_square == 1 && ngot == 0);
-	puts("pad modal: Cross=Enter, Circle=Escape, Square=F (Force off)");
+	assert(modal_cross == 1 && modal_circle == 1 && modal_square == 1 && modal_triangle == 1 && ngot == 0);
+	puts("pad modal: Cross=Enter, Circle=Escape, Square=F (Force off), Triangle=M (InnerOS manager)");
 	modal_flag = false;
 
 	/* 9. Four logged-in users, four independent input streams, one touchpad.

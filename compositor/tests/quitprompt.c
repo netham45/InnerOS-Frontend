@@ -21,6 +21,8 @@ int main(void) {
 	CHECK(ps5wl_prompt_key(XKB_KEY_Y) == PS5WL_PROMPT_CONFIRM, "Y confirms");
 	CHECK(ps5wl_prompt_key(XKB_KEY_f) == PS5WL_PROMPT_FORCE, "f forces off");
 	CHECK(ps5wl_prompt_key(XKB_KEY_F) == PS5WL_PROMPT_FORCE, "F forces off");
+	CHECK(ps5wl_prompt_key(XKB_KEY_m) == PS5WL_PROMPT_MANAGER, "m opens the manager");
+	CHECK(ps5wl_prompt_key(XKB_KEY_M) == PS5WL_PROMPT_MANAGER, "M opens the manager");
 	CHECK(ps5wl_prompt_key(XKB_KEY_Escape) == PS5WL_PROMPT_CANCEL, "Escape cancels");
 	CHECK(ps5wl_prompt_key(XKB_KEY_n) == PS5WL_PROMPT_CANCEL, "n cancels");
 	CHECK(ps5wl_prompt_key(XKB_KEY_N) == PS5WL_PROMPT_CANCEL, "N cancels");

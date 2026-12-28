@@ -13,10 +13,11 @@ enum ps5wl_prompt_key {
 	PS5WL_PROMPT_NONE,      /* swallowed, nothing happens */
 	PS5WL_PROMPT_CONFIRM,
 	PS5WL_PROMPT_FORCE,
+	PS5WL_PROMPT_MANAGER,
 	PS5WL_PROMPT_CANCEL,
 };
 
-/* Pure: Return/KP_Enter/y/Y = shut down; f/F = force off; Escape/n/N/BackSpace = cancel. */
+/* Pure: Return/KP_Enter/y/Y = shut down; f/F = force off; m/M = the InnerOS manager's page; Escape/n/N/BackSpace = cancel. */
 enum ps5wl_prompt_key ps5wl_prompt_key(uint32_t keysym);
 
 /* Pure: render lines of text (letters, space and ? = / . -; anything else draws a box) into an ARGB8888 buffer.
@@ -28,7 +29,7 @@ struct wlr_output_layout;
 struct ps5wl_quit_prompt;
 
 struct ps5wl_quit_prompt *ps5wl_quit_prompt_create(struct wlr_scene *scene, struct wlr_output_layout *layout);
-void ps5wl_quit_prompt_show(struct ps5wl_quit_prompt *prompt, bool session_running, bool shutdown_pending);
+void ps5wl_quit_prompt_show(struct ps5wl_quit_prompt *prompt, bool session_running);
 void ps5wl_quit_prompt_hide(struct ps5wl_quit_prompt *prompt);
 bool ps5wl_quit_prompt_visible(const struct ps5wl_quit_prompt *prompt);
 void ps5wl_quit_prompt_destroy(struct ps5wl_quit_prompt *prompt);
