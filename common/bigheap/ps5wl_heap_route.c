@@ -249,7 +249,7 @@ static __attribute__((noinline, cold)) void *wait_alloc(size_t alignment, size_t
 {
 	uint64_t until = 0;
 	void *ptr = NULL;
-	while (!ptr && size <= PS5WL_BIGHEAP_MAX_BLOCK && ps5wl_heap_route_wait(size, &until)) {
+	while (!ptr && size <= PS5WL_BIGHEAP_GUEST_MAX_BLOCK && ps5wl_heap_route_wait(size, &until)) {
 		ps5wl_bigheap_retry(ps5wl_bigheap_flexible);
 		ptr = alignment ? try_aligned(alignment, size) : try_alloc(size);
 	}

@@ -45,6 +45,7 @@ struct ps5wl_bigheap {
 	_Atomic uint64_t st_poison_hits, st_poison_addr, st_poison_val, st_poison_site, st_double_free, st_quar_pages;
 	/* the tables, for max_range bytes */
 	const uint64_t max_range;
+	const size_t max_block;
 	uint32_t *hd, *ft;
 	uint64_t *cookie;              /* backend cookie of each committed unit */
 	atomic_bool *placed;           /* a place backend's range is shared: the units that are this heap's */
@@ -60,10 +61,10 @@ static uint64_t flexible_cookie[FLEXIBLE_PAGES / UNIT_PAGES], flexible_stamped[F
 static atomic_bool flexible_placed[FLEXIBLE_PAGES / UNIT_PAGES];
 static uintptr_t flexible_site[FLEXIBLE_PAGES / STAMP_STRIDE];
 static struct ps5wl_bigheap heaps[3] = {
-	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_MAX_RANGE, .hd = flexible_hd, .ft = flexible_ft, .cookie = flexible_cookie, .placed = flexible_placed,
+	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_MAX_RANGE, .max_block = PS5WL_BIGHEAP_MAX_BLOCK, .hd = flexible_hd, .ft = flexible_ft, .cookie = flexible_cookie, .placed = flexible_placed,
 	  .stamped = flexible_stamped, .site = flexible_site },
-	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_GUEST_RANGE },
-	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_GUEST_RANGE },
+	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_GUEST_RANGE, .max_block = PS5WL_BIGHEAP_GUEST_MAX_BLOCK },
+	{ .lock = ATOMIC_FLAG_INIT, .max_range = PS5WL_BIGHEAP_GUEST_RANGE, .max_block = PS5WL_BIGHEAP_GUEST_MAX_BLOCK },
 };
 struct ps5wl_bigheap *const ps5wl_bigheap_flexible = &heaps[0];
 struct ps5wl_bigheap *const ps5wl_bigheap_guest = &heaps[1];
@@ -475,7 +476,7 @@ void *ps5wl_bigheap_alloc(struct ps5wl_bigheap *h, size_t size, size_t alignment
 {
 	if (!ps5wl_bigheap_enabled(h) || !size || (alignment & (alignment - 1)) || alignment > PS5WL_BIGHEAP_UNIT)
 		return NULL;
-	if (size > PS5WL_BIGHEAP_MAX_BLOCK) {
+	if (size > h->max_block) {
 		atomic_fetch_add_explicit(&h->st_fb_full, 1, memory_order_relaxed);
 		return NULL;
 	}

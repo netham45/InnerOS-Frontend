@@ -627,6 +627,8 @@ bool gpud_guest_changing(void)
 #define ARENA_DRY_NS (UINT64_C(2) * 1000000000u)                  /* after a wait in vain the next request fails at once for so long: a driver tries a refused one up to nine times */
 #define HEAP_WAIT_MS 10000u                                      /* malloc's: the guest tries a refused chunk again within 2 s */
 #define HEAP_FEEDER_MS 10u
+#define HEAP_HOLDER_MS 500u                                      /* for a block no reserve can hold, on the thread that holds the renderer's lock */
+#define HEAP_RESERVE_BLOCK (UINT64_C(32) << 20)                  /* the largest a reserve can hold (common/bigheap's PS5WL_BIGHEAP_MAX_BLOCK) */
 
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t arena_wanted_cond = PTHREAD_COND_INITIALIZER;
@@ -1039,7 +1041,8 @@ bool ps5wl_gpud_heap_wait(size_t bytes, uint64_t *until)
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     const uint64_t now = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-    if (!*until) *until = now + (feeds ? HEAP_FEEDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
+    if (!*until)
+        *until = now + (feeds ? HEAP_FEEDER_MS : bytes > HEAP_RESERVE_BLOCK && heap_holds_up() ? HEAP_HOLDER_MS : HEAP_WAIT_MS) * UINT64_C(1000000);
     if (now >= *until) return false;
     const struct timespec end = {(time_t)(*until / 1000000000u), (long)(*until % 1000000000u)};
     const uint64_t step = HEAP_UNIT / ARENA_GRANULE, need = (bytes ? (bytes + HEAP_UNIT - 1) / HEAP_UNIT : 1) * step;

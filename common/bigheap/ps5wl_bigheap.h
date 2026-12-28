@@ -29,7 +29,8 @@
 #define PS5WL_BIGHEAP_PAGE ((size_t)16384)
 #define PS5WL_BIGHEAP_UNIT ((size_t)(2u << 20))            /* memory is committed and returned in units of this size; the largest alignment served */
 #define PS5WL_BIGHEAP_MIN ((size_t)(64u << 10))             /* the router's threshold: smaller blocks are the slab's */
-#define PS5WL_BIGHEAP_MAX_BLOCK ((size_t)(32u << 20))       /* larger blocks are refused */
+#define PS5WL_BIGHEAP_MAX_BLOCK ((size_t)(32u << 20))       /* the flexible heap refuses larger blocks: one would take most of what the system needs */
+#define PS5WL_BIGHEAP_GUEST_MAX_BLOCK ((size_t)2 << 30)     /* the same for the two heaps in guest pages (a 4K picture is 32 MiB, the desktop's wallpaper more) */
 #define PS5WL_BIGHEAP_MAX_RANGE ((uint64_t)2 << 30)         /* bound of the flexible heap's address range (and of its static run tables) */
 #define PS5WL_BIGHEAP_GUEST_RANGE ((uint64_t)8 << 30)       /* the same for the two heaps in guest pages: the whole arena */
 

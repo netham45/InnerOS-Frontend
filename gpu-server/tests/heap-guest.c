@@ -264,6 +264,9 @@ static int starved(void)
     renderer_held = true;
     no_wait_block(starve_large ? 3 * MIB : 3 * MIB / 2);
     CHECK(ps5wl_gpud_heap_urgent());
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    CHECK(!malloc(40 * MIB) && since(&t0) < 1.5);      /* more than the reserve can ever hold: the others don't wait 10 s for the lock */
     renderer_held = false;
     CHECK(!ps5wl_gpud_heap_urgent());     /* its next blocks are ordinary ones */
     CHECK(!atomic_load(&eaten));
@@ -311,6 +314,13 @@ int main(int argc, char **argv)
     void *p = malloc(9 * MIB);
     CHECK(p && ps5wl_bigheap_owns(ps5wl_bigheap_guest, p));
     block_fill(&big, p, 9 * MIB, 0x5b);
+    /* the desktop's wallpaper: 3940x2160, its upload was refused with any amount of memory free */
+    struct block picture;
+    p = malloc(34041600);
+    CHECK(p && ps5wl_bigheap_owns(ps5wl_bigheap_guest, p));
+    block_fill(&picture, p, 34041600, 0x3b);
+    block_check(&picture);
+    free(p);
     static struct block small[2000];
     unsigned in_guest = 0;
     for (unsigned i = 0; i < 2000; i++) {
