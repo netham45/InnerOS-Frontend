@@ -211,7 +211,7 @@ def main():
 
     # patch 0091: the kick thread makes its suspend point by radv_ps5_kick_delay_ns, at once for a sync-fd export or a drained queue
     kick = function_body(platform, 'radv_ps5_kick_body')
-    check(kick is not None and 'radv_ps5_kick_delay_ns(' in kick and 'radv_ps5_kick_queue_idle()' in kick
+    check(kick is not None and 'radv_ps5_kick_delay_ns(' in kick and 'radv_ps5_kick_queue_idle(&run)' in kick
           and 'cnd_timedwait(' in kick and 'radv_ps5_suspend_point()' in kick, 'the kick thread waits by the cadence rule, then makes the suspend point')
     check(re.search(r'radv_ps5_kick_urgent = false;\s*radv_ps5_kick_pending = false;', kick or ''),
           'a suspend point of the kick thread consumes the urgent hint with the pending request')

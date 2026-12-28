@@ -4156,6 +4156,8 @@ static bool virgl_initialize(void)
 #endif
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
                     virgl_renderer_set_exclusive_native_hook(virgl_allow_reserved_native);
+                    /* The console's driver shows finished work only at certain points; the thread that looks at the guests' OpenGL fences asks for one (Mesa 0225). */
+                    virgl_renderer_set_unready_hook((void (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_await"));
 #if PS5WL_GPUD_LOG_FWD
                     /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
                     struct gpud_ts_result ts_probe;

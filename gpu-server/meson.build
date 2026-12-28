@@ -230,6 +230,9 @@ if not meson.is_cross_build()
     test('vtest-program-binaries', find_program('python3'), args: [files('tests/vtest-program-binaries.py'), gpud_host], timeout: 300)
     # Programs linked by vrend's workers draw, with the host GL threaded (vrend 0205; Zink over lavapipe).
     test('vtest-gl-draw', find_program('python3'), args: [files('tests/vtest-gl-draw.py'), gpud_host], timeout: 120)
+    # The fence thread asks the driver for work that is not seen finished yet (vrend 0242).
+    test('vtest-fence-await', find_program('python3'), args: [files('tests/vtest-fence-await.py'), gpud_host,
+      shared_library('fence-await-driver', 'tests/fence-await-driver.c')], timeout: 120)
   endif
   test('venus-cost-clock', executable('venus-cost-clock-test', 'tests/venus-cost-clock.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))

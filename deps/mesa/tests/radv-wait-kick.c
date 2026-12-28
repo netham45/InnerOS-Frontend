@@ -13,7 +13,12 @@
  *  2. progress: a submission is published but handed to the console 3 ms later (the feeder is busy with an earlier one whose suspend point takes the first request): the wait asks again
  *     when the earlier one completes and the second submission's suspend point is made at once (median wait under 5 ms; with one request only it is the cadence: about 6.5 ms);
  *  3. no block: a wait with the timeout already passed and a wait on a completed submission ask for nothing;
- *  4. blocked: a wait that blocks asks (at least once).
+ *  4. blocked: a wait that blocks asks (at least once);
+ *  5. looks (Mesa 0225): a thread that looks every 0.25 ms and asks when it finds nothing, as gpud does for the desktop's OpenGL fences, sees a submission done after its suspend
+ *     point and not after the cadence (mean under 2 ms), with one suspend point for a submission at most;
+ *  6. looks at a submission the console gets 3 ms later: the same from then on;
+ *  7. looks when a suspend point has followed everything ask for nothing;
+ *  8. looks while a game keeps the GPU busy (a submission takes 30 ms, a new one comes every 5 ms) ask for nothing, and are answered at once again when it no longer does.
  * radv-wait-kick.py builds this against the real sources and kills its mutants. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -71,6 +76,7 @@ static uint64_t issued_at[MAXSEQ];   /* when the console got submission i (0: no
 static pthread_mutex_t hw = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t sp_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool stop;
+static _Atomic uint64_t gpu_ns;      /* how long the GPU needs for a submission (0: no time) */
 
 int radv_ps5_suspend_point(void)
 {
@@ -80,7 +86,7 @@ int radv_ps5_suspend_point(void)
    /* everything the console had when the suspend point began has run */
    pthread_mutex_lock(&hw);
    uint64_t newest = atomic_load(&the_queue.completed);
-   for (uint64_t s = newest + 1; s < MAXSEQ && issued_at[s] != 0 && issued_at[s] <= started; s++)
+   for (uint64_t s = newest + 1; s < MAXSEQ && issued_at[s] != 0 && issued_at[s] + gpu_ns <= started; s++)
       newest = s;
    atomic_store(&the_queue.completed, newest);
    pthread_mutex_unlock(&hw);
@@ -130,6 +136,17 @@ static void console_gets(uint64_t seq)
    radv_ps5_kick_pending = true;
    cnd_signal(&radv_ps5_kick_wanted);
    mtx_unlock(&radv_ps5_kick_lock);
+}
+
+/* gpud's fence thread: looks, asks, sleeps; the milliseconds until it sees seq done */
+static double look(uint64_t seq)
+{
+   const uint64_t t0 = os_time_get_nano();
+   while (atomic_load(&the_queue.completed) < seq) {
+      ps5wl_radv_await();
+      usleep(250);
+   }
+   return (double)(os_time_get_nano() - t0) / 1e6;
 }
 
 static void publish(uint64_t seq) { atomic_store(&the_queue.submitted_seq, seq); }
@@ -233,6 +250,90 @@ int main(void)
       const unsigned h2 = atomic_load(&hints);
       printf("4 blocked: hints by a wait that blocked 20 ms and timed out: %u\n", h2 - h1);
       assert(h2 > h1);
+   }
+   {
+      /* 5: looks.  The submission `late` above never reached the console: the model runs them in order. */
+      console_gets(next_seq - 1);
+      usleep(30000);
+      double all = 0, longest = 0;
+      const uint64_t n0 = ps5m_gq.kick_n;
+      for (int i = 0; i < N; i++) {
+         const uint64_t seq = next_seq++;
+         publish(seq);
+         console_gets(seq);
+         const double ms = look(seq);
+         all += ms;
+         longest = MAX2(longest, ms);
+         usleep(1000);
+      }
+      const uint64_t made = ps5m_gq.kick_n - n0;
+      printf("5 looks: %d submissions, mean %.2f ms, longest %.2f ms, %" PRIu64 " suspend points\n", N, all / N, longest, made);
+      assert(all / N < 2.0);
+      assert(made <= (uint64_t)N);
+
+      /* 6: the console gets it 3 ms later */
+      double later[M];
+      for (int i = 0; i < M; i++) {
+         usleep(20000);
+         const uint64_t prime = next_seq++;
+         publish(prime);
+         console_gets(prime);
+         (void)look(prime);
+         const uint64_t seq = next_seq++;
+         struct feed f = {.seq = seq, .us = 3000};
+         pthread_t feeder;
+         publish(seq);
+         assert(!pthread_create(&feeder, NULL, feeder_thread, &f));
+         later[i] = look(seq);
+         pthread_join(feeder, NULL);
+      }
+      qsort(later, M, sizeof(later[0]), cmp);
+      printf("6 looks at a submission the console gets 3 ms later: median %.2f ms\n", later[M / 2]);
+      assert(later[M / 2] < 5.0);
+
+      /* 7: a suspend point has followed everything, and nothing new is asked for */
+      usleep(20000);
+      const uint64_t urgent7 = ps5m_gq.kick_urgent, n7 = ps5m_gq.kick_n;
+      for (int i = 0; i < 40; i++) {
+         ps5wl_radv_await();
+         usleep(250);
+      }
+      mtx_lock(&radv_ps5_kick_lock);
+      const bool left = radv_ps5_kick_urgent;
+      mtx_unlock(&radv_ps5_kick_lock);
+      printf("7 looks when everything was followed: %" PRIu64 " suspend points, request left: %d\n", ps5m_gq.kick_n - n7, left);
+      assert(ps5m_gq.kick_n == n7 && ps5m_gq.kick_urgent == urgent7 && !left);
+
+      /* 8: the GPU never catches up */
+      gpu_ns = 30000000;
+      uint64_t urgent = 0, before = 0;
+      for (int i = 0; i < 60; i++) {
+         const uint64_t seq = next_seq++;
+         if (i == 20) {
+            urgent = ps5m_gq.kick_urgent;
+            before = ps5m_gq.kick_n;
+         }
+         publish(seq);
+         console_gets(seq);
+         for (int k = 0; k < 20; k++) {
+            ps5wl_radv_await();
+            usleep(250);
+         }
+      }
+      printf("8 looks while the GPU is busy: %" PRIu64 " suspend points hurried, %" PRIu64 " made\n", ps5m_gq.kick_urgent - urgent, ps5m_gq.kick_n - before);
+      assert(ps5m_gq.kick_urgent == urgent && ps5m_gq.kick_n > before);
+      gpu_ns = 0;
+      usleep(50000);
+      all = 0;
+      for (int i = 0; i < 20; i++) {
+         const uint64_t seq = next_seq++;
+         publish(seq);
+         console_gets(seq);
+         all += look(seq);
+         usleep(5000);
+      }
+      printf("  and when it has time again: mean %.2f ms\n", all / 20);
+      assert(all / 20 < 2.0);
    }
    atomic_store(&stop, true);
    pthread_join(refresh, NULL);
