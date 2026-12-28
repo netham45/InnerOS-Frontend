@@ -11,7 +11,7 @@
 _Static_assert(sizeof(size_t) == 8 && sizeof(enum render_context_op) == 4,
                "render protocol requires the pinned x86-64 ABI");
 _Static_assert(sizeof(struct render_client_op_create_context_request) == 40 &&
-               sizeof(struct render_context_op_init_request) == 16 &&
+               sizeof(struct render_context_op_init_request) == 24 &&
                sizeof(struct render_context_op_create_resource_request) == 32 &&
                sizeof(struct render_context_op_submit_cmd_request) == 264,
                "render protocol structure ABI changed");
