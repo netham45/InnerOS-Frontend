@@ -549,14 +549,6 @@ static void guest_gpu_stall_snapshot(void) {
 		argv, sizeof(argv) - 1, 3);
 }
 
-static void guest_soft_renderer_sample(void) {
-	/* One minute, one read-only process. All matches are per-PID (not per
-	 * thread); the summary makes zero offenders distinguishable from a
-	 * sampler that never ran, and carries the scan's exit status. Keep each line within the console relay (guest_sampler.h). */
-	static const char argv[] = "/bin/sh\0-c\0" GS_SOFT_RENDER_SH "\0";
-	guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
-}
-
 static void guest_procmem_sample(void) {
 	/* Every 20 s, one read-only process: guest-wide RSS split and swap, the eight processes and the six process names holding the most anonymous
 	 * memory plus swap (guest_sampler.h GS_PROCMEM_SH). The periodic sampler's meminfo shows MemAvailable collapsing; this names who holds it. */
@@ -1849,8 +1841,6 @@ void ps5wl_session_log_poll(void) {
 		guest_sample_reap();
 		if (guest_log_polls % 10 == 0 && !sampler_pid)
 			guest_sample();
-		if (guest_log_polls % 60 == 0)
-			guest_soft_renderer_sample();
 		if (guest_log_polls % 20 == 7)
 			guest_procmem_sample();
 		guest_memclass_reap();

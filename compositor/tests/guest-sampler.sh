@@ -1,8 +1,8 @@
 #!/bin/sh
 # The guest scripts of src/guest_sampler.h run against a synthetic /proc and /sys, once per awk the guest could have (mawk, busybox awk; an
 # implementation that is not installed is skipped, and at least one must run).  Covers: the periodic sampler (full /proc/stat, vmstat swap/oom/dirty,
-# line length), the GPU stall snapshot (kwin_wayland / Xwayland / steam / game with every thread, D threads), the soft-renderer scan (a vanished file
-# must not abort it, exit status in the summary) and stage G of the deep snapshot (line count, line length, /dev/kmsg framing).
+# line length), the GPU stall snapshot (kwin_wayland / Xwayland / steam / game with every thread, D threads)
+# and stage G of the deep snapshot (line count, line length, /dev/kmsg framing).
 #   CC=<compiler>  TMPDIR=<dir for the fixture tree>  GS_SH=<shell under test, default /bin/sh>
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -298,35 +298,6 @@ run_for_awk() {
 	has "gpu-stall: system D thread listed" "$O/gpu.out" "guest-gpu-stall blocked tid=300 comm=steam"
 	has "gpu-stall: stack of the D thread" "$O/gpu.out" "guest-gpu-stall blocked-stack [<0>] steam_wait+0x1/0x2"
 	has "gpu-stall: empty wchan reads unavailable" "$O/gpu.out" "wchan=unavailable"
-
-	# ---- the soft-renderer scan ----
-	mkdir -p $P/600; printf 'x\n' > $P/600/comm
-	for pid in 610 620 630; do mkdir -p $P/$pid/task/$pid $P/$pid/fd; printf 'app%s\n' $pid > $P/$pid/comm; done
-	printf '7f00-7f01 r-xp 0 0:0 0 /usr/lib/dri/swrast_dri.so\n' > $P/610/maps; printf 'llvmpipe-0\n' > $P/610/task/610/comm
-	printf '7f00-7f01 r-xp 0 0:0 0 /usr/lib/dri/swrast_dri.so\n' > $P/620/maps; printf 'app620\n' > $P/620/task/620/comm
-	ln -sf /dev/dri/renderD128 $P/620/fd/3
-	printf '7f00-7f01 r-xp 0 0:0 0 /usr/lib/libc.so.6\n' > $P/630/maps; printf 'app630\n' > $P/630/task/630/comm
-	ln -sf /nonexistent/maps $P/600/maps     # a maps file that is gone by the time it would be read
-	"$T/dump" soft-render > "$O/soft.sh"
-	# 40 open files in a program without the GPU: they must not cost a process each
-	for n in $(seq 10 49); do ln -sf /dev/null $P/610/fd/$n; done
-	: > "$O/starts"
-	for tool in readlink ls; do
-		rm "$B/$tool"; printf '#!/bin/sh\necho >> "%s"\nexec "%s" "$@"\n' "$O/starts" "$(command -v $tool)" > "$B/$tool"; chmod +x "$B/$tool"
-	done
-	"$SH" "$O/soft.sh" > "$O/soft.out" 2> "$O/soft.err"
-	for tool in readlink ls; do ln -sf "$(command -v $tool)" "$B/$tool"; done
-	echo "starts $(wc -l < "$O/starts" | awk '{ print ($1 <= 4 ? "few" : $1) }')" >> "$O/soft.out"
-	has "soft-render: one process for a program's open files, not one each" "$O/soft.out" "starts few"
-	has "soft-render: llvmpipe thread selected" "$O/soft.out" "guest-soft-render pid=610 comm=app610 llvmpipe=1 lavapipe=0 swrast=1 kms_swrast=0 lvp=0 hardware_fd=0 selected=1"
-	has "soft-render: swrast with a hardware fd is not selected" "$O/soft.out" "pid=620 comm=app620 llvmpipe=0 lavapipe=0 swrast=1 kms_swrast=0 lvp=0 hardware_fd=1 selected=0"
-	hasnt "soft-render: clean process not listed" "$O/soft.out" "pid=630"
-	has "soft-render: scanned processes (kwin, 610, 620, 630; the dangling maps of 600 is skipped), exit status 0" "$O/soft.out" "guest-soft-render summary scanned=4 mapped_only=1 offenders=1 awk_rc=0"
-	# the race itself: without the readable guard the vanished path reaches awk, which must skip it (mawk aborts on a missing operand)
-	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/soft.sh" > "$O/soft-noguard.sh"
-	"$SH" "$O/soft-noguard.sh" > "$O/soft2.out" 2> "$O/soft2.err"
-	has "soft-render: a vanished file is skipped by the awk itself" "$O/soft2.out" "awk_rc=0"
-	has "soft-render: scan still finds the offender" "$O/soft2.out" "guest-soft-render pid=610"
 
 	# ---- the per-process memory scan ----
 	pm() { mkdir -p "$P/$1"; printf 'Name:\t%s\nVmRSS:\t%s kB\nRssAnon:\t%s kB\nRssFile:\t%s kB\nRssShmem:\t%s kB\nVmSwap:\t%s kB\n' "$2" "$3" "$4" "$5" "$6" "$7" > "$P/$1/status"; }

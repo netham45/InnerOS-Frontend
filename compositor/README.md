@@ -1101,11 +1101,6 @@ per guest process with `llvmpipe-*`/lavapipe threads or `swrast_dri.so`,
 `kms_swrast_dri.so`, or `libvulkan_lvp.so` mapped; the summary line reports
 the number scanned and found so an empty census is distinguishable from a
 missing sampler. Software rendering is a defect, not a benchmark setting.
-Stock PS5 guest sessions independently run a read-only `/proc` census through
-the native CONSOLE follower once per minute. `guest-soft-render pid=...` names
-each process with those same software drivers/threads; `guest-soft-render
-summary scanned=... offenders=...` prints even when no offender was found.
-The stock guest image and its environment are unchanged.
 After a real SDDM user login and at least one presented guest frame, if the scanout frame counter stays flat for five one-second polls while guest
 GPU requests keep rising since the last frame (the guest asks for work and nothing reaches the screen; an idle desktop, with both flat, never
 qualifies), ps5wl takes a bounded read-only `/proc` snapshot of the X and Wayland servers, KWin, Plasma, Steam, Wine and the game (`Xorg`,
@@ -1114,8 +1109,6 @@ of every one of its threads (at most 96), the first four kernel-stack lines, plu
 `guest-gpu-stall summary matched=... threads=...` distinguishes no matching processes
 from missing diagnostics. It repeats no faster than once per 60 seconds while
 the stall lasts, and re-arms when a frame is presented. No SysRq writes are issued.
-`guest-soft-render summary ... awk_rc=N` carries the scan's own exit status: the scan builds its path list in the shell with every operand tested
-readable and the awk reads each file itself, so a thread that exits mid-scan costs one skipped file (mawk aborted the whole run, `scanned=0`).
 
 The periodic guest sampler (`guest-sample /proc/...` every ten seconds) reads `/proc/stat` in full (`cpu=`, per-cpu `cpuN=user,system,idle`,
 `ctxt`, `btime`, `processes`, `procs_running`, `procs_blocked`, `intr`/`softirq` totals) and `/proc/vmstat` with `pswpin`/`pswpout`, `oom_kill`

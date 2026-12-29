@@ -123,43 +123,6 @@
 	GS_BIN "/awk '{print \"guest-gpu-stall blocked-stack \" substr($0,1,250)}'; " \
 	"done"
 
-/* ---- the soft-renderer scan (D3) ----
- * One minute, one read-only process. A path list is built by the shell with each operand tested readable, and the awk reads every file itself with
- * getline, so a thread that exits mid-scan costs one skipped file instead of mawk aborting the run (scanned=0 in 1198 of 1220 runs). The summary
- * carries the scan's own exit status. A program's open files are read by one ls: one readlink for each started 1,900 processes in a row beside a game. */
-#define GS_SOFT_RENDER_SH \
-	"scan=0; mapped=0; offenders=0; " \
-	"list() { for f in " GS_PROC "/[0-9]*/maps " GS_PROC "/[0-9]*/task/[0-9]*/comm; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }; " \
-	"out=$(list | " GS_BIN "/awk '" \
-	"function pid(path,a,n,i,r) { n=split(path,a,\"/\"); r=\"\"; " \
-		"for (i=1; i<n; i++) if (a[i]==\"proc\") r=a[i+1]; return r } " \
-	"{ f=$0; p=pid(f); if (p==\"\") next; " \
-		"if (f ~ /\\/maps$/) { seen[p]=1; while ((getline l < f) > 0) { " \
-			"if (index(l,\"/swrast_dri.so\")) sw[p]=1; " \
-			"if (index(l,\"/kms_swrast_dri.so\")) kms[p]=1; " \
-			"if (index(l,\"libvulkan_lvp.so\")) lvp[p]=1 } close(f); next } " \
-		"if (f ~ /\\/comm$/) { if ((getline l < f) > 0) { " \
-			"if (l ~ /^llvmpipe-/) ll[p]++; " \
-			"if (l ~ /^(lavapipe|lvp-)/) lv[p]++ } close(f) } } " \
-	"END { for (p in seen) { " \
-		"name=\"?\"; file=\"" GS_PROC "/\" p \"/comm\"; " \
-		"if ((getline value < file)>0) name=substr(value,1,16); close(file); " \
-		"printf \"%s|%s|%u|%u|%u|%u|%u\\n\", " \
-		"p,name,ll[p],lv[p],sw[p],kms[p],lvp[p] } }' 2>/dev/null); rc=$?; " \
-	"printf '%s\\n' \"$out\" | { " \
-	"while IFS='|' read -r p name ll lv sw kms lvp; do " \
-	"[ -n \"$p\" ] || continue; " \
-	"scan=$((scan+1)); [ $((ll+lv+sw+kms+lvp)) -ne 0 ] || continue; " \
-	"hardware=0; case \"$(" GS_BIN "/ls -l \"" GS_PROC "/$p/fd\" 2>/dev/null)\" in *'-> /dev/dri/'*) hardware=1;; esac; " \
-	"software=0; if [ $((ll+lv)) -gt 0 ] || " \
-	"{ [ $((sw+kms+lvp)) -gt 0 ] && [ \"$hardware\" -eq 0 ]; }; then " \
-	"software=1; offenders=$((offenders+1)); else mapped=$((mapped+1)); fi; " \
-	"printf 'guest-soft-render pid=%s comm=%s llvmpipe=%s lavapipe=%s " \
-	"swrast=%s kms_swrast=%s lvp=%s hardware_fd=%s selected=%s\\n' " \
-	"\"$p\" \"$name\" \"$ll\" \"$lv\" \"$sw\" \"$kms\" \"$lvp\" \"$hardware\" \"$software\"; " \
-	"done; printf 'guest-soft-render summary scanned=%s mapped_only=%s offenders=%s awk_rc=%s\\n' " \
-	"\"$scan\" \"$mapped\" \"$offenders\" \"$rc\"; }"
-
 /* ---- the per-process memory scan ----
  * Every 20 s, one read-only process: /proc/<pid>/status of every process (a path list built with each operand tested readable; the awk reads the files itself with
  * getline, so a process that exits mid-scan costs one skipped file). Kernel threads have no VmRSS and are skipped. Prints the guest-wide totals (RSS split into
