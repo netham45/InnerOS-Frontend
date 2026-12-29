@@ -126,7 +126,7 @@
 /* ---- the soft-renderer scan (D3) ----
  * One minute, one read-only process. A path list is built by the shell with each operand tested readable, and the awk reads every file itself with
  * getline, so a thread that exits mid-scan costs one skipped file instead of mawk aborting the run (scanned=0 in 1198 of 1220 runs). The summary
- * carries the scan's own exit status. */
+ * carries the scan's own exit status. A program's open files are read by one ls: one readlink for each started 1,900 processes in a row beside a game. */
 #define GS_SOFT_RENDER_SH \
 	"scan=0; mapped=0; offenders=0; " \
 	"list() { for f in " GS_PROC "/[0-9]*/maps " GS_PROC "/[0-9]*/task/[0-9]*/comm; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }; " \
@@ -150,9 +150,7 @@
 	"while IFS='|' read -r p name ll lv sw kms lvp; do " \
 	"[ -n \"$p\" ] || continue; " \
 	"scan=$((scan+1)); [ $((ll+lv+sw+kms+lvp)) -ne 0 ] || continue; " \
-	"hardware=0; for f in " GS_PROC "/$p/fd/*; do " \
-	"dest=$(" GS_BIN "/readlink \"$f\" 2>/dev/null) || continue; " \
-	"case \"$dest\" in /dev/dri/*) hardware=1; break;; esac; done; " \
+	"hardware=0; case \"$(" GS_BIN "/ls -l \"" GS_PROC "/$p/fd\" 2>/dev/null)\" in *'-> /dev/dri/'*) hardware=1;; esac; " \
 	"software=0; if [ $((ll+lv)) -gt 0 ] || " \
 	"{ [ $((sw+kms+lvp)) -gt 0 ] && [ \"$hardware\" -eq 0 ]; }; then " \
 	"software=1; offenders=$((offenders+1)); else mapped=$((mapped+1)); fi; " \

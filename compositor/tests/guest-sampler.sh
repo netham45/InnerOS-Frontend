@@ -308,7 +308,16 @@ run_for_awk() {
 	printf '7f00-7f01 r-xp 0 0:0 0 /usr/lib/libc.so.6\n' > $P/630/maps; printf 'app630\n' > $P/630/task/630/comm
 	ln -sf /nonexistent/maps $P/600/maps     # a maps file that is gone by the time it would be read
 	"$T/dump" soft-render > "$O/soft.sh"
+	# 40 open files in a program without the GPU: they must not cost a process each
+	for n in $(seq 10 49); do ln -sf /dev/null $P/610/fd/$n; done
+	: > "$O/starts"
+	for tool in readlink ls; do
+		rm "$B/$tool"; printf '#!/bin/sh\necho >> "%s"\nexec "%s" "$@"\n' "$O/starts" "$(command -v $tool)" > "$B/$tool"; chmod +x "$B/$tool"
+	done
 	"$SH" "$O/soft.sh" > "$O/soft.out" 2> "$O/soft.err"
+	for tool in readlink ls; do ln -sf "$(command -v $tool)" "$B/$tool"; done
+	echo "starts $(wc -l < "$O/starts" | awk '{ print ($1 <= 4 ? "few" : $1) }')" >> "$O/soft.out"
+	has "soft-render: one process for a program's open files, not one each" "$O/soft.out" "starts few"
 	has "soft-render: llvmpipe thread selected" "$O/soft.out" "guest-soft-render pid=610 comm=app610 llvmpipe=1 lavapipe=0 swrast=1 kms_swrast=0 lvp=0 hardware_fd=0 selected=1"
 	has "soft-render: swrast with a hardware fd is not selected" "$O/soft.out" "pid=620 comm=app620 llvmpipe=0 lavapipe=0 swrast=1 kms_swrast=0 lvp=0 hardware_fd=1 selected=0"
 	hasnt "soft-render: clean process not listed" "$O/soft.out" "pid=630"
