@@ -95,6 +95,7 @@ struct ps5_direct_guest {
 	uint64_t used_w;
 	/* shared */
 	_Atomic int state;       /* enum ps5_guest_state */
+	_Atomic bool leave;      /* D asks: composite this image until its set, which holds a removed one, is off the screen */
 	/* D */
 	bool dead;
 	int set;                 /* 0: not registered */
@@ -104,7 +105,7 @@ struct ps5_direct_guest {
 struct ps5_direct {
 	struct ps5_direct_ops ops;
 	struct ps5_direct_guest guest[PS5_VO_GUESTS];
-	struct { unsigned n, first; } set[PS5_VO_SETS];
+	struct { unsigned n, first; bool stuck; } set[PS5_VO_SETS];     /* stuck: VideoOut refused to unregister it */
 	uint64_t tick_w, tick_d;
 };
 void ps5_direct_init(struct ps5_direct *d, const struct ps5_direct_ops *ops);
@@ -116,13 +117,15 @@ int ps5_direct_claim(struct ps5_direct *d, void *key, const struct ps5_scanout_i
 int ps5_direct_oldest(struct ps5_direct *d, const void *keep_a, const void *keep_b, const void *keep_c);
 bool ps5_direct_want(struct ps5_direct *d, int i);                                              /* UNSET -> WANTED: the caller posts the add */
 enum ps5_guest_state ps5_direct_state(struct ps5_direct *d, int i);
+bool ps5_direct_leaving(struct ps5_direct *d, int i);                                           /* registered, but to be composited for now */
 void ps5_direct_free(struct ps5_direct *d, int i);                                              /* a RELEASED entry */
 
 /* D. in_use: bit i set when entry i is on screen, flipping or queued. */
 void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use);
 void ps5_direct_defer(struct ps5_direct *d, int i);                                             /* cannot register now (VideoOut is down) */
 void ps5_direct_remove(struct ps5_direct *d, int i);
-/* Unregisters what was removed from sets nothing uses, and releases it.  Returns how many entries became RELEASED. */
+/* Unregisters what was removed from sets nothing uses, and releases it; the other images of a set in use are asked to leave the screen, or a removed one would be held
+ * for as long as they are shown.  Returns how many entries became RELEASED. */
 unsigned ps5_direct_collect(struct ps5_direct *d, uint32_t in_use);
 void ps5_direct_touch(struct ps5_direct *d, int i);                                             /* a commit of it was accepted */
 int ps5_direct_slot(const struct ps5_direct *d, int i);                                         /* -1: not registered */

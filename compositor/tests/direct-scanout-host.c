@@ -7,7 +7,7 @@
 
 #include "direct_scanout.h"
 
-static struct { uint32_t width[PS5_VO_SETS]; void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next; const void *on_screen; } vo;
+static struct { uint32_t width[PS5_VO_SETS]; void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next, refuse; const void *on_screen; } vo;
 
 static int fake_register(void *ctx, unsigned set, unsigned first, void *const *data, unsigned n, const struct ps5_scanout_image *like) {
 	(void)ctx;
@@ -26,6 +26,8 @@ static int fake_register(void *ctx, unsigned set, unsigned first, void *const *d
 	return 0;
 }
 static int fake_unregister(void *ctx, unsigned set) {
+	if (vo.refuse)
+		return -1;
 	(void)ctx;
 	assert(vo.set[set]);
 	for (unsigned s = 0; s < PS5_VO_SLOTS; s++)
@@ -206,6 +208,45 @@ static void test_spare_slot(void) {
 	assert(ps5_direct_claim(&direct, &memory[PS5_VO_GUESTS], &image) == oldest);
 }
 
+/* Two images shown by turns share their set with a removed one: they are composited until the set is off the screen, then shown directly again. */
+static void test_removed_in_a_set_in_use(void) {
+	for (int refused = 0; refused < 2; refused++) {
+		reset();
+		int e[7];
+		uint32_t shown = 0;
+		for (unsigned round = 0; round < 2; round++)
+			for (unsigned i = 0; i < 7; i++) {
+				e[i] = show(i, shown);
+				if (ps5_direct_state(&direct, e[i]) != PS5_GUEST_REGISTERED)
+					continue;
+				flip(e[i], i);
+				shown = 1u << e[i];
+				(void)ps5_direct_collect(&direct, shown);
+			}
+		int a = -1, b = -1, gone = -1;
+		for (int i = 0; i < 7; i++)
+			for (int j = 0; j < 7; j++)
+				for (int k = 0; k < 7; k++)
+					if (i != j && j != k && i != k && direct.guest[e[i]].set == direct.guest[e[j]].set && direct.guest[e[j]].set == direct.guest[e[k]].set)
+						a = i, b = j, gone = k;
+		assert(a >= 0);
+		flip(e[a], (unsigned)a);
+		assert(!ps5_direct_leaving(&direct, e[a]));
+		ps5_direct_remove(&direct, e[gone]);
+		assert(ps5_direct_collect(&direct, 1u << e[a]) == 0);
+		assert(ps5_direct_leaving(&direct, e[a]) && ps5_direct_leaving(&direct, e[b]));
+		vo.on_screen = NULL;                                    /* the composited frame */
+		vo.refuse = refused;
+		assert(ps5_direct_collect(&direct, 0) == (refused ? 0u : 1u));
+		vo.refuse = 0;
+		assert(!ps5_direct_leaving(&direct, e[a]) && !ps5_direct_leaving(&direct, e[b]));
+		assert(ps5_direct_state(&direct, e[a]) == PS5_GUEST_REGISTERED && ps5_direct_state(&direct, e[b]) == PS5_GUEST_REGISTERED);
+		flip(e[b], (unsigned)b);
+		(void)ps5_direct_collect(&direct, 1u << e[b]);
+		assert(!ps5_direct_leaving(&direct, e[b]));             /* a set VideoOut keeps is not asked for again */
+	}
+}
+
 static void test_register_failure(void) {
 	reset();
 	vo.fail_next = 1;
@@ -258,6 +299,7 @@ int main(void) {
 	test_two_sizes();
 	test_spare_slot();
 	test_register_failure();
+	test_removed_in_a_set_in_use();
 	test_done();
 	test_path_log();
 	puts("direct-scanout: ok");

@@ -69,6 +69,7 @@ int ps5_direct_claim(struct ps5_direct *d, void *key, const struct ps5_scanout_i
 		g->forgetting = false;
 		g->used_w = ++d->tick_w;
 		g->dead = false;
+		atomic_store_explicit(&g->leave, false, memory_order_relaxed);
 		g->set = 0;
 		g->used_d = 0;
 		atomic_store_explicit(&g->state, PS5_GUEST_WANTED, memory_order_release);
@@ -101,6 +102,10 @@ enum ps5_guest_state ps5_direct_state(struct ps5_direct *d, int i) {
 	return (enum ps5_guest_state)atomic_load_explicit(&d->guest[i].state, memory_order_acquire);
 }
 
+bool ps5_direct_leaving(struct ps5_direct *d, int i) {
+	return atomic_load_explicit(&d->guest[i].leave, memory_order_relaxed);
+}
+
 void ps5_direct_free(struct ps5_direct *d, int i) {
 	d->guest[i].key = NULL;
 	d->guest[i].forgetting = false;
@@ -109,6 +114,12 @@ void ps5_direct_free(struct ps5_direct *d, int i) {
 
 static void publish(struct ps5_direct_guest *g, enum ps5_guest_state state) {
 	atomic_store_explicit(&g->state, state, memory_order_release);
+}
+
+static void set_leaving(struct ps5_direct *d, unsigned set, bool leave) {
+	for (unsigned i = 0; i < PS5_VO_GUESTS; i++)
+		if (d->guest[i].set == (int)set)
+			atomic_store_explicit(&d->guest[i].leave, leave, memory_order_relaxed);
 }
 
 static bool set_in_use(const struct ps5_direct *d, unsigned set, uint32_t in_use) {
@@ -147,6 +158,7 @@ static void register_group(struct ps5_direct *d, unsigned set, unsigned first, c
 	}
 	d->set[set].n = slots;
 	d->set[set].first = first;
+	d->set[set].stuck = false;
 	for (unsigned j = 0; j < n; j++) {
 		struct ps5_direct_guest *g = &d->guest[members[j]];
 		g->set = (int)set;
@@ -157,8 +169,11 @@ static void register_group(struct ps5_direct *d, unsigned set, unsigned first, c
 
 /* Unregisters a set nothing on screen uses; its live images are collected into members.  False: VideoOut kept the set. */
 static bool drop_set(struct ps5_direct *d, unsigned set, int *members, unsigned *n, unsigned *released) {
-	if (d->ops.unregister_set(d->ops.ctx, set) != 0)
+	set_leaving(d, set, false);
+	if (d->ops.unregister_set(d->ops.ctx, set) != 0) {
+		d->set[set].stuck = true;
 		return false;
+	}
 	d->set[set].n = 0;
 	for (int i = 0; i < (int)PS5_VO_GUESTS; i++) {
 		struct ps5_direct_guest *g = &d->guest[i];
@@ -240,8 +255,12 @@ unsigned ps5_direct_collect(struct ps5_direct *d, uint32_t in_use) {
 		bool dead = false;
 		for (unsigned i = 0; i < PS5_VO_GUESTS; i++)
 			dead |= d->guest[i].set == (int)k && d->guest[i].dead;
-		if (!dead || set_in_use(d, k, in_use))
+		if (!dead)
 			continue;
+		if (set_in_use(d, k, in_use)) {
+			set_leaving(d, k, !d->set[k].stuck);
+			continue;
+		}
 		int members[PS5_VO_GUESTS];
 		unsigned n = 0;
 		const unsigned first = d->set[k].first;
