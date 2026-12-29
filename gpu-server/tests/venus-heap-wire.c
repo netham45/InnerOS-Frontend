@@ -229,15 +229,24 @@ void heap_wire_pipelines(struct wire *w, const struct wire_ids *ids, uint64_t he
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = (VkShaderModule)H(ids->shader), .pName = "main" } };
 
     /* descriptor 0 of the heap is the output; the 8 inputs start at the descriptor push.first */
-    const VkDescriptorSetAndBindingMappingEXT mappings[2] = {
+    /* and two samplers for bindings the shader does not have: a good one, and the one that ended the compositor when Steam prepared Borderlands 4's shaders
+     * (the driver looks up each value, whether the shader reads the binding or not) */
+    const VkSamplerCreateInfo good = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE };
+    const VkSamplerCreateInfo wrong = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = 77, .minFilter = -1, .mipmapMode = 1000135005, .addressModeU = 5,
+                                        .addressModeV = -2, .addressModeW = 1000135005, .compareEnable = VK_TRUE, .compareOp = 1000135005, .borderColor = 1000135005 };
+    const VkDescriptorSetAndBindingMappingEXT mappings[4] = {
         { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .firstBinding = 0, .bindingCount = 1, .resourceMask = VK_SPIRV_RESOURCE_TYPE_ALL_EXT,
           .source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT,
           .sourceData.pushIndex = { .heapOffset = 0, .pushOffset = 0, .heapIndexStride = stride, .heapArrayStride = stride } },
         { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .firstBinding = 8, .bindingCount = 1, .resourceMask = VK_SPIRV_RESOURCE_TYPE_ALL_EXT,
           .source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT, .sourceData.constantOffset = { .heapOffset = 0, .heapArrayStride = stride } },
+        { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .firstBinding = 9, .bindingCount = 1, .resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT,
+          .source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT, .sourceData.constantOffset.pEmbeddedSampler = &good },
+        { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, .firstBinding = 10, .bindingCount = 1, .resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT,
+          .source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT, .sourceData.constantOffset.pEmbeddedSampler = &wrong },
     };
     const VkShaderDescriptorSetAndBindingMappingInfoEXT mapping = { .sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT,
-                                                                    .mappingCount = 2, .pMappings = mappings };
+                                                                    .mappingCount = 4, .pMappings = mappings };
     const VkPipelineCreateFlags2CreateInfo flags = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT };
     cpci.pNext = &flags;
     cpci.stage.pNext = &mapping;

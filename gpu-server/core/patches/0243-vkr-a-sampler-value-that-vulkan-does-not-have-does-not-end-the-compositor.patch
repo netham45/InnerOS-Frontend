@@ -1,0 +1,55 @@
+From: InnerOS <inneros@localhost>
+Subject: [PATCH 0243] vkr: a sampler value that Vulkan does not have no longer ends the compositor
+
+Borderlands 4, twice on Dec 29 (v0.1.373), about 16 s after Play: Steam's shader preparation (fossilize_replay) sent a pipeline whose embedded sampler had the border
+colour 1000135005.  That is no colour but the type of a neighbouring structure, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, so the program read its own
+memory wrongly.  RADV takes the colour as an index (vk_border_color_value) and read 8 GiB beyond its table: signal 11 in the compositor.  On a PC only that program ends.
+
+Every sampler comes through this decoder: its own object, a descriptor, or a pipeline's embedded one.  A filter, address mode, compare function or border colour that
+Vulkan does not have counts as 0 there.
+
+Test: tests/venus-descriptor-heap.c sends that pipeline.
+---
+diff --git a/src/venus/venus-protocol/vn_protocol_renderer_structs.h b/src/venus/venus-protocol/vn_protocol_renderer_structs.h
+index d691dda..48bd0cd 100644
+--- a/src/venus/venus-protocol/vn_protocol_renderer_structs.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_structs.h
+@@ -1258,6 +1258,30 @@ vn_decode_VkSamplerCreateInfo_pnext_temp(struct vn_cs_decoder *dec)
+     return pnext;
+ }
+ 
++/* ps5wl: a driver looks these values up in tables (RADV: vk_border_color_value) and reads anywhere with one that Vulkan does not have.  Programs do send such: it is
++ * their memory that is wrong, and what they get is undefined, but the driver runs in the compositor, which must live on.  Such a value counts as 0. */
++static inline void
++vkr_sampler_known_values(VkSamplerCreateInfo *val)
++{
++    if ((uint32_t)val->magFilter > VK_FILTER_LINEAR && val->magFilter != VK_FILTER_CUBIC_EXT)
++        val->magFilter = VK_FILTER_NEAREST;
++    if ((uint32_t)val->minFilter > VK_FILTER_LINEAR && val->minFilter != VK_FILTER_CUBIC_EXT)
++        val->minFilter = VK_FILTER_NEAREST;
++    if ((uint32_t)val->mipmapMode > VK_SAMPLER_MIPMAP_MODE_LINEAR)
++        val->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
++    if ((uint32_t)val->addressModeU > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
++        val->addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++    if ((uint32_t)val->addressModeV > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
++        val->addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++    if ((uint32_t)val->addressModeW > VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
++        val->addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++    if ((uint32_t)val->compareOp > VK_COMPARE_OP_ALWAYS)
++        val->compareOp = VK_COMPARE_OP_NEVER;
++    if ((uint32_t)val->borderColor > VK_BORDER_COLOR_INT_OPAQUE_WHITE && val->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
++        val->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT)
++        val->borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++}
++
+ static inline void
+ vn_decode_VkSamplerCreateInfo_self_temp(struct vn_cs_decoder *dec, VkSamplerCreateInfo *val)
+ {
+@@ -1278,6 +1302,7 @@ vn_decode_VkSamplerCreateInfo_self_temp(struct vn_cs_decoder *dec, VkSamplerCrea
+     vn_decode_float(dec, &val->maxLod);
+     vn_decode_VkBorderColor(dec, &val->borderColor);
+     vn_decode_VkBool32(dec, &val->unnormalizedCoordinates);
++    vkr_sampler_known_values(val);
+ }
+ 
+ static inline void
