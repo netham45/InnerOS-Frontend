@@ -55,6 +55,15 @@ DATA_PREFIXES = ('src/amd/packets/',)
 NEUTRAL_HEADERS = ('src/amd/vulkan/winsys/ps5/radv_ps5_platform.h',
                    'src/amd/vulkan/winsys/ps5/radv_ps5_pf.h', 'src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h')
 
+# Files that make the same shader binaries as a released version of them, or keep the ones they make otherwise from being found under an old key: the file's sha256 -> that
+# of the released one, which counts instead.  Any further change of such a file changes the id again.
+SAME_SHADERS = {
+    # 0224: only the copy that a pipeline library keeps of its embedded samplers
+    'b75ec29c30423ea205a8c479621ab67ad8abf18d5bbc8c6e44d0c9cc25f0588c': 'b75d9eb01d5694c27761eeddd67b05f172336e17a6ce17b9b87c0b4ab4c97401',   # src/amd/vulkan/radv_pipeline.c
+    # 0225: another key for shaders with embedded samplers, whose stored ones may be wrong
+    'f7064c332d5531a42889c7a758a52a623641dbef34fe0c6e6b97e0d488e52eb5': 'e9b3603fa21f08fb53e67405432586212935f8817fbc1accd56d45293f1713f9',   # src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
+}
+
 SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.cxx')
 HEADER_SUFFIXES = ('.h', '.hpp', '.hh', '.inl', '.inc')
 # Files that are neither compiled nor read by one that is: documentation and tests.
@@ -145,7 +154,8 @@ def cache_id(src, flags=()):
     digest.update(json.dumps(sorted(flags)).encode() + b'\0')
     for rel, path in sorted(hashed_files(src).items()):
         digest.update(rel.encode() + b'\0')
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        content = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(bytes.fromhex(SAME_SHADERS.get(content, content)))
     return digest.hexdigest()[:40]
 
 

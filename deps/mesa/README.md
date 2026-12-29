@@ -974,6 +974,10 @@ The console has one memory, and Linux owns all of it but the host's fixed part; 
   shows its program something before it waits (it sets or resets an event, ends a query) goes to the GPU all the same, as the program may look for that first;
   when the program is gone, the driver sets the event for it. Events the GPU sets itself are left to it. Test: `tests/radv-event-wait.sh`, the real RADV with
   the PS5 winsys over a GPU model that runs packets in order.
+- **A pipeline library keeps its embedded samplers (0224, 0225).** Upstream 0b82dbf0. With descriptor heaps a shader's samplers can come with the pipeline, by pointer. A
+  library out of the shader cache keeps its stages to compile them when it is linked, and kept those pointers: by then the memory held something else, and the compositor
+  ended at a border colour that was none (Borderlands 4's shader preparation in Steam, v0.1.373 to v0.1.375). Shaders linked from such memory may be in the disk cache; 0225
+  gives shaders with embedded samplers another key, and only those. Test: `tests/radv-library-samplers.sh`, libraries linked after the program's memory is gone.
 - **Guest RAM as host pointers.** Venus allocations and Zink's guest storage are the server's mappings of guest runs, imported with
   `VkImportMemoryHostPointerInfoEXT`: 16 KiB-aligned address and size, granted GPU access over the whole range, never unmapped or re-protected by RADV.
   A buffer's GPU address is its CPU address, so binding an image where `address + offset` is not aligned for it fails (`radv_BindImageMemory2`).

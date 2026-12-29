@@ -1,9 +1,11 @@
 From: InnerOS <inneros@localhost>
 Subject: [PATCH 0243] vkr: a sampler value that Vulkan does not have no longer ends the compositor
 
-Borderlands 4, twice on Dec 29 (v0.1.373), about 16 s after Play: Steam's shader preparation (fossilize_replay) sent a pipeline whose embedded sampler had the border
-colour 1000135005.  That is no colour but the type of a neighbouring structure, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT, so the program read its own
-memory wrongly.  RADV takes the colour as an index (vk_border_color_value) and read 8 GiB beyond its table: signal 11 in the compositor.  On a PC only that program ends.
+RADV takes a border colour as an index into a table (vk_border_color_value). A program that sends a value Vulkan does not have makes it read anywhere, and the driver runs in the
+compositor: signal 11 there. On a PC only that program ends.
+
+This was written for Borderlands 4's shader preparation (Dec 29), where the compositor ended at the border colour 1000135005. The program had not sent that: the driver kept a
+pointer to a sampler whose memory was used for something else by then. Mesa patch 0224 is the fix for it.
 
 Every sampler comes through this decoder: its own object, a descriptor, or a pipeline's embedded one.  A filter, address mode, compare function or border colour that
 Vulkan does not have counts as 0 there.
@@ -18,8 +20,8 @@ index d691dda..48bd0cd 100644
      return pnext;
  }
  
-+/* ps5wl: a driver looks these values up in tables (RADV: vk_border_color_value) and reads anywhere with one that Vulkan does not have.  Programs do send such: it is
-+ * their memory that is wrong, and what they get is undefined, but the driver runs in the compositor, which must live on.  Such a value counts as 0. */
++/* ps5wl: a driver looks these values up in tables (RADV: vk_border_color_value) and reads anywhere with one that Vulkan does not have.  What a program
++ * gets for such is undefined, but the driver runs in the compositor, which must live on.  Such a value counts as 0. */
 +static inline void
 +vkr_sampler_known_values(VkSamplerCreateInfo *val)
 +{

@@ -12,6 +12,7 @@ The id changes when something that can change a compiled shader changes and not 
                                             all units but the denied ones (run where BUILD was built: the container of the host-model build)
 """
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -122,6 +123,10 @@ def rules():
     }
     for name, change in changed.items():
         check('changes the id: ' + name, variant(change) != base)
+    shader = 'src/amd/vulkan/radv_shader.c'
+    cid.SAME_SHADERS[hashlib.sha256((FILES[shader] + '/* fixed */\n').encode()).hexdigest()] = hashlib.sha256(FILES[shader].encode()).hexdigest()
+    check('keeps the id: a file that makes the released shaders', variant(edit(shader, '/* fixed */\n')) == base)
+    check('changes the id: such a file, changed again', variant(edit(shader, '/* fixed */\n/* and more */\n')) != base)
     check('changes the id: a flag', cid.cache_id(make(FILES), ['-DY']) != base)
     check('keeps the id: the flags in another order', cid.cache_id(make(FILES), ['-DX', '-DA']) == cid.cache_id(make(FILES), ['-DA', '-DX']))
     # A header reached only inside a disabled #if, or under a name that exists twice, still counts: the closure is a superset of what a compiler reads.

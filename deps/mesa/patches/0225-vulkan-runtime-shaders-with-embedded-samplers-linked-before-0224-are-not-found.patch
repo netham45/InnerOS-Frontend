@@ -1,0 +1,17 @@
+vulkan/runtime: shaders with embedded samplers that were stored before patch 0224 are not found again
+
+A pipeline linked from a library out of the cache had its embedded samplers read from memory the program had given back (0224). When that didn't end the compositor, a
+shader with wrong samplers went into the disk cache, under the key of the right one. The hash of an embedded sampler has something more in it now, so exactly those shaders
+are made again. All others keep their keys and, by SAME_SHADERS in deps/mesa/cache_id.py, the cache its id.
+
+--- a/src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
++++ b/src/vulkan/runtime/vk_nir_lower_descriptor_heaps.c
+@@ -19,6 +19,8 @@
+       struct vk_sampler_state state;
+       vk_sampler_state_init(&state, info);
+       _mesa_blake3_update(ctx, &state, sizeof(state));
++      /* ps5wl: RADV without 0b82dbf0 (patch 0224) linked such shaders from memory that could hold anything by then, and stored them under the key without this. */
++      _mesa_blake3_update(ctx, "0224", 4);
+    }
+ }
+ 
