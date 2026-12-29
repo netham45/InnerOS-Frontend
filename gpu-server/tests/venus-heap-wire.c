@@ -230,7 +230,7 @@ void heap_wire_pipelines(struct wire *w, const struct wire_ids *ids, uint64_t he
 
     /* descriptor 0 of the heap is the output; the 8 inputs start at the descriptor push.first */
     /* and two samplers for bindings the shader does not have: a good one, and the one that ended the compositor when Steam prepared Borderlands 4's shaders
-     * (the driver looks up each value, whether the shader reads the binding or not) */
+     * (RADV looks up each value, whether the shader reads the binding or not) */
     const VkSamplerCreateInfo good = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE };
     const VkSamplerCreateInfo wrong = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = 77, .minFilter = -1, .mipmapMode = 1000135005, .addressModeU = 5,
                                         .addressModeV = -2, .addressModeW = 1000135005, .compareEnable = VK_TRUE, .compareOp = 1000135005, .borderColor = 1000135005 };
@@ -253,6 +253,10 @@ void heap_wire_pipelines(struct wire *w, const struct wire_ids *ids, uint64_t he
     VkPipeline pipeline = (VkPipeline)H(heap_pipeline);
     vn_encode_vkCreateComputePipelines(&enc, 0, device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipeline);
     cpci.pNext = cpci.stage.pNext = NULL;
+    /* RADV looks a pipeline's samplers up, lavapipe only one that is an object of its own: the same code of the driver, and the same crash */
+    VkSampler sampler = (VkSampler)H(heap_pipeline + 0x4000);
+    vn_encode_vkCreateSampler(&enc, 0, device, &wrong, NULL, &sampler);
+    vn_encode_vkDestroySampler(&enc, 0, device, sampler, NULL);
 
     const VkDescriptorSetLayoutBinding bindings[2] = {
         { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = HEAP_WIRE_INPUTS, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
