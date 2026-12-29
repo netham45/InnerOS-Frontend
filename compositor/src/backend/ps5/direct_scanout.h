@@ -4,7 +4,8 @@
  * reported done (the guest rewrites a buffer only after that), and which path each frame took.  backend.c and zc_scanout.c use it; tests/direct-scanout-host.c runs it.
  *
  * VideoOut has 16 buffer slots in 4 attribute sets; a set is registered once with a contiguous run of slots and is unregistered whole.  Set 0 and slots 0..2 are the
- * compositor's own render targets; guest images share sets 1..3 and slots 3..15.  A set holding the buffer on screen, flipping or queued is never touched.
+ * compositor's own render targets; guest images share sets 1..3 and slots 3..15.  A set holding the buffer on screen, flipping or queued is never touched, so images shown
+ * one after the other go to different sets: each set is then off the screen at times, and what the guest freed can be let go.
  *
  * Threads: W (the wlroots thread) claims an entry for an image and asks for its registration; D (the display thread) owns every SDK call and publishes the entry's state. */
 #ifndef PS5WL_DIRECT_SCANOUT_H
@@ -95,9 +96,9 @@ struct ps5_direct_guest {
 	uint64_t used_w;
 	/* shared */
 	_Atomic int state;       /* enum ps5_guest_state */
-	_Atomic bool leave;      /* D asks: composite this image until its set, which holds a removed one, is off the screen */
 	/* D */
 	bool dead;
+	bool waiting;            /* every set was in use: the registration is made at the next flip */
 	int set;                 /* 0: not registered */
 	unsigned slot;
 	uint64_t used_d;
@@ -105,7 +106,7 @@ struct ps5_direct_guest {
 struct ps5_direct {
 	struct ps5_direct_ops ops;
 	struct ps5_direct_guest guest[PS5_VO_GUESTS];
-	struct { unsigned n, first; bool stuck; } set[PS5_VO_SETS];     /* stuck: VideoOut refused to unregister it */
+	struct { unsigned n, first; } set[PS5_VO_SETS];
 	uint64_t tick_w, tick_d;
 };
 void ps5_direct_init(struct ps5_direct *d, const struct ps5_direct_ops *ops);
@@ -117,16 +118,15 @@ int ps5_direct_claim(struct ps5_direct *d, void *key, const struct ps5_scanout_i
 int ps5_direct_oldest(struct ps5_direct *d, const void *keep_a, const void *keep_b, const void *keep_c);
 bool ps5_direct_want(struct ps5_direct *d, int i);                                              /* UNSET -> WANTED: the caller posts the add */
 enum ps5_guest_state ps5_direct_state(struct ps5_direct *d, int i);
-bool ps5_direct_leaving(struct ps5_direct *d, int i);                                           /* registered, but to be composited for now */
 void ps5_direct_free(struct ps5_direct *d, int i);                                              /* a RELEASED entry */
 
 /* D. in_use: bit i set when entry i is on screen, flipping or queued. */
 void ps5_direct_add(struct ps5_direct *d, int i, uint32_t in_use);
 void ps5_direct_defer(struct ps5_direct *d, int i);                                             /* cannot register now (VideoOut is down) */
 void ps5_direct_remove(struct ps5_direct *d, int i);
-/* Unregisters what was removed from sets nothing uses, and releases it; the other images of a set in use are asked to leave the screen, or a removed one would be held
- * for as long as they are shown.  Returns how many entries became RELEASED. */
+/* Unregisters what was removed from sets nothing uses, and releases it.  Returns how many entries became RELEASED. */
 unsigned ps5_direct_collect(struct ps5_direct *d, uint32_t in_use);
+void ps5_direct_add_waiting(struct ps5_direct *d, uint32_t in_use);                             /* a flip completed: a set may be free now */
 void ps5_direct_touch(struct ps5_direct *d, int i);                                             /* a commit of it was accepted */
 int ps5_direct_slot(const struct ps5_direct *d, int i);                                         /* -1: not registered */
 void ps5_direct_reregister(struct ps5_direct *d);                                               /* a new VideoOut handle */

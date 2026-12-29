@@ -317,7 +317,7 @@ static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct w
   return PS5_PATH_REGISTERING;
  }
  switch (ps5_direct_state(&b->direct, i)) {
- case PS5_GUEST_REGISTERED: return ps5_direct_leaving(&b->direct, i) ? PS5_PATH_REGISTERING : PS5_PATH_DIRECT;
+ case PS5_GUEST_REGISTERED: return PS5_PATH_DIRECT;
  case PS5_GUEST_FAILED: return PS5_PATH_REGISTER_FAILED;
  case PS5_GUEST_UNSET:
   if (ps5_direct_want(&b->direct, i) && !ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i]))
@@ -1153,6 +1153,7 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
   }
  }
  d_collect(b);                                       /* what this flip took off the screen may be released */
+ ps5_direct_add_waiting(&b->direct, d_in_use(b));
  if (b->flips == 1) { b->first_flip.tv_sec = (time_t)(when_ns / 1000000000ull); b->first_flip.tv_nsec = (long)(when_ns % 1000000000ull); }
  const uint64_t flip_gap_ns = b->profile_prev_flip_ns && when_ns >= b->profile_prev_flip_ns ?
   when_ns - b->profile_prev_flip_ns : 0;

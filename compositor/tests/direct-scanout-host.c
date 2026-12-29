@@ -7,7 +7,7 @@
 
 #include "direct_scanout.h"
 
-static struct { uint32_t width[PS5_VO_SETS]; void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next, refuse; const void *on_screen; } vo;
+static struct { uint32_t width[PS5_VO_SETS]; void *slot[PS5_VO_SLOTS]; int set_of[PS5_VO_SLOTS]; bool set[PS5_VO_SETS]; unsigned registers, unregisters; int fail_next; const void *on_screen; } vo;
 
 static int fake_register(void *ctx, unsigned set, unsigned first, void *const *data, unsigned n, const struct ps5_scanout_image *like) {
 	(void)ctx;
@@ -26,8 +26,6 @@ static int fake_register(void *ctx, unsigned set, unsigned first, void *const *d
 	return 0;
 }
 static int fake_unregister(void *ctx, unsigned set) {
-	if (vo.refuse)
-		return -1;
 	(void)ctx;
 	assert(vo.set[set]);
 	for (unsigned s = 0; s < PS5_VO_SLOTS; s++)
@@ -208,43 +206,42 @@ static void test_spare_slot(void) {
 	assert(ps5_direct_claim(&direct, &memory[PS5_VO_GUESTS], &image) == oldest);
 }
 
-/* Two images shown by turns share their set with a removed one: they are composited until the set is off the screen, then shown directly again. */
-static void test_removed_in_a_set_in_use(void) {
-	for (int refused = 0; refused < 2; refused++) {
-		reset();
-		int e[7];
-		uint32_t shown = 0;
-		for (unsigned round = 0; round < 2; round++)
-			for (unsigned i = 0; i < 7; i++) {
-				e[i] = show(i, shown);
-				if (ps5_direct_state(&direct, e[i]) != PS5_GUEST_REGISTERED)
-					continue;
+/* Images shown by turns are in different sets, so one the guest frees is let go within two flips, and nothing shown loses its registration. */
+static void test_freed_while_others_are_shown(void) {
+	for (unsigned live = 2; live < 6; live++)
+		for (unsigned freed = 1; freed + live <= 7; freed++) {
+			reset();
+			int e[8] = { 0 };
+			for (unsigned i = 0; i < freed + live; i++) {           /* each composited at first sight, so no set is in use */
+				vo.on_screen = NULL;
+				e[i] = show(i, 0);
 				flip(e[i], i);
-				shown = 1u << e[i];
-				(void)ps5_direct_collect(&direct, shown);
 			}
-		int a = -1, b = -1, gone = -1;
-		for (int i = 0; i < 7; i++)
-			for (int j = 0; j < 7; j++)
-				for (int k = 0; k < 7; k++)
-					if (i != j && j != k && i != k && direct.guest[e[i]].set == direct.guest[e[j]].set && direct.guest[e[j]].set == direct.guest[e[k]].set)
-						a = i, b = j, gone = k;
-		assert(a >= 0);
-		flip(e[a], (unsigned)a);
-		assert(!ps5_direct_leaving(&direct, e[a]));
-		ps5_direct_remove(&direct, e[gone]);
-		assert(ps5_direct_collect(&direct, 1u << e[a]) == 0);
-		assert(ps5_direct_leaving(&direct, e[a]) && ps5_direct_leaving(&direct, e[b]));
-		vo.on_screen = NULL;                                    /* the composited frame */
-		vo.refuse = refused;
-		assert(ps5_direct_collect(&direct, 0) == (refused ? 0u : 1u));
-		vo.refuse = 0;
-		assert(!ps5_direct_leaving(&direct, e[a]) && !ps5_direct_leaving(&direct, e[b]));
-		assert(ps5_direct_state(&direct, e[a]) == PS5_GUEST_REGISTERED && ps5_direct_state(&direct, e[b]) == PS5_GUEST_REGISTERED);
-		flip(e[b], (unsigned)b);
-		(void)ps5_direct_collect(&direct, 1u << e[b]);
-		assert(!ps5_direct_leaving(&direct, e[b]));             /* a set VideoOut keeps is not asked for again */
-	}
+			for (unsigned i = 0; i < freed; i++)
+				ps5_direct_remove(&direct, e[i]);
+			for (unsigned f = 0; f < 2 * live; f++) {
+				const unsigned i = freed + f % live;
+				assert(ps5_direct_state(&direct, e[i]) == PS5_GUEST_REGISTERED);
+				flip(e[i], i);
+				(void)ps5_direct_collect(&direct, 1u << e[i]);
+			}
+			for (unsigned i = 0; i < freed; i++)
+				assert(ps5_direct_state(&direct, e[i]) == PS5_GUEST_RELEASED);
+		}
+}
+
+/* Every set is in use when a new image comes: it is registered at the next flip without being asked for again. */
+static void test_every_set_in_use(void) {
+	reset();
+	uint32_t in_use = 0;
+	for (unsigned i = 0; i < 3; i++)
+		in_use |= 1u << show(i, in_use);
+	const int e = show(3, in_use);
+	assert(ps5_direct_state(&direct, e) == PS5_GUEST_WANTED);
+	vo.on_screen = &memory[1];
+	ps5_direct_add_waiting(&direct, 1u << ps5_direct_find(&direct, &memory[1]) | 1u << ps5_direct_find(&direct, &memory[2]));
+	assert(ps5_direct_state(&direct, e) == PS5_GUEST_REGISTERED);
+	assert(ps5_direct_state(&direct, ps5_direct_find(&direct, &memory[0])) == PS5_GUEST_REGISTERED);
 }
 
 static void test_register_failure(void) {
@@ -299,7 +296,8 @@ int main(void) {
 	test_two_sizes();
 	test_spare_slot();
 	test_register_failure();
-	test_removed_in_a_set_in_use();
+	test_freed_while_others_are_shown();
+	test_every_set_in_use();
 	test_done();
 	test_path_log();
 	puts("direct-scanout: ok");
