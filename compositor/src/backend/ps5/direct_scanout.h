@@ -25,7 +25,8 @@
 /* Address alignment of a registered buffer: one of VideoOut's tiles (libSceVideoOut 10.60 answers INVALID_ADDRESS, 0x80290015, for less). */
 #define PS5_VO_ALIGNMENT (64u * 1024)
 
-/* Why the frame on screen was, or was not, the guest's own image.  What a fullscreen game meets is DIRECT, after REGISTERING once per image; the others are:
+/* Why the frame on screen was, or was not, the guest's own image.  What a fullscreen game meets is DIRECT; the others are:
+ *   REGISTERING      the display thread did not answer in 20 ms: an image's first frame waits for its registration
  *   CURSOR           a pointer whose pixels the backend does not get (shown_pointer.h draws every other one into the shown image): not the guest's, which is 64x64 ARGB in wl_shm
  *   OVERLAY          the compositor's own prompt is open over the guest, or the guest's mode is not the display's shape
  *   NOT_IMAGE        the core presents GPU images only
@@ -126,7 +127,7 @@ void ps5_direct_defer(struct ps5_direct *d, int i);                             
 void ps5_direct_remove(struct ps5_direct *d, int i);
 /* Unregisters what was removed from sets nothing uses, and releases it.  Returns how many entries became RELEASED. */
 unsigned ps5_direct_collect(struct ps5_direct *d, uint32_t in_use);
-void ps5_direct_add_waiting(struct ps5_direct *d, uint32_t in_use);                             /* a flip completed: a set may be free now */
+bool ps5_direct_add_waiting(struct ps5_direct *d, uint32_t in_use);                             /* a flip completed: a set may be free now; whether one waited */
 void ps5_direct_touch(struct ps5_direct *d, int i);                                             /* a commit of it was accepted */
 int ps5_direct_slot(const struct ps5_direct *d, int i);                                         /* -1: not registered */
 void ps5_direct_reregister(struct ps5_direct *d);                                               /* a new VideoOut handle */

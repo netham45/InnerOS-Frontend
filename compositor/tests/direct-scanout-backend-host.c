@@ -342,7 +342,7 @@ struct ps5_capture *ps5_capture_listen_snapshot(unsigned w, unsigned h, size_t n
 }
 void ps5_capture_destroy(struct ps5_capture *c) { (void)c; }
 int ps5_capture_fd(const struct ps5_capture *c) { (void)c; return -1; }
-void ps5_capture_serve(struct ps5_capture *c) { (void)c; }
+bool ps5_capture_serve(struct ps5_capture *c) { (void)c; return false; }
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *usage) { (void)usage; return -1; }
 /* No import service: zc_scanout.c runs each import on the loop thread. */
 struct ps5_import_svc *ps5_import_svc_create(void (*thread_init)(void)) { (void)thread_init; return NULL; }
@@ -712,10 +712,9 @@ int main(void) {
 	CHECK(global);
 	drain();
 
-	/* 1. A fullscreen guest image is composited while its registration is in progress, then flipped itself; done only after its flip. */
+	/* 1. A fullscreen guest image is registered and flipped itself from its first frame on; done only after its flip. */
 	struct cimage *a = create_image(false), *b = create_image(false), *c = create_image(false);
-	CHECK(!show(a, 1) && logged("scanout path=composited reason=registering"));
-	RUN_UNTIL(registered(a->memory));
+	CHECK(show(a, 1) && registered(a->memory) && !logged("scanout path=composited"));
 	CHECK(show(a, 2) && displayed_address() == a->memory && logged("scanout path=direct"));
 	(void)show(b, 3); (void)show(c, 4);
 	RUN_UNTIL(registered(b->memory) && registered(c->memory));

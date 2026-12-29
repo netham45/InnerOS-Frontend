@@ -103,6 +103,8 @@ struct ps5_backend {
   * BUFFER_COUNT + i is guest entry i. Each entry holds a lock on its buffer until the display thread has let its registration go. */
  struct ps5_direct direct;
  struct ps5_guest_ref guest_ref[PS5_VO_GUESTS];
+ pthread_mutex_t guest_mutex;                     /* the display thread answered a registration */
+ pthread_cond_t guest_answered;
  struct ps5_done_gate done_gate;
  unsigned render_index;          /* display thread: the last buffer of ours it flipped */
  bool render_unproven;           /* a render wait failed and none has completed since */
@@ -291,7 +293,21 @@ static void guest_reap(struct ps5_backend *b) {
   }
  }
 }
-/* Whether the display can show this guest image itself in this commit; asks for its VideoOut registration on first sight. */
+/* The display thread registers an image within a fraction of a millisecond.  Its first frame waits for that rather than being composited; where every set is in use the
+ * answer comes with the next flip. */
+#define GUEST_REGISTER_WAIT_NS 20000000ull
+static bool guest_unanswered(struct ps5_backend *b, int i) { return ps5_direct_state(&b->direct, i) == PS5_GUEST_WANTED; }
+static void guest_wait(struct ps5_backend *b, int i) {
+ struct timespec until;
+ clock_gettime(CLOCK_MONOTONIC, &until);
+ const uint64_t ns = (uint64_t)until.tv_nsec + GUEST_REGISTER_WAIT_NS;
+ until.tv_sec += (time_t)(ns / 1000000000ull);
+ until.tv_nsec = (long)(ns % 1000000000ull);
+ pthread_mutex_lock(&b->guest_mutex);
+ while (guest_unanswered(b, i) && !pthread_cond_timedwait(&b->guest_answered, &b->guest_mutex, &until)) {}
+ pthread_mutex_unlock(&b->guest_mutex);
+}
+/* Whether the display can show this guest image itself in this commit; has it registered with VideoOut on first sight. */
 static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct wlr_output_state *s,
  const struct ps5_scanout_image *image) {
  const enum ps5_scanout_path path = ps5_scanout_qualify(image, b->mode.width, b->mode.height);
@@ -313,16 +329,16 @@ static enum ps5_scanout_path guest_scanout(struct ps5_backend *b, const struct w
   if (!ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i])) {
    ps5_direct_free(&b->direct, i);
    wlr_buffer_unlock(s->buffer);
+   return PS5_PATH_REGISTERING;
   }
-  return PS5_PATH_REGISTERING;
+  guest_wait(b, i);
+ } else if (ps5_direct_want(&b->direct, i)) {
+  if (ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i])) guest_wait(b, i);
+  else ps5_direct_defer(&b->direct, i);
  }
  switch (ps5_direct_state(&b->direct, i)) {
  case PS5_GUEST_REGISTERED: return PS5_PATH_DIRECT;
  case PS5_GUEST_FAILED: return PS5_PATH_REGISTER_FAILED;
- case PS5_GUEST_UNSET:
-  if (ps5_direct_want(&b->direct, i) && !ps5_display_run(b->disp, d_guest_add, &b->guest_ref[i]))
-   ps5_direct_defer(&b->direct, i);
-  return PS5_PATH_REGISTERING;
  default: return PS5_PATH_REGISTERING;
  }
 }
@@ -897,11 +913,17 @@ static uint32_t d_in_use(struct ps5_backend *b) {
 static void d_collect(struct ps5_backend *b) {
  if (ps5_direct_collect(&b->direct, d_in_use(b))) ps5_display_wake(b->disp);
 }
+static void d_guest_answer(struct ps5_backend *b) {
+ pthread_mutex_lock(&b->guest_mutex);
+ pthread_cond_broadcast(&b->guest_answered);
+ pthread_mutex_unlock(&b->guest_mutex);
+}
 static void d_guest_add(void *arg) {
  const struct ps5_guest_ref *ref = arg;
  struct ps5_backend *b = ref->backend;
  if (ps5_display_video_down(b->disp)) ps5_direct_defer(&b->direct, ref->i);
  else ps5_direct_add(&b->direct, ref->i, d_in_use(b));
+ d_guest_answer(b);
 }
 static void d_guest_remove(void *arg) {
  const struct ps5_guest_ref *ref = arg;
@@ -1153,7 +1175,7 @@ static void d_flip_done(void *ctx, uint64_t when_ns, bool idle, uint32_t seq, un
   }
  }
  d_collect(b);                                       /* what this flip took off the screen may be released */
- ps5_direct_add_waiting(&b->direct, d_in_use(b));
+ if (ps5_direct_add_waiting(&b->direct, d_in_use(b))) d_guest_answer(b);
  if (b->flips == 1) { b->first_flip.tv_sec = (time_t)(when_ns / 1000000000ull); b->first_flip.tv_nsec = (long)(when_ns % 1000000000ull); }
  const uint64_t flip_gap_ns = b->profile_prev_flip_ns && when_ns >= b->profile_prev_flip_ns ?
   when_ns - b->profile_prev_flip_ns : 0;
@@ -1501,6 +1523,8 @@ static void backend_destroy(struct wlr_backend *base) {
  }
  for (unsigned i = 0; i < BUFFER_COUNT; ++i) pixman_region32_fini(&b->stale[i]);
  ps5log("PS5 backend released VideoOut flips=%llu", (unsigned long long)b->flips);
+ pthread_cond_destroy(&b->guest_answered);
+ pthread_mutex_destroy(&b->guest_mutex);
  free(b);
 }
 static const struct wlr_backend_impl backend_impl = { .start = backend_start, .destroy = backend_destroy };
@@ -1563,6 +1587,12 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  b->rate_token = rate_token;
  ps5_direct_init(&b->direct, &(struct ps5_direct_ops){ .ctx = b, .register_set = d_register_set, .unregister_set = d_unregister_set });
  for (int i = 0; i < (int)PS5_VO_GUESTS; i++) b->guest_ref[i] = (struct ps5_guest_ref){ b, i };
+ pthread_condattr_t monotonic;
+ pthread_condattr_init(&monotonic);
+ pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
+ pthread_mutex_init(&b->guest_mutex, NULL);
+ pthread_cond_init(&b->guest_answered, &monotonic);
+ pthread_condattr_destroy(&monotonic);
  ps5_pointer_init(&b->pointer, (uint32_t)mode.width, (uint32_t)mode.height);
  atomic_init(&b->pointer_posted, false);
  b->display = display; b->loop = wl_display_get_event_loop(display);

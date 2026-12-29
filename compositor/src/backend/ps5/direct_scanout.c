@@ -282,10 +282,14 @@ unsigned ps5_direct_collect(struct ps5_direct *d, uint32_t in_use) {
 	return released;
 }
 
-void ps5_direct_add_waiting(struct ps5_direct *d, uint32_t in_use) {
+bool ps5_direct_add_waiting(struct ps5_direct *d, uint32_t in_use) {
+	bool any = false;
 	for (int i = 0; i < (int)PS5_VO_GUESTS; i++)
-		if (d->guest[i].waiting && !d->guest[i].dead)
+		if (d->guest[i].waiting && !d->guest[i].dead) {
 			ps5_direct_add(d, i, in_use);
+			any = true;
+		}
+	return any;
 }
 
 void ps5_direct_touch(struct ps5_direct *d, int i) {
